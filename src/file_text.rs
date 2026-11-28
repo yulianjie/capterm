@@ -3,6 +3,8 @@ use anyhow::{Result, ensure};
 pub(crate) const MEBIBYTE: u64 = 1024 * 1024;
 pub(crate) const PREVIEW_BYTES: u64 = MEBIBYTE;
 pub(crate) const TEXT_PROBE_BYTES: usize = 8192;
+pub(crate) const FOLLOW_BYTES: u64 = 256 * 1024;
+pub(crate) const FOLLOW_LINES: usize = 500;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum TextEncoding {
@@ -114,6 +116,72 @@ pub(crate) fn decode_text_buffer(
     }
 }
 
+pub(crate) fn tail_offset(size: u64, encoding: TextEncoding) -> u64 {
+    let start = size.saturating_sub(FOLLOW_BYTES);
+    match encoding {
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => start.next_multiple_of(2),
+        _ => start,
+    }
+}
+
+pub(crate) fn decode_tail(data: &[u8], start: u64, encoding: TextEncoding) -> Option<String> {
+    let text = if start == 0 {
+        decode_text(strip_bom(data, encoding).0, encoding, true)?
+    } else {
+        match encoding {
+            TextEncoding::Utf8 => {
+                let head = data
+                    .iter()
+                    .take(3)
+                    .take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000)
+                    .count();
+                decode_text(&data[head..], encoding, true)?
+            }
+            TextEncoding::Gbk => decode_text(data, encoding, true)
+                .or_else(|| decode_text(data.get(1..)?, encoding, true))?,
+            TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+                let unit = data.first_chunk::<2>().map(|&bytes| match encoding {
+                    TextEncoding::Utf16Le => u16::from_le_bytes(bytes),
+                    _ => u16::from_be_bytes(bytes),
+                });
+                let head = if unit.is_some_and(|unit| (0xdc00..=0xdfff).contains(&unit)) {
+                    2
+                } else {
+                    0
+                };
+                decode_text(&data[head..], encoding, true)?
+            }
+        }
+    };
+    if text.contains('\0') {
+        return None;
+    }
+    let normalized = normalize_line_endings(&text);
+    let len = normalized
+        .split_inclusive('\n')
+        .rev()
+        .take(FOLLOW_LINES)
+        .map(str::len)
+        .sum::<usize>();
+    let mut tail = &normalized[normalized.len() - len..];
+    if start != 0
+        && len == normalized.len()
+        && let Some((_, complete)) = tail.split_once('\n')
+        && !complete.is_empty()
+    {
+        tail = complete;
+    }
+    Some(tail.to_owned())
+}
+
+pub(crate) fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        text.into()
+    }
+}
+
 fn decode_utf16(data: &[u8], truncated: bool, decode_unit: fn([u8; 2]) -> u16) -> Option<String> {
     let (units, remainder) = data.as_chunks::<2>();
     if !truncated && !remainder.is_empty() {
@@ -204,5 +272,33 @@ mod tests {
     #[test]
     fn preserves_pure_cr_line_endings() {
         assert_eq!(preserve_line_endings("a\rb\r", "x\ny\r\nz\r"), "x\ry\rz\r");
+    }
+
+    #[test]
+    fn log_tail_limits_rows_and_skips_partial_leading_characters() -> Result<()> {
+        let text = (0..FOLLOW_LINES + 10)
+            .map(|line| format!("{line}\r\n"))
+            .collect::<String>();
+        let tail = decode_tail(text.as_bytes(), 0, TextEncoding::Utf8).unwrap();
+        assert_eq!(tail.lines().count(), FOLLOW_LINES);
+        assert_eq!(tail.lines().next(), Some("10"));
+        assert_eq!(tail.lines().last(), Some("509"));
+
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let bytes = encode_text("📝 incomplete\r\nlatest\r\n", encoding, false)?;
+            assert_eq!(
+                decode_tail(&bytes[2..], 2, encoding).as_deref(),
+                Some("latest\n")
+            );
+        }
+        assert_eq!(
+            decode_tail(b"fragment\n", 1, TextEncoding::Utf8).as_deref(),
+            Some("fragment\n")
+        );
+        Ok(())
     }
 }

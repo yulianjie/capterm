@@ -18,6 +18,7 @@ enum State {
 }
 
 pub(super) enum Marker {
+    NestedTelnet(super::nested_telnet::Boundary),
     Directory(String),
     Notification(String),
     Prompt,

@@ -45,7 +45,7 @@ struct Picker {
     entries: Vec<Choice>,
     owner: WeakEntity<Workbench>,
     index: usize,
-    ssh: bool,
+    quick_connect: bool,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -54,7 +54,17 @@ impl Picker {
     fn choices(&self, cx: &App) -> Vec<Choice> {
         let text = self.query.read(cx).value();
         let mut items = Vec::new();
-        if self.ssh
+        if self.quick_connect
+            && let Some(profile) = quick_telnet_profile(&text)
+        {
+            items.push(Choice::new(
+                format!("连接到 {}", ui::target(&profile)),
+                "Telnet 快速连接",
+                IconName::Terminal,
+                move |view, window, cx| view.connect(profile.clone(), None, window, cx),
+            ));
+        }
+        if self.quick_connect
             && let Some(profile) = quick_profile(&text)
         {
             let mut key_profile = profile.clone();
@@ -198,6 +208,7 @@ fn quick_profile(value: &str) -> Option<ConnectionProfile> {
     Some(ConnectionProfile {
         id: format!("quick:{user}@{host}:{port}"),
         name: host.to_owned(),
+        protocol: Protocol::Ssh,
         host: host.to_owned(),
         user: user.to_owned(),
         port,
@@ -207,6 +218,26 @@ fn quick_profile(value: &str) -> Option<ConnectionProfile> {
         source: None,
         group: String::new(),
         ssh: config::SshOptions::default(),
+    })
+}
+
+fn quick_telnet_profile(value: &str) -> Option<ConnectionProfile> {
+    let value = value.trim().strip_prefix("telnet://")?;
+    let (host, port) = config::parse_telnet_address(value).ok()?;
+    let port = port.unwrap_or_else(|| Protocol::Telnet.default_port());
+    Some(ConnectionProfile {
+        id: format!("quick:{}", config::telnet_address(host, port)),
+        name: host.to_owned(),
+        protocol: Protocol::Telnet,
+        host: host.to_owned(),
+        user: String::new(),
+        port,
+        auth: AuthMethod::default(),
+        identity_files: Vec::new(),
+        jumps: Vec::new(),
+        source: None,
+        group: String::new(),
+        ssh: Default::default(),
     })
 }
 
@@ -269,11 +300,13 @@ impl Workbench {
             self.request_reconnect(tab.id, window, cx);
             return true;
         }
-        if !m.modified()
-            && self.sender_focused(window, cx)
-            && matches!(key.key.as_str(), "up" | "down")
-        {
-            return self.navigate_history(key.key == "up", window, cx);
+        if !m.modified() && self.sender_focused(window, cx) {
+            match key.key.as_str() {
+                "tab" => return self.accept_sender_completion(None, window, cx),
+                "escape" => return self.dismiss_sender_completions(window, cx),
+                "up" | "down" => return self.navigate_history(key.key == "up", window, cx),
+                _ => {}
+            }
         }
         false
     }
@@ -283,7 +316,7 @@ impl Workbench {
         title: &'static str,
         placeholder: &'static str,
         entries: Vec<Choice>,
-        ssh: bool,
+        quick_connect: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -303,7 +336,7 @@ impl Workbench {
                 entries,
                 owner,
                 index: 0,
-                ssh,
+                quick_connect,
                 scroll: ScrollHandle::new(),
                 _subscriptions: vec![sub],
             }
@@ -406,7 +439,7 @@ impl Workbench {
         }
         self.picker(
             "命令面板",
-            "搜索会话、命令，或输入 user@host 快速连接",
+            "搜索会话、命令，或输入 user@host / telnet://host",
             items,
             true,
             window,
@@ -482,8 +515,17 @@ impl Workbench {
 
     pub(super) fn focus_sender(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) {
-            tab.show_sender = true;
+            tab.sender_override = Some(true);
             tab.draft.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn collapse_sender(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) {
+            tab.sender_override = Some(false);
+            tab.terminal
+                .update(cx, |terminal, cx| terminal.focus(window, cx));
             cx.notify();
         }
     }
@@ -717,7 +759,9 @@ impl Workbench {
 
     pub(super) fn duplicate_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_tab().map(|tab| &tab.session) {
-            Some(Session::Ssh(profile)) => self.connect_new(profile.clone(), None, window, cx),
+            Some(Session::Ssh(profile) | Session::Telnet(profile)) => {
+                self.connect_new(profile.clone(), None, window, cx)
+            }
             Some(Session::Local(shell)) => self.launch_local(*shell, window, cx),
             None => self.command_palette(window, cx),
         }
@@ -776,8 +820,8 @@ impl Workbench {
             .then(|| terminal.notification().unwrap_or("终端响铃").to_owned());
         let agent_running = terminal.agent_name().is_some();
         let agent_changed = observed.agent_running != agent_running;
-        if !observed.fullscreen && terminal.raw() {
-            tab.show_sender = false;
+        if observed.fullscreen != terminal.raw() {
+            tab.sender_override = None;
         }
         observed.fullscreen = terminal.raw();
         observed.prompt = terminal.prompt_serial();
@@ -833,9 +877,8 @@ impl Workbench {
             .on_click(move |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| view.select_tab(id, window, cx));
             });
-        let notification = if !window.is_window_active()
-            && self.settings.terminal_notifications
-                == config::TerminalNotificationPreference::InAppAndSystem
+        let notification = if self.settings.terminal_notifications
+            == config::TerminalNotificationPreference::InAppAndSystem
         {
             notification.in_app_and_system()
         } else {

@@ -1,6 +1,84 @@
+use std::ops::Range;
+
 use crate::config::ShiftEnterPreference;
 use alacritty_terminal::term::TermMode;
 use gpui_kit::{Keystroke, Modifiers, MouseButton};
+
+#[derive(Default)]
+pub(super) struct Preedit {
+    pub(super) text: String,
+    pub(super) selection: Range<usize>,
+}
+
+impl Preedit {
+    pub(super) fn len(&self) -> usize {
+        self.text.encode_utf16().count()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.text.clear();
+        self.selection = 0..0;
+    }
+
+    pub(super) fn update(
+        &mut self,
+        replacement: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+    ) {
+        let mut start = 0;
+        if let Some(range) =
+            replacement.filter(|range| range.start <= range.end && range.end <= self.len())
+        {
+            let mut units: Vec<_> = self.text.encode_utf16().collect();
+            start = range.start;
+            units.splice(range, text.encode_utf16());
+            self.text = String::from_utf16_lossy(&units);
+        } else {
+            text.clone_into(&mut self.text);
+        }
+        let end = start + text.encode_utf16().count();
+        let selection = selection.map_or(end..end, |range| {
+            start.saturating_add(range.start)..start.saturating_add(range.end)
+        });
+        self.select(selection);
+    }
+
+    pub(super) fn select(&mut self, range: Range<usize>) {
+        let end = range.end.min(self.len());
+        self.selection = range.start.min(end)..end;
+    }
+
+    pub(super) fn commit(&mut self, text: &str) -> Vec<u8> {
+        self.clear();
+        text.as_bytes().to_vec()
+    }
+
+    pub(super) fn handles_key(&self, key: &Keystroke) -> bool {
+        let m = key.modifiers;
+        !self.text.is_empty()
+            && !m.alt
+            && !m.control
+            && !m.platform
+            && matches!(
+                key.key.as_str(),
+                "enter"
+                    | "escape"
+                    | "backspace"
+                    | "delete"
+                    | "space"
+                    | "tab"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+                    | "home"
+                    | "end"
+                    | "pageup"
+                    | "pagedown"
+            )
+    }
+}
 
 pub(super) fn requires_paste_confirmation(
     text: &str,
@@ -232,6 +310,36 @@ pub(super) fn mouse_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_composition_uses_utf16_and_only_commits_the_chosen_text() {
+        let mut composition = Preedit::default();
+        composition.update(None, "ni𠮷", Some(2..4));
+        assert_eq!(composition.len(), 4);
+        assert_eq!(composition.selection, 2..4);
+
+        composition.update(Some(0..2), "你好", Some(1..1));
+        assert_eq!(composition.text, "你好𠮷");
+        assert_eq!(composition.selection, 1..1);
+        let enter = Keystroke::parse("enter").unwrap();
+        assert!(composition.handles_key(&enter));
+        assert!(!composition.handles_key(&Keystroke::parse("ctrl-c").unwrap()));
+
+        assert_eq!(composition.commit("你好𠮷"), "你好𠮷".as_bytes());
+        assert!(composition.text.is_empty());
+        assert_eq!(composition.selection, 0..0);
+        assert!(!composition.handles_key(&enter));
+        assert!(composition.commit("").is_empty());
+    }
+
+    #[test]
+    fn printable_input_is_left_to_the_platform_and_paste_stays_bracketed() {
+        let key = Keystroke::parse("a").unwrap();
+        assert!(key_bytes(&key, TermMode::empty(), ShiftEnterPreference::default()).is_none());
+        let mut composition = Preedit::default();
+        assert_eq!(composition.commit("a"), b"a");
+        assert_eq!(paste("你好", true), "\x1b[200~你好\x1b[201~".as_bytes());
+    }
 
     fn default_key_bytes(key: &Keystroke, mode: TermMode) -> Vec<u8> {
         key_bytes(key, mode, ShiftEnterPreference::default()).unwrap()

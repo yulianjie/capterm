@@ -7,6 +7,7 @@ mod local;
 mod platform;
 mod shortcuts;
 mod ssh;
+mod telnet;
 mod terminal;
 mod workbench;
 
@@ -14,6 +15,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
+            cx.set_app_identity("io.github.yulianjie.capterm", "CapTerm");
             gpui_kit::init(cx);
             terminal::init(cx);
             workbench::open(cx);

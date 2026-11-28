@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{AuthMethod, ConnectionProfile, LocalShell, Session, Workbench, config};
+use super::{AuthMethod, ConnectionProfile, LocalShell, Protocol, Session, Workbench, config};
 use gpui_kit::{Context, Window};
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +24,12 @@ enum SavedTab {
         password_override: bool,
     },
     QuickSsh {
+        profile: Box<ConnectionProfile>,
+    },
+    Telnet {
+        profile_id: String,
+    },
+    QuickTelnet {
         profile: Box<ConnectionProfile>,
     },
 }
@@ -56,6 +62,14 @@ impl SessionSnapshot {
                         profile_id: profile.id.clone(),
                         password_override: tab.ssh_password_auth
                             && profile.auth != AuthMethod::Password,
+                    },
+                    Session::Telnet(profile) if profile.id.starts_with("quick:") => {
+                        SavedTab::QuickTelnet {
+                            profile: Box::new(profile.clone()),
+                        }
+                    }
+                    Session::Telnet(profile) => SavedTab::Telnet {
+                        profile_id: profile.id.clone(),
                     },
                 })
                 .collect(),
@@ -119,10 +133,25 @@ impl Workbench {
                     else {
                         continue;
                     };
-                    self.restore_ssh_tab(profile, *password_override, window, cx)
+                    self.restore_profile_tab(profile, *password_override, window, cx)
                 }
                 SavedTab::QuickSsh { profile } => {
-                    self.restore_ssh_tab((**profile).clone(), false, window, cx)
+                    self.restore_profile_tab((**profile).clone(), false, window, cx)
+                }
+                SavedTab::Telnet { profile_id } => {
+                    let Some(profile) = self
+                        .settings
+                        .profiles
+                        .iter()
+                        .find(|profile| &profile.id == profile_id)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    self.restore_profile_tab(profile, false, window, cx)
+                }
+                SavedTab::QuickTelnet { profile } => {
+                    self.restore_profile_tab((**profile).clone(), false, window, cx)
                 }
             };
             if Some(index) == snapshot.active {
@@ -134,13 +163,16 @@ impl Workbench {
         }
     }
 
-    fn restore_ssh_tab(
+    fn restore_profile_tab(
         &mut self,
         profile: ConnectionProfile,
         password_override: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        if profile.protocol == Protocol::Telnet {
+            return self.start_telnet_tab(profile, window, cx);
+        }
         let requires_password = password_override || profile.auth == AuthMethod::Password;
         let result = if requires_password {
             match self.stored_ssh_password(&profile) {

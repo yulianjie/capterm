@@ -26,6 +26,8 @@ pub struct Hop {
 pub struct ConnectionProfile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub protocol: Protocol,
     pub host: String,
     pub user: String,
     pub port: u16,
@@ -41,6 +43,23 @@ pub struct ConnectionProfile {
     pub group: String,
     #[serde(default)]
     pub ssh: SshOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    Telnet,
+}
+
+impl Protocol {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ssh => 22,
+            Self::Telnet => 23,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +144,8 @@ impl std::fmt::Display for NetworkProxy {
 
 impl ConnectionProfile {
     pub fn ssh_command(&self) -> String {
-        if self.ssh.network_proxy.is_some()
+        if self.protocol != Protocol::Ssh
+            || self.ssh.network_proxy.is_some()
             || self
                 .jumps
                 .iter()
@@ -216,6 +236,25 @@ impl ConnectionProfile {
         ]);
         args.join(" ")
     }
+}
+
+pub fn telnet_address(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("telnet://[{host}]:{port}")
+    } else {
+        format!("telnet://{host}:{port}")
+    }
+}
+
+pub fn parse_telnet_address(value: &str) -> Result<(&str, Option<u16>)> {
+    let value = value.strip_prefix("telnet://").unwrap_or(value);
+    ensure!(
+        !value.contains("://") && !value.chars().any(char::is_control),
+        "请输入有效的 Telnet 主机。"
+    );
+    let (host, user, port) = parse_hop(value)?;
+    ensure!(user.is_none(), "Telnet 用户名在终端登录时输入。");
+    Ok((host, port))
 }
 
 pub fn ssh_address(user: &str, host: &str, port: Option<u16>) -> String {
@@ -330,6 +369,20 @@ pub struct LinkedConfig {
     pub synced_at: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIcon {
+    #[default]
+    Default,
+    Server,
+    Terminal,
+    Network,
+    Desktop,
+    Cloud,
+    Database,
+    Gateway,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -373,6 +426,8 @@ pub struct Settings {
     pub ssh_require_known_host: bool,
     pub reuse_jumps: bool,
     pub open_saved_session_in_new_tab: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    session_icons: BTreeMap<String, SessionIcon>,
     pub download_directory: String,
     pub transfer_concurrency: usize,
     pub transfer_conflict: TransferConflictPreference,
@@ -423,6 +478,7 @@ impl Default for Settings {
             ssh_require_known_host: false,
             reuse_jumps: true,
             open_saved_session_in_new_tab: false,
+            session_icons: BTreeMap::new(),
             download_directory: String::new(),
             transfer_concurrency: 3,
             transfer_conflict: TransferConflictPreference::Ask,
@@ -435,6 +491,23 @@ impl Default for Settings {
 pub const MAX_SCROLLBACK_LINES: u64 = 100_000;
 
 impl Settings {
+    pub fn session_icon(&self, id: &str) -> SessionIcon {
+        self.session_icons.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn set_session_icon(&mut self, id: &str, icon: SessionIcon) {
+        if icon == SessionIcon::Default {
+            self.session_icons.remove(id);
+        } else {
+            self.session_icons.insert(id.to_owned(), icon);
+        }
+    }
+
+    pub fn prune_session_icons(&mut self) {
+        self.session_icons
+            .retain(|id, _| self.profiles.iter().any(|profile| &profile.id == id));
+    }
+
     pub fn scrollback_lines(&self) -> u64 {
         self.terminal_scrollback_lines.min(MAX_SCROLLBACK_LINES)
     }
@@ -453,9 +526,11 @@ impl Settings {
     pub fn resolve_jump_references(&self, profile: &mut ConnectionProfile) {
         for hop in &mut profile.jumps {
             if let Some(saved) = hop.reference.as_ref().and_then(|reference| {
-                self.profiles
-                    .iter()
-                    .find(|saved| &saved.id == reference && saved.id != profile.id)
+                self.profiles.iter().find(|saved| {
+                    saved.protocol == Protocol::Ssh
+                        && &saved.id == reference
+                        && saved.id != profile.id
+                })
             }) {
                 hop.host.clone_from(&saved.host);
                 hop.user.clone_from(&saved.user);
@@ -782,6 +857,7 @@ pub fn import_many(paths: &[String]) -> (Vec<ImportResult>, Vec<(String, anyhow:
                     Ok(ConnectionProfile {
                         id: format!("ssh-config:{source}:{alias}"),
                         name: alias.clone(),
+                        protocol: Protocol::Ssh,
                         host: host.endpoint.host,
                         user: host.endpoint.user,
                         port: host.endpoint.port,
@@ -1583,6 +1659,27 @@ mod tests {
         assert_eq!(loaded.right_sidebar_width, 380.);
         assert!(loaded.show_idle_separator);
         assert_eq!(loaded.idle_threshold, 30);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_session_preferences_keep_legacy_defaults_and_round_trip() -> Result<()> {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "profiles": [{"id": "prod", "name": "Prod", "host": "prod.example", "user": "admin", "port": 22}]
+        }))?;
+        assert!(!settings.open_saved_session_in_new_tab);
+        assert_eq!(settings.session_icon("prod"), SessionIcon::Default);
+
+        settings.open_saved_session_in_new_tab = true;
+        settings.set_session_icon("prod", SessionIcon::Database);
+        settings.set_session_icon("removed", SessionIcon::Cloud);
+        settings.prune_session_icons();
+        let mut loaded: Settings = serde_json::from_value(serde_json::to_value(settings)?)?;
+        assert!(loaded.open_saved_session_in_new_tab);
+        assert_eq!(loaded.session_icon("prod"), SessionIcon::Database);
+        assert_eq!(loaded.session_icon("removed"), SessionIcon::Default);
+        loaded.set_session_icon("prod", SessionIcon::Default);
+        assert!(serde_json::to_value(loaded)?.get("session_icons").is_none());
         Ok(())
     }
 

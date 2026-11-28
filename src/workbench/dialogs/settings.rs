@@ -1034,7 +1034,7 @@ fn terminal_settings(
         ))
         .child(setting_line(
             "桌面通知（OSC 9 / 777、响铃）",
-            "后台标签需要确认时提醒。窗口失焦时可发送系统通知。",
+            "后台终端需要确认时提醒，可同时发送系统通知。",
             preference_field(
                 "set-terminal-notifications",
                 settings.terminal_notifications,
@@ -1218,12 +1218,12 @@ fn ssh_settings(settings: &Settings, view: &View, palette: Palette, mono: Shared
         .flex_shrink_0()
         .child(
             settings_section("已保存的会话", "", palette).child(setting_line(
-                "打开方式",
-                "双击右侧会话列表中的条目，或点击条目上的连接按钮时使用。",
+                "单击打开方式",
+                "单击右侧会话列表中的条目或连接按钮时使用。",
                 preference_field(
                     "set-saved-session-open-mode",
                     settings.open_saved_session_in_new_tab,
-                    &[(false, "切换到已打开的标签"), (true, "在新标签中连接")],
+                    &[(false, "优先切换到已有标签"), (true, "始终在新标签中连接")],
                     180.,
                     palette,
                     move |value, cx| {

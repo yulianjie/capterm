@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use super::{
-    Geometry, TerminalEvents, TimestampFormat, cell_graphics, format_duration,
+    Geometry, Scrollbar, TerminalEvents, TimestampFormat, cell_graphics, format_duration,
     highlight::{Ink, LinuxHighlights},
     prompt::{PromptColors, cell_chars, logical_cells},
     timeline::{SystemLine, Timeline, wraps},
@@ -230,6 +230,7 @@ pub(super) struct FrameOptions<'a> {
     pub(super) idle_threshold: Option<std::time::Duration>,
     pub(super) dim_repeated: bool,
     pub(super) timeline_offset: usize,
+    pub(super) known_timeline_overflow: usize,
     pub(super) show_timeline: bool,
     pub(super) linux_highlights: Option<&'a LinuxHighlights>,
     pub(super) matches: &'a [Match],
@@ -249,8 +250,7 @@ pub(super) struct Frame {
 }
 
 struct RulerFrame {
-    top: f32,
-    height: f32,
+    scrollbar: Option<Scrollbar>,
     marks: Vec<(f32, u32, bool)>,
 }
 
@@ -391,23 +391,24 @@ impl Frame {
                 _ => None,
             })
             .collect();
-        let cursor = (content.display_offset == 0 && content.cursor.shape != CursorShape::Hidden)
-            .then(|| {
-                let pt = content.cursor.point;
-                let row = line_map.iter().position(|line| *line == Some(pt.line))?;
-                let shape = if term.is_focused {
-                    content.cursor.shape
-                } else {
-                    CursorShape::HollowBlock
-                };
-                Some((
-                    shape,
-                    row,
-                    pt.column.0,
-                    grid[pt].flags.contains(Flags::WIDE_CHAR),
-                ))
-            })
-            .flatten();
+        let cursor = (content.display_offset == 0
+            && (content.cursor.shape != CursorShape::Hidden || !preedit.is_empty()))
+        .then(|| {
+            let pt = content.cursor.point;
+            let row = line_map.iter().position(|line| *line == Some(pt.line))?;
+            let shape = if term.is_focused {
+                content.cursor.shape
+            } else {
+                CursorShape::HollowBlock
+            };
+            Some((
+                shape,
+                row,
+                pt.column.0,
+                grid[pt].flags.contains(Flags::WIDE_CHAR),
+            ))
+        })
+        .flatten();
         let mut painted_prompt = None;
         let mut line_inks: Option<LineInks> = None;
         let rows = display.into_iter().enumerate().map(|(row, display_row)| {
@@ -554,7 +555,12 @@ impl Frame {
         }).collect();
         let ruler =
             (!alternate).then(|| {
-                let total = (grid.total_lines() + timeline_overflow).max(1) as f32;
+                let overflow = if content.display_offset == 0 {
+                    timeline_overflow
+                } else {
+                    options.known_timeline_overflow
+                };
+                let total = (grid.total_lines() + overflow) as f32;
                 let oldest = grid.topmost_line();
                 let mut marks = Vec::new();
                 let first = (oldest.0..=grid.bottommost_line().0)
@@ -587,11 +593,16 @@ impl Frame {
                     )
                 }));
                 RulerFrame {
-                    top: ((top.0 - oldest.0) as usize
-                        + timeline_overflow.saturating_sub(options.timeline_offset))
-                        as f32
-                        / total,
-                    height: screen_lines as f32 / total,
+                    scrollbar: Scrollbar::new(
+                        geometry.bounds.size.height,
+                        screen_lines,
+                        grid.history_size() + overflow,
+                        if content.display_offset == 0 {
+                            options.timeline_offset.min(overflow)
+                        } else {
+                            content.display_offset + overflow
+                        },
+                    ),
                     marks,
                 }
             });
@@ -842,11 +853,9 @@ impl Frame {
                 Bounds::new(point(x, y), size(px(1.), ruler_height)),
                 rgb(palette.gutter.divider.0),
             ));
-            if ruler.height < 1. {
-                let thumb = (ruler_height * ruler.height).max(px(8.)).min(ruler_height);
-                let thumb_y = (y + ruler_height * ruler.top).min(y + ruler_height - thumb);
+            if let Some(thumb) = ruler.scrollbar {
                 window.paint_quad(fill(
-                    Bounds::new(point(x + px(2.), thumb_y), size(px(8.), thumb)),
+                    Bounds::new(point(x + px(2.), y + thumb.top), size(px(8.), thumb.height)),
                     rgb(palette.gutter.block_guide.0),
                 ));
             }
@@ -1060,6 +1069,7 @@ mod tests {
                 idle_threshold: Some(std::time::Duration::from_secs(60)),
                 dim_repeated: true,
                 timeline_offset: offset,
+                known_timeline_overflow: 0,
                 show_timeline: true,
                 linux_highlights,
                 matches: &[],
@@ -1098,6 +1108,7 @@ mod tests {
                 idle_threshold: None,
                 dim_repeated: true,
                 timeline_offset: 0,
+                known_timeline_overflow: 0,
                 show_timeline: true,
                 linux_highlights: None,
                 matches: &[],
@@ -1124,6 +1135,20 @@ mod tests {
             assert_eq!(row.number.as_deref(), Some(number));
             assert!(row.stamp.is_none());
         }
+    }
+
+    #[test]
+    fn minimum_scrollbar_thumb_can_reach_both_ends_of_large_history() {
+        let scrollbar = Scrollbar::new(px(150.), 6, 50_000, 13_000).unwrap();
+        assert_eq!(scrollbar.height, px(12.));
+        assert_eq!(scrollbar.offset_at(scrollbar.top), 13_000);
+        assert_eq!(scrollbar.offset_at(px(-20.)), 50_000);
+        assert_eq!(scrollbar.offset_at(px(200.)), 0);
+
+        let bottom = Scrollbar::new(px(5.), 1, 500, 0).unwrap();
+        assert_eq!(bottom.top + bottom.height, px(5.));
+        assert_eq!(bottom.offset_at(px(0.)), 500);
+        assert_eq!(bottom.offset_at(bottom.top), 0);
     }
 
     fn foreground_at(frame: &Frame, line: Line, column: usize) -> u32 {

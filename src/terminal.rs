@@ -3,6 +3,7 @@
 mod cell_graphics;
 pub(crate) mod highlight;
 mod input;
+mod nested_telnet;
 mod osc;
 mod paint;
 mod parser;
@@ -30,8 +31,8 @@ use alacritty_terminal::{
 };
 use chrono::{DateTime, Local};
 use gpui_kit::{
-    App, AppContext, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Div,
-    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    App, AppContext, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, DispatchPhase,
+    Div, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     ScrollEvent, StatefulInteractiveElement, Styled, Subscription, Task, UTF16Selection, Window,
@@ -225,6 +226,40 @@ impl Geometry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Scrollbar {
+    top: Pixels,
+    height: Pixels,
+    travel: Pixels,
+    max_offset: usize,
+}
+
+impl Scrollbar {
+    fn new(height: Pixels, rows: usize, max_offset: usize, offset: usize) -> Option<Self> {
+        if max_offset == 0 || height <= px(0.) {
+            return None;
+        }
+        let thumb =
+            (height * (rows as f32 / (rows + max_offset) as f32)).max(px(12.).min(height / 2.));
+        let travel = height - thumb;
+        let top = travel * (max_offset.saturating_sub(offset) as f32 / max_offset as f32);
+        Some(Self {
+            top,
+            height: thumb,
+            travel,
+            max_offset,
+        })
+    }
+
+    fn offset_at(self, top: Pixels) -> usize {
+        if self.travel <= px(0.) {
+            return 0;
+        }
+        let fraction = (top / self.travel).clamp(0., 1.);
+        ((1. - fraction) * self.max_offset as f32).round() as usize
+    }
+}
+
 pub struct TerminalView {
     term: Term<TerminalEvents>,
     parser: Processor<SyncTimeout>,
@@ -253,6 +288,7 @@ pub struct TerminalView {
     agent_started: Option<Instant>,
     cwd: Option<String>,
     cwd_serial: u64,
+    nested_telnet: nested_telnet::NestedTelnet,
     notification: Option<String>,
     notification_serial: u64,
     prompt_serial: u64,
@@ -266,7 +302,8 @@ pub struct TerminalView {
     font_metrics: Option<(Font, Pixels)>,
     focus: FocusHandle,
     focus_subscriptions: Option<[Subscription; 2]>,
-    preedit: String,
+    preedit: input::Preedit,
+    ruler_drag: Option<Pixels>,
     selecting: bool,
     reported_button: Option<MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
@@ -325,6 +362,7 @@ impl TerminalView {
             agent_started: None,
             cwd: None,
             cwd_serial: 0,
+            nested_telnet: nested_telnet::NestedTelnet::default(),
             notification: None,
             notification_serial: 0,
             prompt_serial: 0,
@@ -338,7 +376,8 @@ impl TerminalView {
             font_metrics: None,
             focus: cx.focus_handle(),
             focus_subscriptions: None,
-            preedit: String::new(),
+            preedit: input::Preedit::default(),
+            ruler_drag: None,
             selecting: false,
             reported_button: None,
             last_mouse_cell: None,
@@ -468,6 +507,10 @@ impl TerminalView {
         self.cwd_serial
     }
 
+    pub fn allows_directory_follow(&self) -> bool {
+        self.nested_telnet.allows_directory_follow()
+    }
+
     pub fn prompt_serial(&self) -> u64 {
         self.prompt_serial
     }
@@ -560,7 +603,17 @@ impl TerminalView {
         }
         let time = Local::now();
         let mut offset = 0;
-        for (end, marker) in self.scanner.scan(bytes) {
+        let mut markers = self.scanner.scan(bytes);
+        let boundaries = self.nested_telnet.scan(bytes);
+        if !boundaries.is_empty() {
+            markers.extend(
+                boundaries
+                    .into_iter()
+                    .map(|(offset, boundary)| (offset, Marker::NestedTelnet(boundary))),
+            );
+            markers.sort_by_key(|(offset, _)| *offset);
+        }
+        for (end, marker) in markers {
             self.advance(&bytes[offset..end], time, cx);
             if self.parser.sync_timeout().deadline().is_some() {
                 if self.sync_markers.len() < 256 {
@@ -611,7 +664,8 @@ impl TerminalView {
 
     fn apply_marker(&mut self, marker: Marker, now: DateTime<Local>) {
         match marker {
-            Marker::Directory(path) => {
+            Marker::NestedTelnet(boundary) => self.nested_telnet.apply(boundary),
+            Marker::Directory(path) if self.allows_directory_follow() => {
                 self.cwd = Some(path);
                 self.cwd_serial = self.cwd_serial.wrapping_add(1);
             }
@@ -736,6 +790,8 @@ impl TerminalView {
                     self.title_agent = None;
                     self.last_program = None;
                 }
+                self.nested_telnet
+                    .prompt(self.timeline.captured_prompt(number).unwrap_or(&text));
                 self.prompt = Some((number, text));
                 self.track_agent_change(previous);
             }
@@ -743,8 +799,8 @@ impl TerminalView {
     }
 
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.preedit.clear();
-        self.send_input(text.as_bytes().to_vec(), cx);
+        let bytes = self.preedit.commit(text);
+        self.send_input(bytes, cx);
         cx.notify();
     }
 
@@ -832,6 +888,13 @@ impl TerminalView {
     }
 
     fn program_launched(&mut self, program: Option<String>, cx: &mut Context<Self>) {
+        if let Some(program) = &program {
+            let previous_prompt = self
+                .prompt
+                .as_ref()
+                .map(|(number, row)| self.timeline.captured_prompt(*number).unwrap_or(row));
+            self.nested_telnet.launched(program, previous_prompt);
+        }
         let previous = self.agent_name();
         self.launched_agent = program
             .as_deref()
@@ -960,6 +1023,7 @@ impl TerminalView {
         self.term.is_focused = focused;
         if !focused {
             self.preedit.clear();
+            self.ruler_drag = None;
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             let message = if focused { b"\x1b[I" } else { b"\x1b[O" };
@@ -1224,6 +1288,16 @@ impl TerminalView {
         {
             return;
         }
+        if event.prefer_character_input {
+            return;
+        }
+        if self.preedit.handles_key(key) {
+            if key.key == "escape" {
+                self.preedit.clear();
+                cx.notify();
+            }
+            return;
+        }
         let clipboard_shortcut = m.platform || (m.control && m.shift && !m.alt);
         let copied = (key.key == "c" && (clipboard_shortcut || (m.control && !m.shift && !m.alt)))
             .then(|| self.term.selection_to_string())
@@ -1287,6 +1361,9 @@ impl TerminalView {
     }
 
     fn send_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if !self.preedit.text.is_empty() {
+            return;
+        }
         self.send_key(
             &Keystroke {
                 key: "tab".into(),
@@ -1338,21 +1415,18 @@ impl TerminalView {
             && !alternate
             && geometry.ruler_contains(event.position)
         {
-            let grid = self.term.grid();
-            let fraction =
-                (event.position.y - geometry.bounds.origin.y) / geometry.bounds.size.height;
-            if grid.history_size() == 0 {
-                self.timeline_offset =
-                    ((1. - fraction) * self.timeline_overflow as f32).round() as usize;
+            if let Some(scrollbar) = self.scrollbar(geometry) {
+                let y = event.position.y - geometry.bounds.origin.y;
+                let grab = if (scrollbar.top..scrollbar.top + scrollbar.height).contains(&y) {
+                    y - scrollbar.top
+                } else {
+                    scrollbar.height / 2.
+                };
+                self.ruler_drag = Some(grab);
+                self.selecting = false;
+                self.scroll_to_ruler_offset(scrollbar.offset_at(y - grab));
                 cx.notify();
-                return;
             }
-            let target = (fraction * grid.total_lines() as f32) as i32 - grid.history_size() as i32;
-            let target = (-target + grid.screen_lines() as i32 / 2).max(0);
-            self.term
-                .scroll_display(Scroll::Delta(target - grid.display_offset() as i32));
-            self.timeline_offset = 0;
-            cx.notify();
             return;
         }
         if event.button == MouseButton::Left
@@ -1424,7 +1498,55 @@ impl TerminalView {
         }
         if event.button == MouseButton::Left {
             self.selecting = false;
+            self.ruler_drag = None;
         }
+    }
+
+    fn scrollbar(&self, geometry: Geometry) -> Option<Scrollbar> {
+        let grid = self.term.grid();
+        let physical = grid.display_offset();
+        let virtual_offset = if physical > 0 {
+            self.timeline_overflow
+        } else {
+            self.timeline_offset
+        };
+        Scrollbar::new(
+            geometry.bounds.size.height,
+            grid.screen_lines(),
+            grid.history_size() + self.timeline_overflow,
+            physical + virtual_offset,
+        )
+    }
+
+    fn scroll_to_ruler_offset(&mut self, offset: usize) -> bool {
+        let target = offset.saturating_sub(self.timeline_overflow) as i32;
+        let physical = self.term.grid().display_offset() as i32;
+        let timeline_offset = offset.min(self.timeline_overflow);
+        if target != physical {
+            self.term.scroll_display(Scroll::Delta(target - physical));
+        }
+        let changed = target != physical || self.timeline_offset != timeline_offset;
+        self.timeline_offset = timeline_offset;
+        changed
+    }
+
+    fn drag_ruler(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some(grab) = self.ruler_drag else {
+            return false;
+        };
+        if !event.dragging() || self.mode().contains(TermMode::ALT_SCREEN) {
+            self.ruler_drag = None;
+            return false;
+        }
+        if let Some(geometry) = self.geometry
+            && let Some(scrollbar) = self.scrollbar(geometry)
+        {
+            let y = event.position.y - geometry.bounds.origin.y;
+            if self.scroll_to_ruler_offset(scrollbar.offset_at(y - grab)) {
+                cx.notify();
+            }
+        }
+        true
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1650,6 +1772,7 @@ impl Render for TerminalView {
         }
         let entity = cx.entity();
         let input_entity = entity.clone();
+        let ruler_entity = entity.downgrade();
         let context = entity.downgrade();
         let focus = self.focus.clone();
         let surface = canvas(
@@ -1689,12 +1812,13 @@ impl Render for TerminalView {
                         geometry,
                         Palette::new(view.light),
                         font,
-                        view.preedit.clone(),
+                        view.preedit.text.clone(),
                         FrameOptions {
                             time: view.timestamp_format,
                             idle_threshold: view.idle_threshold,
                             dim_repeated: view.dim_repeated,
                             timeline_offset: view.timeline_offset,
+                            known_timeline_overflow: view.timeline_overflow,
                             show_timeline: !view.manual_raw,
                             linux_highlights: view.linux_highlights.as_deref(),
                             matches: &view.search.matches,
@@ -1710,6 +1834,16 @@ impl Render for TerminalView {
                 })
             },
             move |bounds, frame, window, cx| {
+                let ruler = ruler_entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(view) = ruler.upgrade()
+                        && view.read(cx).ruler_drag.is_some()
+                        && view.update(cx, |view, cx| view.drag_ruler(event, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                });
                 window.handle_input(
                     &focus,
                     ElementInputHandler::new(frame.geometry.grid, input_entity),
@@ -1808,12 +1942,14 @@ impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
-        _: &mut Option<Range<usize>>,
+        adjusted_range: &mut Option<Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let utf16: Vec<_> = self.preedit.encode_utf16().collect();
-        Some(String::from_utf16_lossy(utf16.get(range)?))
+        let utf16: Vec<_> = self.preedit.text.encode_utf16().collect();
+        let text = String::from_utf16_lossy(utf16.get(range.clone())?);
+        *adjusted_range = Some(range);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -1822,15 +1958,35 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.preedit.encode_utf16().count();
         Some(UTF16Selection {
-            range: end..end,
+            range: self.preedit.selection.clone(),
             reversed: false,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.preedit.is_empty()).then(|| 0..self.preedit.encode_utf16().count())
+        (!self.preedit.text.is_empty()).then(|| 0..self.preedit.len())
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.preedit.select(range);
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.preedit.len())
+    }
+
+    fn text_input_editable_range(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        Some(0..self.preedit.len())
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1854,13 +2010,17 @@ impl EntityInputHandler for TerminalView {
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        replacement: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        selection: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preedit = text.to_owned();
+        self.preedit.update(replacement, text, selection);
+        if !self.preedit.text.is_empty() {
+            self.term.scroll_display(Scroll::Bottom);
+            self.timeline_offset = 0;
+        }
         cx.notify();
     }
 
@@ -1876,7 +2036,8 @@ impl EntityInputHandler for TerminalView {
         let row = self
             .line_map
             .iter()
-            .position(|line| *line == Some(cursor.line))?;
+            .position(|line| *line == Some(cursor.line))
+            .unwrap_or_else(|| cursor.line.0.clamp(0, i32::from(geometry.size.rows) - 1) as usize);
         let origin = point(
             element.origin.x + geometry.cell_width * cursor.column.0 as f32,
             element.origin.y + geometry.line_height * row as f32,

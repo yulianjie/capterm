@@ -35,6 +35,7 @@ mod forward;
 mod jumps;
 mod proxy;
 mod terminal_directory;
+pub(crate) use terminal_directory::TerminalDirectory;
 
 use agent_forward::{AgentForwarding, AgentLease};
 pub(crate) use files::{
@@ -1792,12 +1793,15 @@ mod tests {
     use russh_sftp::protocol::{Attrs, Data, File as SftpFile, Handle, Name, Status, Version};
     use tokio::{io::AsyncReadExt, net::TcpListener, sync::RwLock, task::JoinHandle};
 
-    use crate::file_text::{SaveTextResult, TextEncoding, preserve_line_endings};
+    use crate::file_text::{
+        FOLLOW_BYTES, FOLLOW_LINES, SaveTextResult, TextEncoding, preserve_line_endings,
+    };
 
     const METRIC_SAMPLE: &[u8] = b"platform Linux\nos Test Linux\ncpu 1000000000000 500000000000\nmemory 1048576 262144\nswap 0 0\nload 0.42 0.44 0.48\nuptime 3600\ndisk 68% 680000 1000000 /volume with spaces\nnet en0 10000 20000\nprocess 12 125.3 8.5 build worker\n";
     const FIXTURE_TEXT: &str = "capterm\r\n你好\r\n";
     const FIXTURE_PATH: &str = "/fixture/notes.txt";
     const FIXTURE_LARGE_PATH: &str = "/fixture/large.log";
+    const FIXTURE_FOLLOW_PATH: &str = "/fixture/follow.log";
     const FIXTURE_LARGE_SIZE: u64 = 64 * crate::file_text::MEBIBYTE;
     const FIXTURE_MTIME: u32 = 1_700_000_001;
 
@@ -1939,6 +1943,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "fixture".into(),
             name: "fixture".into(),
+            protocol: crate::config::Protocol::Ssh,
             group: String::new(),
             ssh: SshOptions::default(),
             host: "127.0.0.1".into(),
@@ -2042,6 +2047,12 @@ mod tests {
         assert!(preview.readonly && preview.truncated);
         assert_eq!(preview.size, Some(FIXTURE_LARGE_SIZE));
         assert_eq!(preview.text.len(), crate::file_text::PREVIEW_BYTES as usize);
+        let tail = connection
+            .read_remote_tail(FIXTURE_FOLLOW_PATH, TextEncoding::Utf8)
+            .await?
+            .context("log tail must be readable")?;
+        assert_eq!(tail.lines().count(), FOLLOW_LINES);
+        assert_eq!(tail.lines().last(), Some("末行"));
         let destination = temp.path().join("notes.txt");
         fs::write(&destination, "existing").await?;
         let (_signal, watch) = tokio::sync::watch::channel(TransferSignal::Running);
@@ -2308,6 +2319,7 @@ mod tests {
         let profile = ConnectionProfile {
             id: "forward-fixture".into(),
             name: "forward-fixture".into(),
+            protocol: crate::config::Protocol::Ssh,
             host: "127.0.0.1".into(),
             user: "fixture".into(),
             port: ssh_port,
@@ -2417,6 +2429,7 @@ mod tests {
         let mut profile = ConnectionProfile {
             id: "agent-fixture".into(),
             name: "agent-fixture".into(),
+            protocol: crate::config::Protocol::Ssh,
             group: String::new(),
             host: "127.0.0.1".into(),
             user: "fixture".into(),
@@ -2580,6 +2593,14 @@ mod tests {
                     auth_rejection_time: Duration::ZERO,
                     ..Default::default()
                 });
+                let mut log = vec![b'x'; FOLLOW_BYTES as usize];
+                log.push(b'\n');
+                log.extend_from_slice(&b"entry\n".repeat(FOLLOW_LINES + 10));
+                log.extend_from_slice("末行\n".as_bytes());
+                let log_attributes = FileAttributes {
+                    size: Some(log.len() as u64),
+                    ..fixture_file_attrs()
+                };
                 let handler = Fixture {
                     client_key: client_key.clone(),
                     shell: None,
@@ -2590,6 +2611,7 @@ mod tests {
                             FIXTURE_PATH.to_owned(),
                             (FIXTURE_TEXT.as_bytes().to_vec(), fixture_file_attrs()),
                         ),
+                        (FIXTURE_FOLLOW_PATH.to_owned(), (log, log_attributes)),
                         (
                             FIXTURE_LARGE_PATH.to_owned(),
                             (
@@ -2916,6 +2938,10 @@ mod tests {
                 id,
                 attrs: attrs.clone(),
             })
+        }
+
+        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+            self.lstat(id, handle).await
         }
 
         async fn open(

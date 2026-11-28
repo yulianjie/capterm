@@ -4,14 +4,15 @@ use anyhow::{anyhow, ensure};
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Sizable, Size, Theme};
+use gpui_kit::component::{Disableable, Side, Sizable, Size, Theme};
 
 use super::*;
-use crate::config::{self, AuthMethod, Hop, SshOptions};
+use crate::config::{self, AuthMethod, Hop, Protocol, SessionIcon, SshOptions};
 use crate::credentials;
+use crate::workbench::ui::profile_icon;
 
 const NAV: [(IconName, &str); 6] = [
     (IconName::Server, "基本信息"),
@@ -40,12 +41,14 @@ struct HopReference {
 
 struct ProfileForm {
     id: String,
+    protocol: Cell<Protocol>,
     initial_host: Option<String>,
     name: Entity<InputState>,
     host: Entity<InputState>,
     user: Entity<InputState>,
     port: Entity<InputState>,
     group: Entity<InputState>,
+    icon: Rc<Cell<SessionIcon>>,
     auth: Cell<AuthMethod>,
     password: Entity<InputState>,
     remembered_password: RefCell<Option<ConnectionProfile>>,
@@ -75,6 +78,7 @@ impl ProfileForm {
     fn new(
         profile: Option<&ConnectionProfile>,
         saved: &[ConnectionProfile],
+        icon: SessionIcon,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -115,6 +119,7 @@ impl ProfileForm {
                 .placeholder("SSH 密码")
         });
         let remembered_password = profile
+            .filter(|profile| profile.protocol == Protocol::Ssh)
             .and_then(|profile| saved.iter().find(|saved| saved.id == profile.id))
             .map_or(Ok(None), |profile| {
                 credentials::load(profile).map(|secret| secret.map(|_| profile.clone()))
@@ -129,14 +134,16 @@ impl ProfileForm {
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             initial_host: profile.map(|profile| profile.host.clone()),
+            protocol: Cell::new(profile.map_or(Protocol::Ssh, |p| p.protocol)),
             name: control("会话名称", field(|p| &p.name)),
             host: control("host.example.com", field(|p| &p.host)),
             user: control("SSH 用户", field(|p| &p.user)),
             port: control(
-                "22",
+                "端口",
                 profile.map_or_else(|| "22".into(), |p| p.port.to_string()),
             ),
             group: control("默认分组", field(|p| &p.group)),
+            icon: Rc::new(Cell::new(icon)),
             auth: Cell::new(profile.map_or(AuthMethod::Password, |profile| profile.auth)),
             password,
             remembered_password: RefCell::new(remembered_password.ok().flatten()),
@@ -237,11 +244,39 @@ impl ProfileForm {
     }
 
     fn collect(&self, saved: &[ConnectionProfile], cx: &App) -> anyhow::Result<ConnectionProfile> {
+        let protocol = self.protocol.get();
+        let host = value(&self.host, cx);
+        ensure!(!host.is_empty(), "请输入目标主机。");
+        let port = value(&self.port, cx)
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| anyhow!("端口必须在 1–65535 之间。"))?;
+        let name = value(&self.name, cx);
+        if protocol == Protocol::Telnet {
+            let (host, host_port) = config::parse_telnet_address(&host)?;
+            return Ok(ConnectionProfile {
+                id: self.id.clone(),
+                name: if name.is_empty() {
+                    host.to_owned()
+                } else {
+                    name
+                },
+                protocol,
+                host: host.to_owned(),
+                user: String::new(),
+                port: host_port.unwrap_or(port),
+                auth: AuthMethod::default(),
+                identity_files: Vec::new(),
+                jumps: Vec::new(),
+                source: None,
+                group: value(&self.group, cx),
+                ssh: SshOptions::default(),
+            });
+        }
         let local_user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_default();
-        let host = value(&self.host, cx);
-        ensure!(!host.is_empty(), "请输入目标主机或 SSH 配置别名。");
         let (host, host_user, host_port) = config::parse_hop(&host)?;
         let alias = saved.iter().find(|profile| {
             self.initial_host.as_deref() != Some(host)
@@ -262,15 +297,9 @@ impl ProfileForm {
                 && !user.contains(char::is_whitespace),
             "请输入有效的 SSH 用户名。"
         );
-        let port = value(&self.port, cx)
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or_else(|| anyhow!("端口必须在 1–65535 之间。"))?;
         let port = host_port
             .or_else(|| alias.filter(|_| port == 22).map(|p| p.port))
             .unwrap_or(port);
-        let name = value(&self.name, cx);
         let identities = value(&self.identities, cx);
         let hops = self.hops.borrow();
         let jumps = if hops.is_empty() {
@@ -284,7 +313,9 @@ impl ProfileForm {
                         .map_err(|error| anyhow!("第 {} 跳地址无效：{error}", index + 1))?;
                     let unqualified = user.is_none() && port.is_none();
                     let alias = saved.iter().find(|p| {
-                        p.name.eq_ignore_ascii_case(host) && (unqualified || host != p.host)
+                        p.protocol == Protocol::Ssh
+                            && p.name.eq_ignore_ascii_case(host)
+                            && (unqualified || host != p.host)
                     });
                     let host = alias.map_or(host, |p| &p.host);
                     let user = user
@@ -341,6 +372,7 @@ impl ProfileForm {
             } else {
                 name
             },
+            protocol,
             host: host.to_owned(),
             user: user.to_owned(),
             port,
@@ -358,7 +390,10 @@ impl ProfileForm {
     }
 
     fn password(&self, cx: &App) -> Option<String> {
-        if self.auth.get() != AuthMethod::Password || self.clear_password.get() {
+        if self.protocol.get() != Protocol::Ssh
+            || self.auth.get() != AuthMethod::Password
+            || self.clear_password.get()
+        {
             return None;
         }
         let password = self.password.read(cx).value();
@@ -368,7 +403,9 @@ impl ProfileForm {
     fn save_password(&self, profile: &ConnectionProfile, cx: &App) -> anyhow::Result<()> {
         let mut remembered_password = self.remembered_password.borrow_mut();
         if let Some(previous) = remembered_password.as_ref().filter(|previous| {
-            self.clear_password.get() || !credentials::same_target(previous, profile)
+            profile.protocol != Protocol::Ssh
+                || self.clear_password.get()
+                || !credentials::same_target(previous, profile)
         }) {
             credentials::remove(previous)?;
             remembered_password.take();
@@ -506,6 +543,50 @@ fn identity_files(value: &str) -> Vec<String> {
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+fn session_icon_picker(
+    selected: &Rc<Cell<SessionIcon>>,
+    protocol: Protocol,
+    palette: Palette,
+) -> impl IntoElement {
+    let options = [
+        (SessionIcon::Default, "默认"),
+        (SessionIcon::Server, "服务器"),
+        (SessionIcon::Terminal, "终端"),
+        (SessionIcon::Network, "网络"),
+        (SessionIcon::Desktop, "桌面"),
+        (SessionIcon::Cloud, "云"),
+        (SessionIcon::Database, "数据库"),
+        (SessionIcon::Gateway, "网关"),
+    ];
+    let current = selected.get();
+    let label = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map_or("默认", |(_, label)| *label);
+    let selected = selected.clone();
+    button("session-icon-picker", label, palette)
+        .h(px(30.))
+        .justify_start()
+        .accessibility_label(format!("会话图标 · {label}"))
+        .icon(icon(profile_icon(current, protocol), 15., palette.muted))
+        .dropdown_menu(move |menu, _, _| {
+            options
+                .into_iter()
+                .fold(menu.check_side(Side::Right), |menu, (choice, label)| {
+                    let selected = selected.clone();
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(icon(profile_icon(choice, protocol), 15., palette.muted))
+                            .checked(choice == current)
+                            .on_click(move |_, window, _| {
+                                selected.set(choice);
+                                window.refresh();
+                            }),
+                    )
+                })
+        })
 }
 
 struct HopDrag {
@@ -788,7 +869,7 @@ fn route_body(
     let menu_form = form.clone();
     let menu_profiles = saved
         .iter()
-        .filter(|p| p.id != form.id)
+        .filter(|p| p.protocol == Protocol::Ssh && p.id != form.id)
         .cloned()
         .collect::<Vec<_>>();
     let proxy_mode = form.proxy_command_mode.get().unwrap_or(false);
@@ -1137,17 +1218,34 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let icon = profile.as_ref().map_or(SessionIcon::Default, |profile| {
+            self.settings.session_icon(&profile.id)
+        });
         if let Some(profile) = profile.as_ref().filter(|p| p.source.is_some()) {
-            self.linked_profile_dialog(profile.clone(), window, cx);
+            self.linked_profile_dialog(profile.clone(), icon, window, cx);
             return;
         }
-        self.edit_profile_dialog(profile, None, window, cx);
+        self.edit_profile_dialog(profile, None, icon, window, cx);
+    }
+
+    pub(in crate::workbench) fn duplicate_profile(
+        &mut self,
+        mut profile: ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let icon = self.settings.session_icon(&profile.id);
+        profile.id.clear();
+        profile.source = None;
+        profile.name.push_str(" 副本");
+        self.edit_profile_dialog(Some(profile), None, icon, window, cx);
     }
 
     fn edit_profile_dialog(
         &mut self,
         mut profile: Option<ConnectionProfile>,
         convert_from: Option<ConnectionProfile>,
+        icon: SessionIcon,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1157,6 +1255,7 @@ impl Workbench {
         let form = Rc::new(ProfileForm::new(
             profile.as_ref(),
             &self.settings.profiles,
+            icon,
             window,
             cx,
         ));
@@ -1168,7 +1267,7 @@ impl Workbench {
             .as_ref()
             .map_or_else(|| "新建会话".into(), |p| format!("编辑会话 {}", p.name));
         let subtitle = profile.as_ref().map_or_else(
-            || "设置 SSH 目标、认证方式和跳板链路。".into(),
+            || "选择协议并填写目标主机。".into(),
             |p| {
                 format!(
                     "保存在「{}」分组",
@@ -1186,7 +1285,9 @@ impl Workbench {
             } else {
                 184.
             };
-            let nav = navigation(nav_width, palette).children(NAV.into_iter().enumerate().map(
+            let protocol = form.protocol.get();
+            let ssh = protocol == Protocol::Ssh;
+            let nav = navigation(nav_width, palette).children(NAV.into_iter().enumerate().take(if ssh { NAV.len() } else { 1 }).map(
                 |(index, (symbol, label))| {
                     let form = form.clone();
                     nav_button(index, symbol, label, form.nav.get() == index, palette).on_click(
@@ -1198,18 +1299,47 @@ impl Workbench {
                 },
             ));
             let mono = Theme::global(cx).mono_font_family.clone();
+            let protocols = [("SSH", Protocol::Ssh), ("Telnet", Protocol::Telnet)];
+            let selected = protocols.iter().position(|(_, item)| *item == protocol);
+            let options = form.clone();
             let body = match form.nav.get() {
                 0 => section(
                     "基本信息",
-                    "名称与分组用于组织会话。可以输入主机名、IP 地址或已导入的 SSH 别名。",
+                    if ssh {
+                        "可以输入主机名、IP 地址或已导入的 SSH 别名。"
+                    } else {
+                        "Telnet 以明文传输数据。登录信息在连接后的终端内输入。"
+                    },
                     palette,
                 )
+                .child(field(
+                    "协议",
+                    RadioGroup::horizontal("profile-protocol")
+                        .children(protocols.map(|(label, _)| label))
+                        .selected_index(selected)
+                        .on_change(move |index, window, cx| {
+                            let next = protocols[*index].1;
+                            let previous = options.protocol.replace(next);
+                            if value(&options.port, cx) == previous.default_port().to_string() {
+                                options.port.update(cx, |port, cx| {
+                                    port.set_value(next.default_port().to_string(), window, cx)
+                                });
+                            }
+                            window.refresh();
+                        }),
+                    palette,
+                ))
                 .child(field(
                     "会话名称",
                     input(&form.name, "会话名称", palette),
                     palette,
                 ))
                 .child(field("分组", input(&form.group, "分组", palette), palette))
+                .child(field(
+                    "会话图标",
+                    session_icon_picker(&form.icon, protocol, palette),
+                    palette,
+                ))
                 .child(field(
                     "主机",
                     input(&form.host, "主机", palette).font_family(mono.clone()),
@@ -1218,14 +1348,14 @@ impl Workbench {
                 .child(
                     row()
                         .gap(px(10.))
-                        .child(
-                            field(
+                        .when(ssh, |row| {
+                            row.child(field(
                                 "用户",
                                 input(&form.user, "用户", palette).font_family(mono.clone()),
                                 palette,
                             )
-                            .flex_1(),
-                        )
+                            .flex_1())
+                        })
                         .child(
                             field(
                                 "端口",
@@ -1469,6 +1599,7 @@ impl Workbench {
                                 } else {
                                     settings.profiles.push(profile.clone());
                                 }
+                                settings.set_session_icon(&profile.id, form.icon.get());
                                 if this.persist(settings, cx) {
                                     if let Err(error) = form.save_password(&profile, cx) {
                                         status.fail(format!("会话已保存。{error:#}"), window);
@@ -1572,11 +1703,14 @@ impl Workbench {
     fn linked_profile_dialog(
         &mut self,
         profile: ConnectionProfile,
+        icon: SessionIcon,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = cx.weak_entity();
         let palette = Palette::new(self.settings.light);
+        let selected = Rc::new(Cell::new(icon));
+        let status = Rc::new(FormStatus::default());
         window.open_dialog(cx, move |dialog, _, _| {
             let source = profile
                 .source
@@ -1584,7 +1718,12 @@ impl Workbench {
                 .map(config::display_path)
                 .unwrap_or_default();
             let convert = profile.clone();
-            let view = view.clone();
+            let convert_view = view.clone();
+            let save_view = view.clone();
+            let save_id = profile.id.clone();
+            let convert_icon = selected.clone();
+            let save_icon = selected.clone();
+            let save_status = status.clone();
             styled_dialog(dialog, 530., palette).child(
                 col()
                     .child(detailed_head(
@@ -1598,26 +1737,56 @@ impl Workbench {
                             .gap(px(9.))
                             .p(px(20.))
                             .child(target(&profile))
-                            .child(description_text(source, palette)),
+                            .child(description_text(source, palette))
+                            .child(field(
+                                "会话图标",
+                                session_icon_picker(&selected, profile.protocol, palette),
+                                palette,
+                            ))
+                            .children(status.error(palette)),
                     )
-                    .child(dialog_actions(palette).child(cancel(palette, false)).child(
-                        primary("convert-linked-profile", "转为本地会话", palette).on_click(
-                            move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    let mut local = convert.clone();
-                                    local.source = None;
-                                    local.id = uuid::Uuid::new_v4().to_string();
-                                    window.close_dialog(cx);
-                                    this.edit_profile_dialog(
-                                        Some(local),
-                                        Some(convert.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            },
-                        ),
-                    )),
+                    .child(
+                        dialog_actions(palette)
+                            .child(cancel(palette, false))
+                            .child(
+                                button("convert-linked-profile", "转为本地会话", palette).on_click(
+                                    move |_, window, cx| {
+                                        let _ = convert_view.update(cx, |this, cx| {
+                                            let mut local = convert.clone();
+                                            local.source = None;
+                                            local.id = uuid::Uuid::new_v4().to_string();
+                                            window.close_dialog(cx);
+                                            this.edit_profile_dialog(
+                                                Some(local),
+                                                Some(convert.clone()),
+                                                convert_icon.get(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            )
+                            .child(
+                                primary("save-linked-profile-icon", "保存图标", palette)
+                                    .disabled(selected.get() == icon)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = save_view.update(cx, |this, cx| {
+                                            let mut settings = this.settings.clone();
+                                            if !settings.profiles.iter().any(|p| p.id == save_id) {
+                                                save_status.fail("该会话已移除。", window);
+                                                return;
+                                            }
+                                            settings.set_session_icon(&save_id, save_icon.get());
+                                            if this.persist(settings, cx) {
+                                                window.close_dialog(cx);
+                                            } else {
+                                                save_status.fail(this.notice.clone(), window);
+                                            }
+                                        });
+                                    }),
+                            ),
+                    ),
             )
         });
     }

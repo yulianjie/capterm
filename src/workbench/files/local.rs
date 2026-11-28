@@ -11,13 +11,18 @@ use crate::local::{LocalShell, windows_home};
 use crate::ssh::RemoteEntry;
 
 #[cfg(windows)]
-pub(super) use text::{open_text, save_text};
+pub(super) use text::{open_text, read_tail, save_text};
 
 #[cfg(not(windows))]
 use crate::file_text::{FileText, SaveTextResult, TextEncoding};
 
 #[cfg(not(windows))]
 pub(super) async fn open_text(_: &str, _: TextEncoding, _: u64) -> Result<Option<FileText>> {
+    anyhow::bail!("本地文件编辑仅适用于 Windows")
+}
+
+#[cfg(not(windows))]
+pub(super) async fn read_tail(_: &str, _: TextEncoding) -> Result<Option<String>> {
     anyhow::bail!("本地文件编辑仅适用于 Windows")
 }
 

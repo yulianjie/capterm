@@ -1,14 +1,15 @@
 use std::fs::FileTimes;
+use std::io::SeekFrom;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh_sftp::client::error::Error as SftpError;
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::watch;
 
 use crate::file_text::{
-    FileText, MEBIBYTE, PREVIEW_BYTES, SaveTextResult, TEXT_PROBE_BYTES, TextEncoding, decode_text,
-    decode_text_buffer, encode_text, preserve_line_endings,
+    FileText, MEBIBYTE, PREVIEW_BYTES, SaveTextResult, TEXT_PROBE_BYTES, TextEncoding, decode_tail,
+    decode_text, decode_text_buffer, encode_text, preserve_line_endings, tail_offset,
 };
 
 use super::*;
@@ -83,6 +84,47 @@ impl Connection {
     ) -> Result<Option<FileText>> {
         let edit_limit = edit_limit_mb.clamp(1, 50) * MEBIBYTE;
         read_text(self.sftp().await?.as_ref(), path, encoding, edit_limit).await
+    }
+
+    pub(crate) async fn read_remote_tail(
+        &self,
+        path: &str,
+        encoding: TextEncoding,
+    ) -> Result<Option<String>> {
+        let sftp = self.sftp().await?;
+        let path_metadata = sftp.symlink_metadata(path).await?;
+        if !path_metadata.file_type().is_file() {
+            return Ok(None);
+        }
+        let mut file = sftp.open(path).await?;
+        let read = async {
+            let size = match file.metadata().await {
+                Ok(metadata)
+                    if metadata.permissions.is_some() && !metadata.file_type().is_file() =>
+                {
+                    return Ok(None);
+                }
+                Ok(metadata) => metadata.size.or(path_metadata.size),
+                Err(SftpError::Status(status))
+                    if status.status_code == StatusCode::OpUnsupported =>
+                {
+                    path_metadata.size
+                }
+                Err(error) => return Err(error.into()),
+            }
+            .context("SFTP 服务未返回文件大小")?;
+            let start = tail_offset(size, encoding);
+            let len = size - start;
+            file.seek(SeekFrom::Start(start)).await?;
+            let mut data = Vec::with_capacity(len as usize);
+            (&mut file).take(len).read_to_end(&mut data).await?;
+            Ok::<_, anyhow::Error>(decode_tail(&data, start, encoding))
+        }
+        .await;
+        let closed = file.close().await;
+        let text = read?;
+        closed?;
+        Ok(text)
     }
 
     pub(crate) async fn save_remote_text(

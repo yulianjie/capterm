@@ -1,5 +1,5 @@
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -22,8 +22,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::file_text::{
-    FileText, MEBIBYTE, PREVIEW_BYTES, SaveTextResult, TEXT_PROBE_BYTES, TextEncoding, decode_text,
-    decode_text_buffer, encode_text, preserve_line_endings, strip_bom,
+    FileText, MEBIBYTE, PREVIEW_BYTES, SaveTextResult, TEXT_PROBE_BYTES, TextEncoding, decode_tail,
+    decode_text, decode_text_buffer, encode_text, preserve_line_endings, strip_bom, tail_offset,
 };
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -40,6 +40,31 @@ pub(in super::super) async fn open_text(
     })
     .await
     .context("本地文件读取任务中断")?
+}
+
+pub(in super::super) async fn read_tail(
+    path: &str,
+    encoding: TextEncoding,
+) -> Result<Option<String>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_path_tail(Path::new(&path), encoding).with_context(|| format!("读取 {path}"))
+    })
+    .await
+    .context("本地文件读取任务中断")?
+}
+
+fn read_path_tail(path: &Path, encoding: TextEncoding) -> Result<Option<String>> {
+    validate_path(path)?;
+    let Some((mut file, metadata)) = open_regular(path, false)? else {
+        return Ok(None);
+    };
+    let start = tail_offset(metadata.len(), encoding);
+    let len = metadata.len() - start;
+    file.seek(SeekFrom::Start(start))?;
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut data)?;
+    Ok(decode_tail(&data, start, encoding).filter(|text| is_local_text(text)))
 }
 
 pub(in super::super) async fn save_text(
@@ -470,6 +495,37 @@ mod tests {
             _ => anyhow::bail!("one concurrent save must succeed and the other must conflict"),
         }
         assert_eq!(fs::read_dir(fixture.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_log_tail_seeks_to_latest_rows_and_reads_replacement() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("active.log");
+        let path = path.to_str().context("fixture path is invalid")?;
+        let mut contents = vec![b'x'; crate::file_text::FOLLOW_BYTES as usize];
+        contents.extend_from_slice("\r\n末行\r\n".as_bytes());
+        fs::write(path, contents)?;
+        assert_eq!(
+            read_tail(path, TextEncoding::Utf8).await?.as_deref(),
+            Some("末行\n")
+        );
+
+        OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"append\n")?;
+        assert_eq!(
+            read_tail(path, TextEncoding::Utf8).await?.as_deref(),
+            Some("末行\nappend\n")
+        );
+        fs::rename(path, fixture.path().join("active.log.1"))?;
+        assert!(read_tail(path, TextEncoding::Utf8).await?.is_none());
+        fs::write(path, b"rotated\n")?;
+        assert_eq!(
+            read_tail(path, TextEncoding::Utf8).await?.as_deref(),
+            Some("rotated\n")
+        );
         Ok(())
     }
 

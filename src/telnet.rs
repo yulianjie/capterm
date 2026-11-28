@@ -1,0 +1,423 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::config::DEFAULT_TERMINAL_TYPE;
+use crate::ssh::{ShellCommand, ShellEvent};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+const IAC: u8 = 255;
+const DONT: u8 = 254;
+const DO: u8 = 253;
+const WONT: u8 = 252;
+const WILL: u8 = 251;
+const SB: u8 = 250;
+const SE: u8 = 240;
+const BINARY: u8 = 0;
+const ECHO: u8 = 1;
+const SUPPRESS_GO_AHEAD: u8 = 3;
+const TERMINAL_TYPE: u8 = 24;
+const NAWS: u8 = 31;
+const TERMINAL_IS: u8 = 0;
+const TERMINAL_SEND: u8 = 1;
+
+pub async fn connect(host: &str, port: u16, deadline: Duration) -> Result<TcpStream> {
+    let stream = timeout(deadline, TcpStream::connect((host, port)))
+        .await
+        .context("Telnet 连接超时")?
+        .context("无法建立 Telnet 连接")?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+pub fn shell(
+    stream: TcpStream,
+    columns: u16,
+    rows: u16,
+    deadline: Duration,
+) -> (
+    mpsc::UnboundedSender<ShellCommand>,
+    mpsc::Receiver<ShellEvent>,
+) {
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let (events, output) = mpsc::channel(128);
+    tokio::spawn(async move {
+        let session = Telnet::new(columns, rows);
+        let result = run(stream, session, command_rx, &events, deadline).await;
+        let ended = match result {
+            Ok(()) => ShellEvent::Exited(None),
+            Err(error) => ShellEvent::Error(format!("Telnet 通道错误 · {error:#}")),
+        };
+        let _ = events.send(ended).await;
+    });
+    (commands, output)
+}
+
+async fn run(
+    mut stream: TcpStream,
+    mut session: Telnet,
+    mut commands: mpsc::UnboundedReceiver<ShellCommand>,
+    events: &mpsc::Sender<ShellEvent>,
+    deadline: Duration,
+) -> Result<()> {
+    let mut received = [0; 16 * 1024];
+    loop {
+        let (output, writes) = tokio::select! {
+            read = stream.read(&mut received) => {
+                let count = read?;
+                if count == 0 {
+                    break;
+                }
+                session.receive(&received[..count])
+            }
+            command = commands.recv() => match command {
+                Some(ShellCommand::Input(bytes)) => session.input(&bytes),
+                Some(ShellCommand::Resize { columns, rows }) => {
+                    (Vec::new(), session.resize(columns, rows))
+                }
+                Some(ShellCommand::Close) | None => break,
+            },
+            _ = events.closed() => break,
+        };
+        if !writes.is_empty() {
+            timeout(deadline, stream.write_all(&writes))
+                .await
+                .context("Telnet 写入超时")??;
+        }
+        if !output.is_empty() && events.send(ShellEvent::Output(output)).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Data,
+    Command,
+    Option(u8),
+    Suboption,
+    Subdata(u8),
+    Subcommand(u8),
+}
+
+struct Telnet {
+    state: State,
+    local_options: [bool; 32],
+    remote_options: [bool; 32],
+    subdata: Vec<u8>,
+    subdata_overflow: bool,
+    carriage_return: bool,
+    size: (u16, u16),
+}
+
+impl Telnet {
+    fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            state: State::Data,
+            local_options: [false; 32],
+            remote_options: [false; 32],
+            subdata: Vec::new(),
+            subdata_overflow: false,
+            carriage_return: false,
+            size: (columns.max(1), rows.max(1)),
+        }
+    }
+
+    fn receive(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut output = Vec::with_capacity(bytes.len());
+        let mut reply = Vec::new();
+        for &byte in bytes {
+            use State::*;
+            self.state = match (std::mem::take(&mut self.state), byte) {
+                (Data, IAC) => Command,
+                (Data, value) | (Command, value @ IAC) => {
+                    self.display_byte(value, &mut output);
+                    Data
+                }
+                (Command, DO | DONT | WILL | WONT) => Option(byte),
+                (Command, SB) => Suboption,
+                (Command, _) => Data,
+                (Option(command), option) => {
+                    self.negotiate(command, option, &mut reply);
+                    Data
+                }
+                (Suboption, option) => {
+                    self.subdata.clear();
+                    self.subdata_overflow = false;
+                    Subdata(option)
+                }
+                (Subdata(option), IAC) => Subcommand(option),
+                (Subdata(option), value) | (Subcommand(option), value @ IAC) => {
+                    if self.subdata.len() == 128 {
+                        self.subdata_overflow = true;
+                    } else {
+                        self.subdata.push(value);
+                    }
+                    Subdata(option)
+                }
+                (Subcommand(option), SE) => {
+                    if option == TERMINAL_TYPE
+                        && self.local_options[TERMINAL_TYPE as usize]
+                        && !self.subdata_overflow
+                        && self.subdata == [TERMINAL_SEND]
+                    {
+                        reply.extend([IAC, SB, TERMINAL_TYPE, TERMINAL_IS]);
+                        reply.extend(DEFAULT_TERMINAL_TYPE.bytes());
+                        reply.extend([IAC, SE]);
+                    }
+                    Data
+                }
+                (Subcommand(option), _) => {
+                    self.subdata_overflow = true;
+                    Subdata(option)
+                }
+            };
+        }
+        (output, reply)
+    }
+
+    fn display_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
+        let after_carriage_return = std::mem::take(&mut self.carriage_return);
+        if !self.remote_options[BINARY as usize] {
+            if after_carriage_return && byte == 0 {
+                return;
+            }
+            self.carriage_return = byte == b'\r';
+        }
+        output.push(byte);
+    }
+
+    fn negotiate(&mut self, command: u8, option: u8, reply: &mut Vec<u8>) {
+        let local = matches!(command, DO | DONT);
+        let enable = matches!(command, DO | WILL);
+        let (options, supported, yes, no) = if local {
+            (
+                &mut self.local_options,
+                matches!(option, NAWS | TERMINAL_TYPE | BINARY | SUPPRESS_GO_AHEAD),
+                WILL,
+                WONT,
+            )
+        } else {
+            (
+                &mut self.remote_options,
+                matches!(option, ECHO | BINARY | SUPPRESS_GO_AHEAD),
+                DO,
+                DONT,
+            )
+        };
+        if enable && !supported {
+            reply.extend([IAC, no, option]);
+            return;
+        }
+        let Some(active) = options.get_mut(usize::from(option)) else {
+            return;
+        };
+        if *active == enable {
+            return;
+        }
+        *active = enable;
+        reply.extend([IAC, if enable { yes } else { no }, option]);
+        if local && enable && option == NAWS {
+            self.window_size(reply);
+        }
+    }
+
+    fn input(&self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut echo = Vec::new();
+        let mut data = Vec::with_capacity(bytes.len());
+        let binary = self.local_options[BINARY as usize];
+        let echo_local = !self.remote_options[ECHO as usize] && !bytes.contains(&0x1b);
+        let mut bytes = bytes.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            if !binary && matches!(byte, b'\r' | b'\n') {
+                if byte == b'\r' && bytes.peek() == Some(&b'\n') {
+                    bytes.next();
+                }
+                data.extend(b"\r\n");
+            } else {
+                escape_byte(&mut data, byte);
+            }
+            if echo_local {
+                match byte {
+                    b'\r' | b'\n' => echo.extend(b"\r\n"),
+                    8 | 127 => echo.extend(b"\x08 \x08"),
+                    b'\t' | b' '..=126 | 128..=254 => echo.push(byte),
+                    _ => {}
+                }
+            }
+        }
+        (echo, data)
+    }
+
+    fn resize(&mut self, columns: u16, rows: u16) -> Vec<u8> {
+        let size = (columns.max(1), rows.max(1));
+        let mut reply = Vec::new();
+        if self.size != size {
+            self.size = size;
+            if self.local_options[NAWS as usize] {
+                self.window_size(&mut reply);
+            }
+        }
+        reply
+    }
+
+    fn window_size(&self, reply: &mut Vec<u8>) {
+        reply.extend([IAC, SB, NAWS]);
+        for byte in self
+            .size
+            .0
+            .to_be_bytes()
+            .into_iter()
+            .chain(self.size.1.to_be_bytes())
+        {
+            escape_byte(reply, byte);
+        }
+        reply.extend([IAC, SE]);
+    }
+}
+
+fn escape_byte(bytes: &mut Vec<u8>, byte: u8) {
+    bytes.push(byte);
+    if byte == IAC {
+        bytes.push(byte);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn negotiates_and_transfers_data_over_tcp() -> Result<()> {
+        let deadline = Duration::from_secs(5);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = async {
+            let (mut socket, _) = listener.accept().await?;
+            socket.write_all(&[IAC, DO]).await?;
+            socket
+                .write_all(&[
+                    TERMINAL_TYPE,
+                    IAC,
+                    DO,
+                    NAWS,
+                    IAC,
+                    WILL,
+                    ECHO,
+                    IAC,
+                    WILL,
+                    99,
+                    IAC,
+                    SB,
+                    TERMINAL_TYPE,
+                    TERMINAL_SEND,
+                    IAC,
+                ])
+                .await?;
+            socket.write_all(&[SE]).await?;
+            let mut expected = vec![
+                IAC,
+                WILL,
+                TERMINAL_TYPE,
+                IAC,
+                WILL,
+                NAWS,
+                IAC,
+                SB,
+                NAWS,
+                0,
+                IAC,
+                IAC,
+                0,
+                24,
+                IAC,
+                SE,
+                IAC,
+                DO,
+                ECHO,
+                IAC,
+                DONT,
+                99,
+                IAC,
+                SB,
+                TERMINAL_TYPE,
+                TERMINAL_IS,
+            ];
+            expected.extend(DEFAULT_TERMINAL_TYPE.bytes());
+            expected.extend([IAC, SE]);
+            let mut reply = vec![0; expected.len()];
+            socket.read_exact(&mut reply).await?;
+            assert_eq!(reply, expected);
+            socket.write_all(b"login:\r").await?;
+            socket.write_all(&[0, IAC, IAC]).await?;
+            let expected = [
+                IAC, SB, NAWS, 0, 80, 0, 40, IAC, SE, b'x', IAC, IAC, b'\r', b'\n',
+            ];
+            let mut reply = [0; 14];
+            socket.read_exact(&mut reply).await?;
+            assert_eq!(reply, expected);
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            let stream = connect("127.0.0.1", port, deadline).await?;
+            let (commands, mut output) = shell(stream, 255, 24, deadline);
+            let mut received = Vec::new();
+            while received.len() < b"login:\r\xff".len() {
+                match output.recv().await {
+                    Some(ShellEvent::Output(bytes)) => received.extend(bytes),
+                    _ => panic!("connection closed before delivering login prompt"),
+                }
+            }
+            assert_eq!(received, b"login:\r\xff");
+            commands
+                .send(ShellCommand::Resize {
+                    columns: 80,
+                    rows: 40,
+                })
+                .ok()
+                .unwrap();
+            commands
+                .send(ShellCommand::Input(vec![b'x', 255, b'\r']))
+                .ok()
+                .unwrap();
+            assert!(matches!(
+                output.recv().await,
+                Some(ShellEvent::Exited(None))
+            ));
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(deadline, async { tokio::try_join!(server, client) }).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn parses_split_commands_and_resets_oversized_subnegotiations() {
+        let mut session = Telnet::new(80, 25);
+        assert_eq!(session.receive(&[IAC, DO]), (vec![], vec![]));
+        assert_eq!(
+            session.receive(&[TERMINAL_TYPE]),
+            (vec![], vec![IAC, WILL, TERMINAL_TYPE])
+        );
+        session.receive(&[IAC, SB, TERMINAL_TYPE, TERMINAL_SEND]);
+        session.receive(&[0; 256]);
+        assert_eq!(session.receive(&[IAC, SE, b'a']), (vec![b'a'], vec![]));
+        assert_eq!(
+            session.receive(&[IAC, WILL, BINARY, b'\r']),
+            (vec![b'\r'], vec![IAC, DO, BINARY])
+        );
+        assert_eq!(session.receive(&[0]), (vec![0], vec![]));
+        assert_eq!(
+            session.input(b"abc\r"),
+            (b"abc\r\n".to_vec(), b"abc\r\n".to_vec())
+        );
+        assert_eq!(session.input(b"\x1b[A"), (vec![], b"\x1b[A".to_vec()));
+    }
+}

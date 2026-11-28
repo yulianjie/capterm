@@ -35,7 +35,11 @@ for child do
     leader=$pid
     foreground=$6
 done
-[ -n "$leader" ] && [ "$foreground" = "$leader" ] || exit
+[ -n "$leader" ] && [ "$foreground" -gt 0 ] 2>/dev/null || exit
+if [ "$foreground" != "$leader" ]; then
+    printf "\000capterm-foreground\000"
+    exit
+fi
 
 printf "\000capterm-cwd\000"
 readlink -n "/proc/$leader/cwd" || exit
@@ -43,11 +47,26 @@ printf "\000"
 '"#;
 
 const TAG: &[u8] = b"\0capterm-cwd\0";
+const FOREGROUND_TAG: &[u8] = b"\0capterm-foreground\0";
+
+pub(crate) enum TerminalDirectory {
+    Directory(String),
+    ForegroundProgram,
+    Unavailable,
+}
 
 impl Connection {
-    pub(crate) async fn terminal_directory(&self) -> Option<String> {
-        let output = self.exec(PROBE).await.ok()?;
-        Some(probe_path(&output)?.to_owned())
+    pub(crate) async fn terminal_directory(&self) -> TerminalDirectory {
+        let Ok(output) = self.exec(PROBE).await else {
+            return TerminalDirectory::Unavailable;
+        };
+        if output.ends_with(FOREGROUND_TAG) {
+            TerminalDirectory::ForegroundProgram
+        } else if let Some(path) = probe_path(&output) {
+            TerminalDirectory::Directory(path.to_owned())
+        } else {
+            TerminalDirectory::Unavailable
+        }
     }
 }
 

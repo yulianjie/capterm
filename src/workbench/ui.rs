@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{Drawer, Phase, SendTarget, Session, Tab, Workbench};
-use crate::config::{ConnectionProfile, Settings};
+use crate::config::{ConnectionProfile, Protocol, SessionIcon, Settings};
 use crate::local::LocalShell;
 use crate::shortcuts::ShortcutAction;
 use crate::ssh::HopStage;
@@ -234,6 +234,22 @@ pub(super) fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+pub(super) fn profile_icon(custom: SessionIcon, protocol: Protocol) -> IconName {
+    match custom {
+        SessionIcon::Default => match protocol {
+            Protocol::Ssh => IconName::Server,
+            Protocol::Telnet => IconName::Network,
+        },
+        SessionIcon::Server => IconName::Server,
+        SessionIcon::Terminal => IconName::SquareTerminal,
+        SessionIcon::Network => IconName::Network,
+        SessionIcon::Desktop => IconName::Monitor,
+        SessionIcon::Cloud => IconName::Cloud,
+        SessionIcon::Database => IconName::Database,
+        SessionIcon::Gateway => IconName::Router,
+    }
+}
+
 fn app_icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {
@@ -346,10 +362,11 @@ pub(super) const MIN_RIGHT_WIDTH: Pixels = px(260.);
 pub(super) const MAX_RIGHT_WIDTH: Pixels = px(440.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Split {
+pub(super) enum Split {
     Files,
     Sessions,
     Monitor,
+    Transfers(u64),
 }
 struct SplitDrag;
 impl Render for SplitDrag {
@@ -546,11 +563,12 @@ impl Workbench {
         }
     }
 
-    fn splitter(&self, split: Split, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn splitter(&self, split: Split, cx: &Context<Self>) -> impl IntoElement {
         let (id, axis, edge) = match split {
             Split::Files => ("resize-files", Axis::Horizontal, HandleEdge::Trailing),
             Split::Sessions => ("resize-sessions", Axis::Horizontal, HandleEdge::Leading),
             Split::Monitor => ("resize-monitor", Axis::Vertical, HandleEdge::Leading),
+            Split::Transfers(_) => ("resize-transfers", Axis::Vertical, HandleEdge::Leading),
         };
         resize_handle(id, axis)
             .inside(edge)
@@ -575,6 +593,19 @@ impl Workbench {
                         Split::Monitor => {
                             this.monitor_height = (viewport.height - px(24.) - position.y)
                                 .clamp(px(130.), (viewport.height - px(184.)).max(px(130.)))
+                        }
+                        Split::Transfers(tab) => {
+                            let height = viewport.height
+                                - px(24.)
+                                - super::files::TRANSFER_HEADER_HEIGHT
+                                - position.y;
+                            this.set_transfer_list_height(
+                                tab,
+                                height.clamp(
+                                    px(48.),
+                                    super::files::max_transfer_list_height(viewport.height),
+                                ),
+                            );
                         }
                     }
                     cx.notify();
@@ -634,7 +665,7 @@ impl Workbench {
                             .truncate()
                             .text_color(p.muted)
                             .text_size(px(13.))
-                            .child("搜索会话、命令，或输入 user@host 快速连接"),
+                            .child("搜索会话、命令，或输入 user@host / telnet://host"),
                     )
                     .when(width >= px(800.), |el| {
                         el.child(
@@ -902,9 +933,9 @@ impl Workbench {
                 |el, tab| {
                     let id = tab.id;
                     let hint = if tab.phase == Phase::Failed {
-                        "SSH 连接失败 · 在终端中按 Enter 重连"
+                        "连接失败 · 在终端中按 Enter 重连"
                     } else {
-                        "SSH 已断开 · 在终端中按 Enter 重连"
+                        "连接已断开 · 在终端中按 Enter 重连"
                     };
                     el.child(
                         row()
@@ -923,19 +954,22 @@ impl Workbench {
                                     .text_color(p.ink)
                                     .child(hint),
                             )
-                            .child(
-                                button(("retry-ssh", id), "重新连接", p).on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.request_reconnect(id, window, cx)
-                                    },
-                                )),
-                            ),
+                            .child(button(("retry-session", id), "重新连接", p).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.request_reconnect(id, window, cx)
+                                }),
+                            )),
                     )
                 },
             )
             .child(
-                self.file_input_drop("sender-drop", self.sender(p, mono, width, cx), p, cx)
-                    .flex_shrink_0(),
+                self.file_input_drop(
+                    "sender-drop",
+                    self.sender(p, mono, width, window, cx),
+                    p,
+                    cx,
+                )
+                .flex_shrink_0(),
             )
     }
 
@@ -977,14 +1011,14 @@ impl Workbench {
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("打开一个 SSH 会话"),
+                    .child("打开会话"),
             )
             .child(
                 div()
                     .text_center()
                     .text_size(px(12.))
                     .text_color(p.dim)
-                    .child("从会话列表打开连接，或在命令面板输入 user@host。"),
+                    .child("从会话列表打开连接，或在命令面板输入 user@host 或 telnet://host。"),
             )
             .child(
                 row()
@@ -998,11 +1032,17 @@ impl Workbench {
             )
     }
 
-    fn session_tab(&self, tab: &Tab, p: Palette, cx: &Context<Self>) -> Div {
+    fn session_tab(&self, tab: &Tab, p: Palette, cx: &Context<Self>) -> impl IntoElement {
         let id = tab.id;
+        let name = SharedString::from(tab.name().to_owned());
+        let drag_name = name.clone();
         let selected = self.active == Some(id) && self.active_file_editor.is_none();
         let agent = tab.observed_terminal.agent_running;
+        let symbol = tab
+            .profile()
+            .map(|profile| profile_icon(self.settings.session_icon(&profile.id), profile.protocol));
         row()
+            .id(("session-tab-drop", id))
             .h_full()
             .relative()
             .gap(px(3.))
@@ -1010,6 +1050,16 @@ impl Workbench {
             .border_r_1()
             .border_color(p.line)
             .bg(if selected { p.base } else { p.app })
+            .drag_over::<TabDrag>(move |style, drag, _, _| {
+                if drag.0 == id {
+                    style
+                } else {
+                    style.bg(p.tint).border_color(p.accent)
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                this.move_tab(drag.0, id, cx);
+            }))
             .when(selected, |el| {
                 el.child(
                     div()
@@ -1031,11 +1081,19 @@ impl Workbench {
                     .pl(px(11.))
                     .pr(px(4.))
                     .cursor_pointer()
+                    .when(self.tabs.len() > 1, |el| {
+                        el.cursor_grab().on_drag(TabDrag(id), move |_, _, _, cx| {
+                            cx.new(|_| TabDragPreview(drag_name.clone()))
+                        })
+                    })
                     .tab_stop(true)
                     .text_color(if selected { p.ink } else { p.muted })
                     .hover(|style| style.bg(p.hover))
                     .child(status_dot(tab.phase, p, 7.))
-                    .child(div().truncate().child(tab.name().to_owned()))
+                    .when_some(symbol, |el, symbol| {
+                        el.child(div().flex_shrink_0().child(icon(symbol, 13., p.muted)))
+                    })
+                    .child(div().truncate().child(name))
                     .when(agent, |el| el.child(icon(IconName::Bot, 12., p.muted)))
                     .when(tab.pending_notification, |el| {
                         el.child(
@@ -1080,6 +1138,14 @@ impl Workbench {
                     nodes = nodes
                         .child(div().text_color(p.dim).child("—"))
                         .child(div().font_family(mono.clone()).child(shell.label()))
+                }
+                Session::Telnet(profile) => {
+                    nodes = nodes.child(div().text_color(p.dim).child("—")).child(
+                        div()
+                            .font_family(mono.clone())
+                            .truncate()
+                            .child(target(profile)),
+                    );
                 }
                 Session::Ssh(profile) => {
                     for (index, (label, endpoint, is_target)) in profile
@@ -1294,7 +1360,7 @@ impl Workbench {
                         .child(
                             icon_tool(
                                 "route-search",
-                                IconName::ListFilter,
+                                IconName::Search,
                                 self.settings
                                     .shortcuts
                                     .with_label(ShortcutAction::SearchTerminal, "搜索终端"),
@@ -1374,16 +1440,12 @@ impl Workbench {
                                                 return;
                                             }
                                             let session =
-                                                view.tab(id).map(|tab| match &tab.session {
-                                                    Session::Ssh(profile) => {
-                                                        Session::Ssh(profile.clone())
-                                                    }
-                                                    Session::Local(shell) => Session::Local(*shell),
-                                                });
+                                                view.tab(id).map(|tab| tab.session.clone());
                                             if let Some(session) = session {
                                                 view.close_tab(id, window, cx);
                                                 match session {
-                                                    Session::Ssh(profile) => {
+                                                    Session::Ssh(profile)
+                                                    | Session::Telnet(profile) => {
                                                         view.connect_new(profile, None, window, cx)
                                                     }
                                                     Session::Local(shell) => {
@@ -1399,7 +1461,7 @@ impl Workbench {
                                         move |view, _, _| {
                                             if let Some(tab) = view.tab(id) {
                                                 match tab.link.commands.borrow().as_ref() {
-                                                    Some(super::ShellInput::Ssh(sender)) => {
+                                                    Some(super::ShellInput::Remote(sender)) => {
                                                         let _ = sender
                                                             .send(crate::ssh::ShellCommand::Close);
                                                     }
@@ -1418,21 +1480,22 @@ impl Workbench {
             })
     }
 
-    fn sender(&self, p: Palette, mono: SharedString, width: Pixels, cx: &Context<Self>) -> Div {
+    fn sender(
+        &self,
+        p: Palette,
+        mono: SharedString,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let tab = self.active_tab();
         let active = self.active;
         let draft = tab.map_or(&self.empty_draft, |t| &t.draft);
-        let raw = tab.is_some_and(|tab| tab.terminal.read(cx).raw());
         let name = tab.map(Tab::name).unwrap_or("当前会话");
         if let Some(tab) = tab
-            && raw
-            && !tab.show_sender
+            && !tab.sender_expanded(cx)
         {
-            let name = tab
-                .terminal
-                .read(cx)
-                .fullscreen_name()
-                .unwrap_or("全屏程序");
+            let target = tab.terminal.read(cx).fullscreen_name().unwrap_or(name);
             return row()
                 .h(px(34.))
                 .justify_between()
@@ -1442,11 +1505,17 @@ impl Workbench {
                 .border_color(p.line)
                 .child(
                     row()
+                        .flex_1()
+                        .min_w_0()
                         .gap(px(6.))
                         .text_size(px(12.))
                         .text_color(p.muted)
                         .child(icon(IconName::Keyboard, 15., p.accent))
-                        .child(format!("键盘输入直接发送给 {name}")),
+                        .child(
+                            div()
+                                .truncate()
+                                .child(format!("键盘输入直接发送给 {target}")),
+                        ),
                 )
                 .child(
                     tool(
@@ -1457,6 +1526,7 @@ impl Workbench {
                             .with_label(ShortcutAction::FocusSender, "聚焦输入栏"),
                         p,
                     )
+                    .flex_shrink_0()
                     .on_click(cx.listener(|view, _, window, cx| view.focus_sender(window, cx))),
                 );
         }
@@ -1471,6 +1541,10 @@ impl Workbench {
             SendTarget::Selected(_) => format!("已选 · {count} 个"),
         };
         let narrow = width < px(650.);
+        let completions = tab
+            .filter(|tab| tab.draft.focus_handle(cx).is_focused(window))
+            .map(|tab| tab.sender_completions(&self.settings.snippets, cx))
+            .unwrap_or_default();
         let weak = cx.weak_entity();
         let select = button("sender-target", label, p)
             .max_w(px(if narrow { 104. } else { 178. }))
@@ -1594,6 +1668,48 @@ impl Workbench {
             .bg(p.panel)
             .border_t_1()
             .border_color(p.line)
+            .when(!completions.is_empty(), |el| {
+                el.child(
+                    row()
+                        .gap(px(5.))
+                        .px(px(9.))
+                        .pt(px(4.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .child("Tab 补全"),
+                        )
+                        .children(
+                            completions
+                                .into_iter()
+                                .take(if narrow { 2 } else { 4 })
+                                .enumerate()
+                                .map(|(index, command)| {
+                                    tool(
+                                        ("sender-completion", index),
+                                        command.clone(),
+                                        command.clone(),
+                                        p,
+                                    )
+                                    .min_w_0()
+                                    .max_w(px(190.))
+                                    .truncate()
+                                    .bg(p.hover)
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
+                                            view.accept_sender_completion(
+                                                Some(&command),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                }),
+                        ),
+                )
+            })
             .when_some(agent.filter(|_| paste), |el, agent| {
                 el.child(
                     row()
@@ -1627,6 +1743,16 @@ impl Workbench {
                     .gap(px(if narrow { 4. } else { 7. }))
                     .px(px(9.))
                     .py(px(7.))
+                    .when(tab.is_some(), |el| {
+                        el.child(
+                            icon_tool("collapse-sender", IconName::ChevronDown, "收起输入栏", p)
+                                .flex_shrink_0()
+                                .mb(px(3.))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.collapse_sender(window, cx)
+                                })),
+                        )
+                    })
                     .child(select)
                     .child(source)
                     .child(
@@ -1889,22 +2015,13 @@ impl Workbench {
         mono: SharedString,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let matches = |tab: &&Tab| {
-            tab.ssh_profile()
-                .is_some_and(|other| other.id == profile.id)
-        };
         let opened = self
-            .active_tab()
-            .filter(matches)
-            .or_else(|| {
-                self.tabs
-                    .iter()
-                    .filter(matches)
-                    .find(|tab| tab.phase == Phase::Connected)
-            })
-            .or_else(|| self.tabs.iter().find(matches));
-        let selected = opened.is_some_and(|tab| Some(tab.id) == self.active);
+            .reusable_profile_tab(profile, true)
+            .and_then(|id| self.tab(id));
+        let selected = opened
+            .is_some_and(|tab| Some(tab.id) == self.active && self.active_file_editor.is_none());
         let phase = opened.map_or(Phase::Disconnected, |tab| tab.phase);
+        let symbol = profile_icon(self.settings.session_icon(&profile.id), profile.protocol);
         let hops = profile.jumps.len();
         let view = cx.weak_entity();
         let connect = profile.clone();
@@ -1946,6 +2063,7 @@ impl Workbench {
             .bg(if selected { p.tint } else { p.panel })
             .hover(|s| s.bg(if selected { p.tint } else { p.hover }))
             .child(status_dot(phase, p, 6.))
+            .child(div().flex_shrink_0().child(icon(symbol, 15., p.muted)))
             .child(
                 col()
                     .flex_1()
@@ -1982,9 +2100,11 @@ impl Workbench {
                             .tooltip(tooltip_profile)
                             .on_click(cx.listener({
                                 let connect = connect.clone();
-                                move |view, _, window, cx| {
+                                move |view, event: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
-                                    view.open_saved_session(connect.clone(), window, cx)
+                                    if event.click_count() == 1 {
+                                        view.open_saved_session(connect.clone(), window, cx);
+                                    }
                                 }
                             })),
                     )
@@ -1993,12 +2113,13 @@ impl Workbench {
                             .size(px(22.))
                             .min_w(px(22.))
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.profile_dialog(Some(edit.clone()), window, cx)
+                                cx.stop_propagation();
+                                view.profile_dialog(Some(edit.clone()), window, cx);
                             })),
                     ),
             )
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 || event.is_keyboard() {
+                if event.click_count() == 1 {
                     view.open_saved_session(connect.clone(), window, cx);
                 }
             }))
@@ -2013,42 +2134,45 @@ impl Workbench {
                 let export = context.clone();
                 let move_to = context.clone();
                 let remove = context.clone();
+                let ssh = context.protocol == Protocol::Ssh;
                 menu.item(menu_action("在新标签连接", &view, move |v, w, c| {
                     v.connect_new(new_tab.clone(), None, w, c)
                 }))
-                .item(menu_action("用密码连接…", &view, move |v, w, c| {
-                    v.password_dialog(password.clone(), w, c)
-                }))
+                .when(ssh, |menu| {
+                    menu.item(menu_action("用密码连接…", &view, move |v, w, c| {
+                        v.password_dialog(password.clone(), w, c)
+                    }))
+                })
                 .item(menu_action("编辑会话…", &view, move |v, w, c| {
                     v.profile_dialog(Some(edit.clone()), w, c)
                 }))
                 .item(menu_action("复制会话", &view, move |v, w, c| {
-                    let mut duplicate = copy.clone();
-                    duplicate.id.clear();
-                    duplicate.source = None;
-                    duplicate.name.push_str(" 副本");
-                    v.profile_dialog(Some(duplicate), w, c);
+                    v.duplicate_profile(copy.clone(), w, c);
                 }))
                 .item(menu_action("测试连接", &view, move |v, w, c| {
                     v.test(test.clone(), w, c)
                 }))
-                .item(menu_action(
-                    "用密码测试连接…",
-                    &view,
-                    move |v, w, c| v.test_with_password(test_password.clone(), w, c),
-                ))
-                .item(menu_action(
-                    "复制 SSH 命令",
-                    &view,
-                    move |view, _, cx| {
-                        if command.is_empty() {
-                            view.announce("此代理设置无法直接转换为 OpenSSH 命令", cx);
-                        } else {
-                            cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                        }
-                    },
-                ))
-                .when(context.source.is_none(), |menu| {
+                .when(ssh, |menu| {
+                    menu.item(menu_action(
+                        "用密码测试连接…",
+                        &view,
+                        move |v, w, c| v.test_with_password(test_password.clone(), w, c),
+                    ))
+                })
+                .when(ssh, |menu| {
+                    menu.item(menu_action(
+                        "复制 SSH 命令",
+                        &view,
+                        move |view, _, cx| {
+                            if command.is_empty() {
+                                view.announce("此代理设置无法直接转换为 OpenSSH 命令", cx);
+                            } else {
+                                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                            }
+                        },
+                    ))
+                })
+                .when(ssh && context.source.is_none(), |menu| {
                     menu.item(menu_action(
                         "导出 SSH 配置片段…",
                         &view,
@@ -2056,13 +2180,11 @@ impl Workbench {
                             v.export_ssh_config(&export, w, c);
                         },
                     ))
-                    .item(menu_action(
-                        "移动到分组…",
-                        &view,
-                        move |v, w, c| {
-                            v.move_profile_group(move_to.clone(), w, c);
-                        },
-                    ))
+                })
+                .when(context.source.is_none(), |menu| {
+                    menu.item(menu_action("移动到分组…", &view, move |v, w, c| {
+                        v.move_profile_group(move_to.clone(), w, c);
+                    }))
                 })
                 .separator()
                 .item(menu_action("删除会话…", &view, move |v, w, c| {
@@ -2087,21 +2209,18 @@ impl Workbench {
             .text_size(px(12.))
             .text_color(p.muted)
             .overflow_hidden();
-        let target = tab
-            .and_then(Tab::ssh_profile)
-            .map(target)
-            .unwrap_or_else(|| {
-                if local {
-                    "本地".into()
-                } else {
-                    String::new()
-                }
-            });
+        let target = tab.and_then(Tab::profile).map(target).unwrap_or_else(|| {
+            if local {
+                "本地".into()
+            } else {
+                String::new()
+            }
+        });
         let cipher = tab
             .and_then(|tab| tab.connection.as_ref()?.cipher())
             .map(str::to_owned);
         let rtt = tab.and_then(|tab| tab.sample.as_ref()?.rtt_ms);
-        let transfer_count = self.file_transfer_count();
+        let (transfer_count, transfer_history) = self.file_transfer_counts();
         status = status.child(if tab.is_some() {
             row()
                 .gap(px(5.))
@@ -2190,10 +2309,14 @@ impl Workbench {
                 ))
                 .child(status_field("UTF-8", None, true, p));
         }
-        status.when(transfer_count > 0, |el| {
+        status.when(transfer_history > 0, |el| {
             el.child(
                 status_field(
-                    format!("{transfer_count} 个传输"),
+                    if transfer_count > 0 {
+                        format!("{transfer_count} 个传输")
+                    } else {
+                        "传输记录".into()
+                    },
                     Some(IconName::ArrowUpFromLine),
                     tab.is_some(),
                     p,
@@ -2288,6 +2411,24 @@ impl Workbench {
                             }))
                     })),
             )
+    }
+}
+
+struct TabDrag(u64);
+
+pub(super) struct TabDragPreview(pub(super) SharedString);
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::global(cx);
+        div()
+            .px(px(9.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_lg()
+            .child(self.0.clone())
     }
 }
 
@@ -2388,6 +2529,9 @@ fn status_dot(phase: Phase, p: Palette, size: f32) -> Div {
 }
 
 pub(super) fn target(profile: &ConnectionProfile) -> String {
+    if profile.protocol == Protocol::Telnet {
+        return crate::config::telnet_address(&profile.host, profile.port);
+    }
     crate::config::ssh_address(
         &profile.user,
         &profile.host,

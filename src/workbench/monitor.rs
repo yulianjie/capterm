@@ -182,8 +182,8 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let tab = self.active_tab();
-        let connected = tab.is_some_and(|tab| tab.phase == Phase::Connected && !tab.is_local());
-        let ssh_tab = tab.filter(|tab| !tab.is_local());
+        let ssh_tab = tab.filter(|tab| tab.ssh_profile().is_some());
+        let connected = ssh_tab.is_some_and(|tab| tab.phase == Phase::Connected);
         let tab_id = ssh_tab.map(|tab| tab.id);
         let state = ssh_tab.map(|tab| &tab.monitor_state);
         let paused = state.is_some_and(|state| state.paused);
@@ -313,7 +313,7 @@ impl Workbench {
             _ => empty_state(
                 palette,
                 "没有监控数据",
-                "打开一个已连接的会话即可查看 CPU、内存、磁盘和网络。",
+                "连接 SSH 会话即可查看 CPU、内存、磁盘和网络。",
             ),
         };
 

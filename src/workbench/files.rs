@@ -19,11 +19,16 @@ use crate::config::TransferConflictPreference;
 use crate::file_text::{FileText, SaveTextResult, TextEncoding};
 use crate::local::{LocalShell, WslPaths};
 use crate::ssh::{
-    Connection, RemoteEntry, RemoteMutation, TransferChoice, TransferConflict, TransferOptions,
-    TransferOutcome, TransferSignal,
+    Connection, RemoteEntry, RemoteMutation, TerminalDirectory, TransferChoice, TransferConflict,
+    TransferOptions, TransferOutcome, TransferSignal,
 };
 
 const CLIPBOARD_DIRECTORY: &str = "/tmp/capterm";
+pub(super) const TRANSFER_HEADER_HEIGHT: Pixels = px(32.);
+
+pub(super) fn max_transfer_list_height(viewport_height: Pixels) -> Pixels {
+    (viewport_height - px(230.)).max(px(48.))
+}
 
 enum FileSource {
     Ssh(Arc<Connection>),
@@ -62,6 +67,17 @@ impl FileSource {
                     .await
             }
             Self::Local => local::open_text(path, encoding, edit_limit_mb).await,
+        }
+    }
+
+    async fn read_tail(
+        &self,
+        path: &str,
+        encoding: TextEncoding,
+    ) -> anyhow::Result<Option<String>> {
+        match self {
+            Self::Ssh(connection) => connection.read_remote_tail(path, encoding).await,
+            Self::Local => local::read_tail(path, encoding).await,
         }
     }
 
@@ -107,11 +123,20 @@ pub(super) struct FilePane {
     filter: Option<(Entity<InputState>, Subscription)>,
     drop_hover: Option<(Point<Pixels>, String, usize)>,
     native_drag: Option<RemoteEntry>,
-    transfers_open: bool,
+    transfer_panel: TransferPanel,
+    transfer_list_height: Option<Pixels>,
     transfers: Vec<Transfer>,
     conflict_all: bool,
     conflict_choices: HashMap<u64, TransferChoice>,
     local_previews: Vec<tempfile::TempDir>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TransferPanel {
+    #[default]
+    Hidden,
+    Collapsed,
+    Expanded,
 }
 
 enum PathTarget {
@@ -238,7 +263,7 @@ pub(super) enum FileEvent {
     Directory {
         prompt: u64,
         osc: u64,
-        path: Option<String>,
+        path: TerminalDirectory,
     },
     Text(u64, RemoteEntry, Result<Option<FileText>, String>),
     ClipboardReady(Result<(tempfile::TempDir, PathBuf), String>),
@@ -354,6 +379,9 @@ impl Workbench {
         let Some(tab) = self.tab_mut(id).filter(|tab| tab.has_file_browser()) else {
             return;
         };
+        if !tab.terminal.read(cx).allows_directory_follow() {
+            return;
+        }
         let path = match tab.session {
             Session::Local(LocalShell::Wsl) => tab
                 .files
@@ -364,6 +392,7 @@ impl Workbench {
             Session::Ssh(_) => {
                 (directory.starts_with('/') && !directory.contains('\0')).then_some(directory)
             }
+            Session::Telnet(_) => None,
         };
         let Some(directory) = path else { return };
         tab.files.osc_directory = true;
@@ -389,6 +418,9 @@ impl Workbench {
         let Some(tab) = self.tab_mut(id).filter(|tab| tab.has_file_browser()) else {
             return;
         };
+        if !tab.terminal.read(cx).allows_directory_follow() {
+            return;
+        }
         if let Session::Local(shell) = tab.session {
             if tab.files.osc_directory {
                 return;
@@ -418,6 +450,10 @@ impl Workbench {
     fn probe_terminal_directory(&mut self, id: u64, cx: &Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
         if tab.files.directory_probe_active || !tab.files.directory_probe_pending {
+            return;
+        }
+        if !tab.terminal.read(cx).allows_directory_follow() {
+            tab.files.directory_probe_pending = false;
             return;
         }
         let Some(connection) = tab.connection.clone() else {
@@ -791,7 +827,7 @@ impl Workbench {
             return;
         };
         tab.files.transfers.extend(transfers);
-        tab.files.transfers_open = true;
+        tab.files.transfer_panel = TransferPanel::Expanded;
         self.schedule_transfers(cx);
     }
 
@@ -986,30 +1022,60 @@ impl Workbench {
         self.schedule_transfers(cx);
     }
 
-    pub(super) fn file_transfer_count(&self) -> usize {
+    pub(super) fn file_transfer_counts(&self) -> (usize, usize) {
         self.tabs
             .iter()
             .flat_map(|tab| &tab.files.transfers)
-            .filter(|item| item.state.pending())
-            .count()
+            .fold((0, 0), |(pending, total), item| {
+                (pending + usize::from(item.state.pending()), total + 1)
+            })
+    }
+
+    pub(super) fn set_transfer_list_height(&mut self, id: u64, height: Pixels) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.files.transfer_list_height = Some(height);
+        }
     }
 
     pub(super) fn show_file_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending =
             |tab: &&super::Tab| tab.files.transfers.iter().any(|item| item.state.pending());
+        let has_history = |tab: &&super::Tab| !tab.files.transfers.is_empty();
         let target = self
             .active_tab()
             .filter(pending)
             .or_else(|| self.tabs.iter().find(pending))
-            .map(|tab| tab.id)
-            .or(self.active);
+            .or_else(|| self.active_tab().filter(has_history))
+            .or_else(|| self.tabs.iter().find(has_history))
+            .map(|tab| tab.id);
         if let Some(id) = target.filter(|id| Some(*id) != self.active) {
             self.select_tab(id, window, cx);
         }
         if let Some(tab) = target.and_then(|id| self.tab_mut(id)) {
-            tab.files.transfers_open = true;
+            tab.files.transfer_panel = TransferPanel::Expanded;
             cx.notify();
         }
+    }
+
+    fn dismiss_transfer(&mut self, tab: u64, id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_mut(tab) else { return };
+        let files = &mut tab.files;
+        let Some(index) = files
+            .transfers
+            .iter()
+            .position(|item| item.id == id && !item.state.pending())
+        else {
+            return;
+        };
+        let batch = files.transfers.remove(index).batch;
+        if !files
+            .transfers
+            .iter()
+            .any(|item| item.batch == batch && item.state.pending())
+        {
+            files.conflict_choices.remove(&batch);
+        }
+        cx.notify();
     }
 
     fn apply_transfer_result(
@@ -1215,12 +1281,20 @@ impl Workbench {
             FileEvent::Directory { prompt, osc, path } => {
                 tab.files.directory_probe_active = false;
                 let terminal = tab.terminal.read(cx);
-                if prompt == terminal.prompt_serial()
+                if terminal.allows_directory_follow()
+                    && prompt == terminal.prompt_serial()
                     && osc == terminal.cwd_serial()
-                    && let Some(directory) =
-                        path.or_else(|| prompt_directory(terminal.prompt_text()?, &tab.files.home))
                 {
-                    self.set_terminal_directory(id, directory, cx);
+                    let directory = match path {
+                        TerminalDirectory::Directory(directory) => Some(directory),
+                        TerminalDirectory::ForegroundProgram => None,
+                        TerminalDirectory::Unavailable => terminal
+                            .prompt_text()
+                            .and_then(|prompt| prompt_directory(prompt, &tab.files.home)),
+                    };
+                    if let Some(directory) = directory {
+                        self.set_terminal_directory(id, directory, cx);
+                    }
                 }
                 self.probe_terminal_directory(id, cx);
             }
@@ -1398,6 +1472,7 @@ fn terminal_path_argument(
     }
     match session {
         Session::Ssh(_) => Ok(linux_path_argument(path)),
+        Session::Telnet(_) => Err("Telnet 会话没有关联的文件目录"),
         Session::Local(LocalShell::Wsl) => wsl
             .and_then(|wsl| wsl.linux_path(path))
             .filter(|path| !path.chars().any(char::is_control))

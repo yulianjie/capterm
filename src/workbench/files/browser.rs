@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use super::*;
 use crate::platform;
 use crate::terminal::TerminalCommand;
+use crate::workbench::ui::Split;
 use crate::workbench::ui::{Palette, badge, button, col, icon_tool, input, menu_action, row};
 
 const SIZE_WIDTH: Pixels = px(58.);
@@ -141,6 +142,7 @@ impl Workbench {
     ) -> AnyElement {
         let tab = self.active_tab();
         let local = tab.is_some_and(Tab::is_local);
+        let telnet = tab.is_some_and(Tab::is_telnet);
         let active = tab.filter(|tab| tab.has_file_browser()).map(|tab| tab.id);
         let refresh = file_tool("file-refresh", IconName::RefreshCw, "刷新文件", palette)
             .disabled(active.is_none())
@@ -177,11 +179,13 @@ impl Workbench {
             .border_b_1()
             .border_color(palette.line)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("文件"))
-            .child(badge(
-                if local { "本地" } else { "SFTP" },
-                palette,
-                mono.clone(),
-            ))
+            .when(!telnet, |row| {
+                row.child(badge(
+                    if local { "本地" } else { "SFTP" },
+                    palette,
+                    mono.clone(),
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -203,7 +207,7 @@ impl Workbench {
             .border_color(palette.line)
             .child(heading);
         let Some(tab) = tab.filter(|tab| tab.has_file_browser()) else {
-            let connecting = tab.filter(|tab| tab.phase == Phase::Connecting);
+            let connecting = tab.filter(|tab| !telnet && tab.phase == Phase::Connecting);
             return pane
                 .child(
                     col()
@@ -223,7 +227,13 @@ impl Workbench {
                         ))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(
                             connecting.map_or_else(
-                                || "还没有可浏览的文件".into(),
+                                || {
+                                    if telnet {
+                                        "Telnet 会话无文件浏览".into()
+                                    } else {
+                                        "还没有可浏览的文件".into()
+                                    }
+                                },
                                 |tab| format!("{} {}", tab.phase.label(tab.is_local()), tab.name()),
                             ),
                         ))
@@ -491,12 +501,16 @@ impl Workbench {
                 let visible = tab.files.visible_rows.borrow();
                 range
                     .filter_map(|index| {
-                        let (entry, depth) = if let Some(visible) = visible.as_ref() {
+                        let file = if let Some(visible) = visible.as_ref() {
                             visible.entry(&tab.files, index)?
                         } else {
-                            (tab.files.entries.get(index)?, 0)
+                            VisibleFileRow {
+                                entry: tab.files.entries.get(index)?,
+                                depth: 0,
+                                directory: &tab.files.directory,
+                            }
                         };
-                        Some(this.render_file_row(tab, entry, depth, palette, &row_font, cx))
+                        Some(this.render_file_row(tab, file, palette, &row_font, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -507,6 +521,7 @@ impl Workbench {
         .min_h_0();
         let scroll = col()
             .id(("file-rows", id))
+            .relative()
             .flex_1()
             .min_h_0()
             .pt(px(3.))
@@ -565,16 +580,19 @@ impl Workbench {
             .filter(|_| cx.has_active_drag())
             .map(|(_, path, count)| {
                 row()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
                     .mx(px(8.))
                     .mb(px(8.))
                     .p(px(9.))
                     .gap(px(8.))
-                    .flex_shrink_0()
                     .rounded(px(8.))
                     .border_1()
                     .border_dashed()
                     .border_color(palette.accent)
-                    .bg(palette.tint)
+                    .bg(palette.raised)
                     .child(
                         div()
                             .p(px(6.))
@@ -609,8 +627,7 @@ impl Workbench {
             .child(toolbar)
             .children(filter)
             .child(columns)
-            .child(scroll)
-            .children(drop_hint)
+            .child(scroll.children(drop_hint))
             .children(self.render_transfers(id, files, palette, window, cx))
             .when(!local && platform::drag_supported(), |pane| {
                 pane.child(self.track_native_file_drag(id, cx))
@@ -680,12 +697,12 @@ impl Workbench {
     fn render_file_row(
         &self,
         tab: &Tab,
-        entry: &RemoteEntry,
-        depth: usize,
+        file: VisibleFileRow<'_>,
         palette: Palette,
         mono: &SharedString,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let VisibleFileRow { entry, depth, .. } = file;
         let id = tab.id;
         let files = &tab.files;
         let local = tab.is_local();
@@ -834,9 +851,9 @@ impl Workbench {
                 cx.new(|_| FileDragPreview(drag.entry.name.clone(), palette))
             })
         });
-        let destination = entry.path.clone();
+        let destination = file.upload_directory().to_owned();
         let drop_target = destination.clone();
-        let file_row = file_row.when(!local && entry.is_dir, |row| {
+        let file_row = file_row.when(!local && (entry.is_dir || depth > 0), |row| {
             row.drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style
                     .bg(palette.tint)
@@ -1112,12 +1129,12 @@ impl Workbench {
         path: &str,
         count: usize,
         hovered: bool,
-        folder: bool,
+        row_target: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab_mut(id) else { return };
         let previous = &tab.files.drop_hover;
-        if !folder
+        if !row_target
             && previous
                 .as_ref()
                 .is_some_and(|(position, _, _)| *position == point)
@@ -1288,7 +1305,7 @@ impl Workbench {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        if files.transfers.is_empty() {
+        if files.transfers.is_empty() || files.transfer_panel == TransferPanel::Hidden {
             return None;
         }
         let running = files
@@ -1322,10 +1339,12 @@ impl Workbench {
         } else {
             String::new()
         };
-        let open = files.transfers_open;
+        let open = files.transfer_panel == TransferPanel::Expanded;
         let resume = running == 0 && queued == 0 && paused > 0;
         let header = row()
-            .h(px(32.))
+            .h(TRANSFER_HEADER_HEIGHT)
+            .border_t_1()
+            .border_color(palette.line)
             .pl(px(9.))
             .pr(px(5.))
             .gap(px(5.))
@@ -1338,7 +1357,11 @@ impl Workbench {
                     .tab_stop(true)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tab) = this.tab_mut(id) {
-                            tab.files.transfers_open = !tab.files.transfers_open;
+                            tab.files.transfer_panel = if open {
+                                TransferPanel::Collapsed
+                            } else {
+                                TransferPanel::Expanded
+                            };
                         }
                         cx.notify();
                     }))
@@ -1386,23 +1409,48 @@ impl Workbench {
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.control_transfer(id, None, false, cx)),
                 ),
+            )
+            .child(
+                file_tool("hide-transfers", IconName::X, "关闭传输面板", palette).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(tab) = this.tab_mut(id) {
+                            tab.files.transfer_panel = TransferPanel::Hidden;
+                        }
+                        cx.notify();
+                    }),
+                ),
             );
+        let viewport_height = window.viewport_size().height;
+        let max_height = max_transfer_list_height(viewport_height);
         Some(
             col()
+                .relative()
                 .flex_shrink_0()
-                .border_t_1()
-                .border_color(palette.line)
                 .child(header)
                 .when(open, |transfers| {
-                    transfers.child(
-                        div()
-                            .id("transfer-list")
-                            .max_h(window.viewport_size().height * 0.32)
-                            .overflow_y_scroll()
-                            .children(files.transfers.iter().map(|item| {
-                                self.render_transfer_item(id, item, files.conflict_all, palette, cx)
-                            })),
-                    )
+                    transfers
+                        .child(
+                            div()
+                                .id("transfer-list")
+                                .when_some(files.transfer_list_height, |list, height| {
+                                    list.h(height.min(max_height))
+                                })
+                                .max_h(files.transfer_list_height.map_or_else(
+                                    || (viewport_height * 0.32).min(max_height),
+                                    |_| max_height,
+                                ))
+                                .overflow_y_scroll()
+                                .children(files.transfers.iter().map(|item| {
+                                    self.render_transfer_item(
+                                        id,
+                                        item,
+                                        files.conflict_all,
+                                        palette,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(self.splitter(Split::Transfers(id), cx))
                 }),
         )
     }
@@ -1435,37 +1483,45 @@ impl Workbench {
         } else {
             palette.muted
         };
-        let header = row()
-            .h(px(22.))
-            .gap(px(6.))
-            .child(small_icon(icon, color))
-            .child(div().flex_1().truncate().child(item.name.clone()))
-            .when(pending && !conflict && !cancelling, |header| {
-                header.child(
-                    file_tool(
-                        ("transfer-pause", id),
-                        if paused {
-                            IconName::Play
-                        } else {
-                            IconName::Pause
-                        },
-                        if paused { "继续" } else { "暂停" },
-                        palette,
+        let header =
+            row()
+                .h(px(22.))
+                .gap(px(6.))
+                .child(small_icon(icon, color))
+                .child(div().flex_1().truncate().child(item.name.clone()))
+                .when(pending && !conflict && !cancelling, |header| {
+                    header.child(
+                        file_tool(
+                            ("transfer-pause", id),
+                            if paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            },
+                            if paused { "继续" } else { "暂停" },
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.control_transfer(tab, Some(id), false, cx)
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.control_transfer(tab, Some(id), false, cx)
-                    })),
-                )
-            })
-            .when(pending && !cancelling, |header| {
-                header.child(
-                    file_tool(("transfer-cancel", id), IconName::X, "取消传输", palette).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.control_transfer(tab, Some(id), true, cx)
-                        }),
-                    ),
-                )
-            });
+                })
+                .when(pending && !cancelling, |header| {
+                    header.child(
+                        file_tool(("transfer-cancel", id), IconName::X, "取消传输", palette)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.control_transfer(tab, Some(id), true, cx)
+                            })),
+                    )
+                })
+                .when(!pending, |header| {
+                    header.child(
+                        file_tool(("transfer-dismiss", id), IconName::X, "移除记录", palette)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_transfer(tab, id, cx);
+                            })),
+                    )
+                });
         let details = match &item.state {
             TransferState::Conflict(conflict) => {
                 let mut description = if conflict.directory {
@@ -1676,6 +1732,22 @@ struct FileRowIndex {
     depth: usize,
 }
 
+struct VisibleFileRow<'a> {
+    entry: &'a RemoteEntry,
+    depth: usize,
+    directory: &'a str,
+}
+
+impl VisibleFileRow<'_> {
+    fn upload_directory(&self) -> &str {
+        if self.entry.is_dir {
+            &self.entry.path
+        } else {
+            self.directory
+        }
+    }
+}
+
 pub(super) struct VisibleFileRows {
     query: SharedString,
     hide_hidden: bool,
@@ -1711,13 +1783,20 @@ impl VisibleFileRows {
         }
     }
 
-    fn entry<'a>(&self, files: &'a FilePane, index: usize) -> Option<(&'a RemoteEntry, usize)> {
+    fn entry<'a>(&'a self, files: &'a FilePane, index: usize) -> Option<VisibleFileRow<'a>> {
         let row = self.entries.get(index)?;
-        let entries = match row.branch {
-            Some(branch) => files.branches.get(&self.branches[branch])?.as_ref()?,
-            None => &files.entries,
+        let (directory, entries) = match row.branch {
+            Some(branch) => {
+                let path = &self.branches[branch];
+                (path, files.branches.get(path)?.as_ref()?)
+            }
+            None => (&files.directory, &files.entries),
         };
-        Some((entries.get(row.index)?, row.depth))
+        Some(VisibleFileRow {
+            entry: entries.get(row.index)?,
+            depth: row.depth,
+            directory,
+        })
     }
 }
 
@@ -1773,4 +1852,46 @@ fn file_message(text: impl Into<SharedString>, color: Hsla) -> Div {
         .text_size(px(12.))
         .text_color(color)
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{FilePane, RemoteEntry, SharedString, VisibleFileRows};
+
+    #[test]
+    fn sftp_drop_on_an_expanded_file_uses_the_visible_parent_branch() {
+        let entry = |name: &str, path: &str, is_dir| RemoteEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            hidden: false,
+            size: None,
+            mtime: None,
+            permissions: None,
+        };
+        let files = FilePane {
+            directory: "/root".into(),
+            entries: vec![
+                entry("a", "/root/a", true),
+                entry("top.txt", "/root/top.txt", false),
+            ],
+            branches: HashMap::from([(
+                "/root/a".to_owned(),
+                Some(vec![entry("nested.txt", "/canonical/a/nested.txt", false)]),
+            )]),
+            ..FilePane::default()
+        };
+        let mut rows = VisibleFileRows {
+            query: SharedString::default(),
+            hide_hidden: false,
+            branches: Vec::new(),
+            entries: Vec::new(),
+        };
+        rows.append(&files, &files.entries, "", None, 0);
+        assert_eq!(rows.entry(&files, 0).unwrap().upload_directory(), "/root/a");
+        assert_eq!(rows.entry(&files, 1).unwrap().upload_directory(), "/root/a");
+        assert_eq!(rows.entry(&files, 2).unwrap().upload_directory(), "/root");
+    }
 }
