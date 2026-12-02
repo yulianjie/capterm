@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::local::{LocalShell, windows_home};
+use crate::local::{LocalShell, local_home};
 use crate::ssh::RemoteEntry;
 
 #[cfg(windows)]
@@ -40,7 +40,7 @@ pub(super) async fn list(directory: &str) -> Result<(String, Vec<RemoteEntry>)> 
 
 fn read_directory(directory: &str) -> Result<(String, Vec<RemoteEntry>)> {
     let directory = if directory == "." {
-        windows_home()?
+        local_home()?
     } else {
         PathBuf::from(directory)
     };
@@ -114,7 +114,7 @@ pub(super) fn prompt_directory(shell: LocalShell, line: &str) -> Option<String> 
     let path = match shell {
         LocalShell::PowerShell => path.strip_prefix("PS ")?.trim_end_matches('>'),
         LocalShell::CommandPrompt => path,
-        LocalShell::Wsl => return None,
+        LocalShell::Wsl | LocalShell::Default => return None,
     };
     drive_directory(path)
 }

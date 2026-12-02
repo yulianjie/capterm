@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-CapTerm is a native SSH workbench built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Use the terminal, browse SFTP files, edit remote text, and monitor the host in one window. On Windows, PowerShell, Command Prompt, and WSL can run in neighboring tabs.
+CapTerm is a native SSH workbench built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Use the terminal, browse SFTP files, edit remote text, and monitor the host in one window. Run your default shell on macOS and Linux or open PowerShell, Command Prompt, and WSL on Windows in the same tab bar.
 
 [Download CapTerm](https://github.com/yulianjie/capterm/releases/latest) · [Quick start](#quick-start) · [Build and release](#build-and-release)
 
@@ -43,6 +43,8 @@ The macOS app uses an ad hoc signature and has no Apple notarization. On first l
 3. Run commands in the terminal or open a remote text file from the SFTP pane on the left. After SSH disconnects, press `Enter` in the terminal or click the reconnect prompt to reconnect in the current tab. Press `Ctrl+Shift+F` to search terminal output and `Ctrl+Shift+Enter` to toggle focus mode.
 
 Password authentication is available for the target host. Jump hosts use a private key or SSH agent. Load encrypted private keys into your local SSH agent.
+
+On macOS and Linux, choose Local Terminal (本地终端) from the tab bar's plus menu or the command palette to open your default shell in CapTerm.
 
 ## Build and release
 

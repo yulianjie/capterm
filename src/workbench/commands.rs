@@ -423,19 +423,17 @@ impl Workbench {
                 v.snippet_picker(w, c)
             }),
         ]);
-        if cfg!(windows) {
-            for shell in [
-                LocalShell::PowerShell,
-                LocalShell::CommandPrompt,
-                LocalShell::Wsl,
-            ] {
-                items.push(Choice::new(
-                    shell.label(),
-                    "本地终端",
-                    IconName::Terminal,
-                    move |v, w, c| v.launch_local(shell, w, c),
-                ));
-            }
+        for &shell in LocalShell::available() {
+            items.push(Choice::new(
+                shell.label(),
+                if shell == LocalShell::Default {
+                    ""
+                } else {
+                    "本地终端"
+                },
+                IconName::Terminal,
+                move |v, w, c| v.launch_local(shell, w, c),
+            ));
         }
         self.picker(
             "命令面板",

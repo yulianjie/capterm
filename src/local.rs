@@ -14,14 +14,26 @@ pub enum LocalShell {
     PowerShell,
     CommandPrompt,
     Wsl,
+    Default,
 }
 
 impl LocalShell {
+    pub fn available() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::PowerShell, Self::CommandPrompt, Self::Wsl]
+        } else if cfg!(unix) {
+            &[Self::Default]
+        } else {
+            &[]
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PowerShell => "PowerShell",
             Self::CommandPrompt => "Command Prompt",
             Self::Wsl => "WSL",
+            Self::Default => "本地终端",
         }
     }
 }
@@ -133,7 +145,7 @@ fn wsl_drive_mount(line: &str) -> Option<(String, char)> {
     })
 }
 
-pub fn windows_home() -> Result<PathBuf> {
+pub fn local_home() -> Result<PathBuf> {
     match dirs::home_dir().filter(|path| path.is_absolute() && path.is_dir()) {
         Some(home) => Ok(home),
         None => std::env::current_dir().context("无法获取本地工作目录"),
@@ -150,7 +162,7 @@ pub async fn wsl_paths() -> Result<WslPaths> {
     anyhow::bail!("WSL 需要 Windows")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub async fn open(
     shell: LocalShell,
     _columns: u16,
@@ -159,6 +171,11 @@ pub async fn open(
 ) -> Result<(Sender<ShellCommand>, Receiver<ShellEvent>)> {
     anyhow::bail!("Local {} sessions require Windows", shell.label());
 }
+
+#[cfg(unix)]
+mod unix_pty;
+#[cfg(unix)]
+pub use unix_pty::open;
 
 #[cfg(windows)]
 mod windows_pty {
@@ -382,14 +399,16 @@ mod windows_pty {
             LocalShell::PowerShell => r"WindowsPowerShell\v1.0\powershell.exe",
             LocalShell::CommandPrompt => "cmd.exe",
             LocalShell::Wsl => "wsl.exe",
+            LocalShell::Default => anyhow::bail!("Default Unix shell is unavailable on Windows"),
         }));
         match shell {
             LocalShell::PowerShell => command.arg("-NoLogo"),
             LocalShell::CommandPrompt => {
-                if let Ok(directory) = windows_home() {
+                if let Ok(directory) = local_home() {
                     command.cwd(directory);
                 }
             }
+            LocalShell::Default => unreachable!(),
             LocalShell::Wsl => {
                 if let Some(distribution) = distribution {
                     command.args(["--distribution", distribution]);

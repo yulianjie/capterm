@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-CapTerm 是用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建的原生 SSH 工作台。你可以在一个窗口里操作终端、浏览 SFTP 文件、编辑远程文本并查看主机状态。Windows 上也可以在同一标签栏中打开 PowerShell、命令提示符和 WSL。
+CapTerm 是用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建的原生 SSH 工作台。你可以在一个窗口里操作终端、浏览 SFTP 文件、编辑远程文本并查看主机状态。在同一标签栏中，macOS 和 Linux 可以打开本机默认 Shell，Windows 可以打开 PowerShell、命令提示符和 WSL。
 
 [下载安装包](https://github.com/yulianjie/capterm/releases/latest) · [快速开始](#快速开始) · [构建与发布](#构建与发布)
 
@@ -43,6 +43,8 @@ macOS 包使用临时签名，未经过 Apple 公证。首次打开时，系统�
 3. 连接后在终端运行命令，或从左侧 SFTP 面板打开远程文本。SSH 断开后，在终端按 `Enter` 即可在当前标签重连，也可以点击重连提示。按 `Ctrl+Shift+F` 搜索终端输出，按 `Ctrl+Shift+Enter` 切换专注模式。
 
 密码用于目标主机认证，跳板使用私钥或 SSH Agent。加密私钥可先加载到本机 SSH Agent。
+
+在 macOS 和 Linux 上，从标签栏的「＋」菜单或命令面板选择「本地终端」，即可在 CapTerm 中打开本机默认 Shell。
 
 ## 构建与发布
 

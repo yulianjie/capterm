@@ -116,7 +116,7 @@ impl Workbench {
         let mut active = None;
         for (index, entry) in snapshot.tabs.iter().enumerate() {
             let id = match entry {
-                SavedTab::Local { shell } if cfg!(windows) => {
+                SavedTab::Local { shell } if LocalShell::available().contains(shell) => {
                     self.start_local_tab(*shell, window, cx)
                 }
                 SavedTab::Local { .. } => continue,

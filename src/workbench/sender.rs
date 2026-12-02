@@ -104,7 +104,9 @@ impl Tab {
             Session::Local(LocalShell::PowerShell) => (POWERSHELL_COMMANDS, true),
             Session::Local(LocalShell::CommandPrompt) => (CMD_COMMANDS, true),
             Session::Telnet(_) => (&[][..], false),
-            Session::Ssh(_) | Session::Local(LocalShell::Wsl) => (UNIX_COMMANDS, false),
+            Session::Ssh(_) | Session::Local(LocalShell::Wsl | LocalShell::Default) => {
+                (UNIX_COMMANDS, false)
+            }
         };
         let history = self.command_history.borrow();
         let candidates = history

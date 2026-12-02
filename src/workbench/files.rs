@@ -388,6 +388,9 @@ impl Workbench {
                 .wsl
                 .as_ref()
                 .and_then(|wsl| wsl.windows_directory(&directory)),
+            Session::Local(LocalShell::Default) => (directory.starts_with('/')
+                && !directory.chars().any(char::is_control))
+            .then_some(directory),
             Session::Local(_) => local::osc_directory(&directory),
             Session::Ssh(_) => {
                 (directory.starts_with('/') && !directory.contains('\0')).then_some(directory)
@@ -1471,7 +1474,7 @@ fn terminal_path_argument(
         return Err("路径包含控制字符，无法安全发送到终端");
     }
     match session {
-        Session::Ssh(_) => Ok(linux_path_argument(path)),
+        Session::Ssh(_) | Session::Local(LocalShell::Default) => Ok(linux_path_argument(path)),
         Session::Telnet(_) => Err("Telnet 会话没有关联的文件目录"),
         Session::Local(LocalShell::Wsl) => wsl
             .and_then(|wsl| wsl.linux_path(path))

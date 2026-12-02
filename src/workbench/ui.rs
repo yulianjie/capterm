@@ -859,22 +859,19 @@ impl Workbench {
                             .item(menu_action("新建会话", &weak, |view, window, cx| {
                                 view.profile_dialog(None, window, cx)
                             }));
-                        if !cfg!(windows) {
+                        if LocalShell::available().is_empty() {
                             return menu;
                         }
-                        [
-                            LocalShell::PowerShell,
-                            LocalShell::CommandPrompt,
-                            LocalShell::Wsl,
-                        ]
-                        .into_iter()
-                        .fold(menu.separator(), |menu, shell| {
-                            menu.item(menu_action(
-                                shell.label(),
-                                &weak,
-                                move |view, window, cx| view.launch_local(shell, window, cx),
-                            ))
-                        })
+                        LocalShell::available().iter().copied().fold(
+                            menu.separator(),
+                            |menu, shell| {
+                                menu.item(menu_action(
+                                    shell.label(),
+                                    &weak,
+                                    move |view, window, cx| view.launch_local(shell, window, cx),
+                                ))
+                            },
+                        )
                     },
                 ),
             ));
@@ -1896,14 +1893,18 @@ impl Workbench {
                                                 |v, w, c| v.settings_dialog(w, c),
                                             ))
                                             .when(
-                                                cfg!(windows),
+                                                !LocalShell::available().is_empty(),
                                                 |menu| {
                                                     menu.separator().item(menu_action(
-                                                        "打开 PowerShell",
+                                                        if cfg!(windows) {
+                                                            "打开 PowerShell"
+                                                        } else {
+                                                            "打开本地终端"
+                                                        },
                                                         &weak,
                                                         |v, w, c| {
                                                             v.launch_local(
-                                                                LocalShell::PowerShell,
+                                                                LocalShell::available()[0],
                                                                 w,
                                                                 c,
                                                             )

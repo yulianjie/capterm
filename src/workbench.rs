@@ -1604,7 +1604,10 @@ fn configure_terminal(
         cx,
     );
     let highlights = (settings.linux_highlighting
-        && matches!(session, Session::Ssh(_) | Session::Local(LocalShell::Wsl)))
+        && matches!(
+            session,
+            Session::Ssh(_) | Session::Local(LocalShell::Wsl | LocalShell::Default)
+        ))
     .then(|| linux_highlights.clone());
     terminal.set_linux_highlights(highlights, cx);
     terminal.set_clipboard_preferences(settings.osc52_write, settings.confirm_multiline_paste, cx);
