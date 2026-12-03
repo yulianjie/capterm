@@ -1,6 +1,6 @@
 [package]
 name = "capterm"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.95"
 description = "Native SSH and local terminal workbench with SFTP and host monitoring"
@@ -63,6 +63,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
@@ -81,3 +82,6 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

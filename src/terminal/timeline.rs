@@ -25,7 +25,7 @@ pub enum TimestampFormat {
 
 #[derive(Default)]
 pub(super) struct Timeline {
-    rows: HashMap<usize, Stamp>,
+    rows: HashMap<usize, RowStamp>,
     logical_times: HashMap<u64, DateTime<Local>>,
     last_history: Option<usize>,
     next_number: u64,
@@ -47,6 +47,11 @@ pub(super) struct Stamp {
     pub(super) number: u64,
     pub(super) time: DateTime<Local>,
     pub(super) live: bool,
+}
+
+struct RowStamp {
+    number: u64,
+    live: bool,
     text_hash: Option<NonZeroU64>,
 }
 
@@ -106,7 +111,7 @@ impl Timeline {
         };
         if previous.is_some_and(|stamp| {
             stamp.number == number
-                && stamp.time == time
+                && self.logical_times.get(&number) == Some(&time)
                 && stamp.live == live
                 && stamp.text_hash.is_none()
         }) {
@@ -115,9 +120,8 @@ impl Timeline {
         self.logical_times.insert(number, time);
         self.rows.insert(
             key,
-            Stamp {
+            RowStamp {
                 number,
-                time,
                 live,
                 text_hash: None,
             },
@@ -143,7 +147,6 @@ impl Timeline {
             let hash = row_text_hash(grid, line);
             if let Some(stamp) = self.rows.get_mut(&key) {
                 if stamp.text_hash.is_some() && stamp.text_hash != hash {
-                    stamp.time = time;
                     self.logical_times.insert(stamp.number, time);
                     stamp.live = line.0 >= 0 && hash.is_some();
                 }
@@ -185,11 +188,12 @@ impl Timeline {
     }
 
     pub(super) fn stamp(&self, grid: &Grid<Cell>, line: Line) -> Option<Stamp> {
-        let mut stamp = *self.rows.get(&row_key(grid, line))?;
-        if let Some(&time) = self.logical_times.get(&stamp.number) {
-            stamp.time = time;
-        }
-        Some(stamp)
+        let row = self.rows.get(&row_key(grid, line))?;
+        Some(Stamp {
+            number: row.number,
+            time: self.logical_times[&row.number],
+            live: row.live,
+        })
     }
 
     pub(super) fn continued_from(&self, grid: &Grid<Cell>, line: Line) -> Option<Stamp> {
@@ -248,9 +252,10 @@ impl Timeline {
                 for line in (start.0..=end.0).map(Line) {
                     self.rows.insert(
                         row_key(grid, line),
-                        Stamp {
+                        RowStamp {
+                            number: stamp.number,
+                            live: stamp.live,
                             text_hash: row_text_hash(grid, line),
-                            ..stamp
                         },
                     );
                 }
@@ -539,7 +544,9 @@ impl Timeline {
             .min()
             .unwrap_or_default();
         if self.logical_times.len() > self.rows.len().saturating_add(128) {
-            self.logical_times.retain(|number, _| *number >= oldest);
+            let live_numbers: HashSet<_> = self.rows.values().map(|row| row.number).collect();
+            self.logical_times
+                .retain(|number, _| live_numbers.contains(number));
         }
         self.commands
             .retain(|number, block| block.last_line.unwrap_or(*number) >= oldest);
@@ -636,4 +643,26 @@ fn row_text_hash(grid: &Grid<Cell>, line: Line) -> Option<NonZeroU64> {
         }
     }
     has_content.then(|| NonZeroU64::new(hash.finish().max(1)).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_cleanup_evicts_rewritten_rows_even_with_an_older_live_row() {
+        let grid = Grid::new(2, 80, 0);
+        let mut timeline = Timeline::default();
+        let time = Local::now();
+        timeline.touch(&grid, Line(0), time, true, false);
+        for _ in 0..1026 {
+            timeline.touch(&grid, Line(1), time, true, false);
+        }
+
+        timeline.output(&grid, time);
+
+        assert_eq!(timeline.logical_times.len(), 2);
+        assert_eq!(timeline.stamp(&grid, Line(0)).unwrap().number, 1);
+        assert_eq!(timeline.stamp(&grid, Line(1)).unwrap().number, 1027);
+    }
 }

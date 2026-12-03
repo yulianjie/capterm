@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{Theme, TitleBar, WindowExt};
 use gpui_kit::*;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::config::{self, AuthMethod, ConnectionProfile, Protocol, Settings, ThemePreference};
@@ -37,6 +37,8 @@ use files::{FileEvent, FilePane};
 const DRAFT_HINT: &str = "输入命令，Enter 发送，↑ 调出历史";
 const SENDER_HISTORY_LIMIT: usize = 200;
 const SENDER_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
+const SHELL_OUTPUT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+static SHELL_OUTPUT_BUDGET: Semaphore = Semaphore::const_new(SHELL_OUTPUT_BUDGET_BYTES);
 
 pub fn open(cx: &mut App) {
     let (settings, load_error) = match Settings::load() {
@@ -54,7 +56,14 @@ pub fn open(cx: &mut App) {
         .enable_all()
         .build()
         .expect("start session runtime");
-    let window_bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    // On high-DPI Windows displays GPUI's DirectX buffers scale with the
+    // window's physical area. Keep the initial size modest and fully resizable.
+    let initial_size = if crate::platform::high_dpi_primary_display() {
+        size(px(1200.), px(750.))
+    } else {
+        size(px(1440.), px(900.))
+    };
+    let window_bounds = Bounds::centered(None, initial_size, cx);
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(window_bounds));
     options.window_min_size = Some(size(px(500.), px(460.)));
@@ -278,7 +287,9 @@ enum Event {
     PasswordRejected(u64, String),
     TestFinished(u64, Result<(), String>),
     Route(u64, HopProgress),
-    Shell(u64, ShellEvent),
+    ShellOutput(u64, Box<[u8]>, SemaphorePermit<'static>),
+    ShellExited(u64, Option<u32>),
+    ShellError(u64, String),
     Sample(u64, Metrics),
     File(u64, FileEvent),
     DragFinished(String),
@@ -1477,13 +1488,13 @@ impl Workbench {
                     cx.notify();
                 }
             }
-            Event::Shell(operation_id, ShellEvent::Output(bytes)) => {
+            Event::ShellOutput(operation_id, bytes, _budget) => {
                 if let Some(tab) = self.tab_for_operation(operation_id) {
                     tab.terminal
                         .update(cx, |terminal, cx| terminal.feed(&bytes, cx));
                 }
             }
-            Event::Shell(operation_id, ShellEvent::Exited(code)) => {
+            Event::ShellExited(operation_id, code) => {
                 let Some(tab) = self.tab_for_operation(operation_id) else {
                     return;
                 };
@@ -1496,7 +1507,7 @@ impl Workbench {
                 };
                 self.finish_tab(operation_id, Phase::Disconnected, &reason, cx);
             }
-            Event::Shell(operation_id, ShellEvent::Error(error)) => {
+            Event::ShellError(operation_id, error) => {
                 self.finish_tab(operation_id, Phase::Failed, &error, cx);
             }
             Event::Sample(operation_id, sample) => {
@@ -1741,7 +1752,7 @@ async fn run_shell(
         _ = commands => {
             let _ = command_sender.try_send(ShellCommand::Close);
             if tokio::time::timeout(Duration::from_millis(250), &mut shell_output).await.is_err() {
-                let _ = events.send(Event::Shell(id, ShellEvent::Exited(None))).await;
+                let _ = events.send(Event::ShellExited(id, None)).await;
             }
         }
         _ = &mut shell_output => {}
@@ -1775,23 +1786,50 @@ async fn relay_shell_output(
                         Err(_) => break,
                     }
                 }
-                ShellEvent::Output(bytes)
+                if !send_shell_output(id, bytes, events).await {
+                    return;
+                }
+                continue;
             }
-            other => other,
+            ShellEvent::Exited(code) => Event::ShellExited(id, code),
+            ShellEvent::Error(error) => Event::ShellError(id, error),
         };
-        let finished = matches!(event, ShellEvent::Exited(_) | ShellEvent::Error(_));
-        if events.send(Event::Shell(id, event)).await.is_err() || finished {
-            return;
+        let _ = events.send(event).await;
+        return;
+    }
+    let _ = events.send(Event::ShellExited(id, None)).await;
+}
+
+async fn send_shell_output(id: u64, bytes: Vec<u8>, events: &async_channel::Sender<Event>) -> bool {
+    // A workbench queue slot is shared with state changes. A separate byte
+    // budget prevents large output batches from filling it with buffers.
+    async fn send(id: u64, bytes: Box<[u8]>, events: &async_channel::Sender<Event>) -> bool {
+        let permit = tokio::select! {
+            result = SHELL_OUTPUT_BUDGET.acquire_many(bytes.len() as u32) => {
+                result.expect("shell output budget stays open")
+            }
+            () = events.closed() => return false,
+        };
+        events
+            .send(Event::ShellOutput(id, bytes, permit))
+            .await
+            .is_ok()
+    }
+
+    if bytes.len() <= SHELL_OUTPUT_BUDGET_BYTES {
+        return send(id, bytes.into_boxed_slice(), events).await;
+    }
+    for chunk in bytes.chunks(SHELL_OUTPUT_BUDGET_BYTES) {
+        if !send(id, chunk.into(), events).await {
+            return false;
         }
     }
-    let _ = events
-        .send(Event::Shell(id, ShellEvent::Exited(None)))
-        .await;
+    true
 }
 
 #[cfg(test)]
 mod tab_tests {
-    use super::reorder_tabs;
+    use super::{Event, SHELL_OUTPUT_BUDGET_BYTES, ShellEvent, relay_shell_output, reorder_tabs};
 
     #[test]
     fn reorders_workspace_tabs_in_either_direction() {
@@ -1802,5 +1840,45 @@ mod tab_tests {
         assert_eq!(tabs, [11, 22, 33]);
         assert!(!reorder_tabs(&mut tabs, 11, 44, |id| *id));
         assert_eq!(tabs, [11, 22, 33]);
+    }
+
+    #[tokio::test]
+    async fn shell_output_waits_for_byte_budget_and_keeps_exit_in_order() {
+        const BATCH_BYTES: usize = 256 * 1024;
+        const FULL_QUEUE: usize = SHELL_OUTPUT_BUDGET_BYTES / BATCH_BYTES;
+        const BATCH_COUNT: usize = FULL_QUEUE + 2;
+
+        let (backend, output) = tokio::sync::mpsc::channel(BATCH_COUNT + 1);
+        for index in 0..BATCH_COUNT {
+            backend
+                .try_send(ShellEvent::Output(vec![index as u8; BATCH_BYTES]))
+                .unwrap();
+        }
+        backend.try_send(ShellEvent::Exited(Some(7))).unwrap();
+        let (events, workbench) = async_channel::bounded(256);
+        let relay = tokio::spawn(async move { relay_shell_output(42, output, &events).await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while workbench.len() < FULL_QUEUE {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(workbench.len(), FULL_QUEUE);
+            assert!(!relay.is_finished());
+
+            for index in 0..BATCH_COUNT {
+                let Ok(Event::ShellOutput(42, bytes, _budget)) = workbench.recv().await else {
+                    panic!("expected queued terminal output before exit");
+                };
+                assert_eq!(bytes.len(), BATCH_BYTES);
+                assert!(bytes.iter().all(|&byte| byte == index as u8));
+            }
+            assert!(matches!(
+                workbench.recv().await,
+                Ok(Event::ShellExited(42, Some(7)))
+            ));
+            relay.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

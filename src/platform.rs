@@ -6,6 +6,18 @@ pub const fn drag_supported() -> bool {
     cfg!(windows)
 }
 
+pub fn high_dpi_primary_display() -> bool {
+    #[cfg(windows)]
+    {
+        // Workbench startup is centered on the primary display.
+        unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() >= 192 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Offers a virtual file while the primary mouse button is held. The target
 /// triggers the download only when it asks for contents after release.
 /// Call on the UI thread with GPUI's state released for OLE's nested loop.
