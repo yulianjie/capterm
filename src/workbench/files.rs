@@ -126,7 +126,7 @@ pub(super) struct FilePane {
     pending_editors: HashMap<String, PendingEditor>,
     follow_disabled: bool,
     hide_hidden: bool,
-    address: Option<(Entity<InputState>, Subscription)>,
+    address: Option<FileAddress>,
     filter_open: bool,
     filter: Option<(Entity<InputState>, Subscription)>,
     drop_hover: Option<(Point<Pixels>, String, usize)>,
@@ -181,6 +181,36 @@ struct PendingEditor {
 impl Drop for PendingEditor {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+struct FileAddress {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    synced_directory: SharedString,
+    submitted: Option<(u64, SharedString)>,
+}
+
+impl FileAddress {
+    fn set_directory(&mut self, directory: &str, window: &mut Window, cx: &mut App) {
+        let directory = SharedString::from(directory.to_owned());
+        if self.input.read(cx).value() != directory {
+            self.input.update(cx, |input, cx| {
+                input.set_value(&directory, window, cx);
+            });
+        }
+        self.synced_directory = directory;
+    }
+
+    fn finish_listing(&mut self, request: u64, directory: &str, window: &mut Window, cx: &mut App) {
+        let submitted = self.submitted.take();
+        let text = self.input.read(cx).value();
+        // Keep an unsubmitted draft and any edits made while a request was running.
+        if text == self.synced_directory
+            || submitted.is_some_and(|(listing, value)| listing == request && text == value)
+        {
+            self.set_directory(directory, window, cx);
+        }
     }
 }
 
@@ -1261,12 +1291,20 @@ impl Workbench {
                                 .find(|entry| entry.path == selected.path)
                                 .cloned();
                         }
+                        if let Some(address) = &mut tab.files.address {
+                            address.finish_listing(request, &directory, window, cx);
+                        }
                         tab.files.directory = directory;
                         tab.files.entries = entries;
                         *tab.files.visible_rows.get_mut() = None;
                         tab.files.error = None;
                     }
-                    Err(error) => tab.files.error = Some(error),
+                    Err(error) => {
+                        if let Some(address) = &mut tab.files.address {
+                            address.submitted = None;
+                        }
+                        tab.files.error = Some(error);
+                    }
                 }
             }
             FileEvent::Branch(listing, path, result) if listing == tab.files.listing => {

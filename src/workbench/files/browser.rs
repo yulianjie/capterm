@@ -180,6 +180,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(tab) = self
+            .active_tab()
+            .filter(|tab| !tab.is_local() && tab.has_file_browser() && tab.files.address.is_none())
+        {
+            self.init_file_address(tab.id, window, cx);
+        }
         let tab = self.active_tab();
         let local = tab.is_some_and(Tab::is_local);
         let telnet = tab.is_some_and(Tab::is_telnet);
@@ -301,17 +307,21 @@ impl Workbench {
         let files = &tab.files;
         let directory = files.directory.clone();
         let can_operate = !directory.is_empty();
-        let crumb_values = breadcrumbs(&directory, width, local);
-        let separator = if local { "\\" } else { "/" };
-        let address = if let Some((state, _)) = &files.address {
+        let address = if let Some(address) = &files.address {
             div()
                 .id(("file-address-editor", id))
                 .flex_1()
                 .min_w_0()
-                .on_action(cx.listener(move |this, _: &Escape, _, cx| {
-                    this.cancel_file_address(id, cx);
+                .on_action(cx.listener(move |this, _: &Escape, window, cx| {
+                    this.revert_file_address(id, window, cx);
                 }))
-                .child(input(state, "SFTP 地址", palette).h(px(25.)))
+                .child(
+                    input(&address.input, "SFTP 地址", palette)
+                        .id(("sftp-address", id))
+                        .h(px(25.))
+                        .font_family(mono.clone())
+                        .text_size(px(12.)),
+                )
                 .into_any_element()
         } else {
             row()
@@ -321,34 +331,30 @@ impl Workbench {
                 .gap(px(3.))
                 .overflow_hidden()
                 .text_color(palette.muted)
-                .when(!local, |path| path.child("/"))
-                .children(
-                    crumb_values
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (name, path))| {
-                            let title = path.clone();
-                            row()
-                                .min_w_0()
-                                .gap(px(3.))
-                                .when(i > 0, |crumb| crumb.child(separator))
-                                .child(
-                                    div()
-                                        .id(("file-crumb", i))
-                                        .truncate()
-                                        .cursor_pointer()
-                                        .tab_stop(true)
-                                        .hover(|style| style.text_color(palette.accent))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(title.clone()).build(window, cx)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.list(id, path.clone(), cx)
-                                        }))
-                                        .child(name),
-                                )
-                        }),
-                )
+                .children(breadcrumbs(&directory, width).into_iter().enumerate().map(
+                    |(i, (name, path))| {
+                        let title = path.clone();
+                        row()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .when(i > 0, |crumb| crumb.child("\\"))
+                            .child(
+                                div()
+                                    .id(("file-crumb", i))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .tab_stop(true)
+                                    .hover(|style| style.text_color(palette.accent))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(title.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.list(id, path.clone(), cx)
+                                    }))
+                                    .child(name),
+                            )
+                    },
+                ))
                 .into_any_element()
         };
         let pathbar = row()
@@ -366,23 +372,6 @@ impl Workbench {
                 )),
             )
             .child(address)
-            .when(!local, |pathbar| {
-                pathbar.child(if files.address.is_some() {
-                    file_tool("file-address-cancel", IconName::X, "取消编辑地址", palette).on_click(
-                        cx.listener(move |this, _, _, cx| this.cancel_file_address(id, cx)),
-                    )
-                } else {
-                    file_tool(
-                        "file-address-edit",
-                        IconName::Pencil,
-                        "编辑 SFTP 地址",
-                        palette,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_file_address(id, window, cx);
-                    }))
-                })
-            })
             .child(
                 Button::new("file-follow")
                     .ghost()
@@ -535,13 +524,21 @@ impl Workbench {
                 })),
             )
             .child(
-                toolbar_tool("file-filter-toggle", IconName::ListFilter, "筛选文件")
-                    .when(files.filter_open, |button| {
-                        button.bg(palette.tint).text_color(palette.accent)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_file_filter(id, window, cx)
-                    })),
+                toolbar_tool(
+                    "file-filter-toggle",
+                    if local {
+                        IconName::ListFilter
+                    } else {
+                        IconName::Funnel
+                    },
+                    "筛选文件",
+                )
+                .when(files.filter_open, |button| {
+                    button.bg(palette.tint).text_color(palette.accent)
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_file_filter(id, window, cx)),
+                ),
             );
         let columns = row()
             .h(px(24.))
@@ -781,53 +778,68 @@ impl Workbench {
         .detach();
     }
 
-    fn edit_file_address(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn init_file_address(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.weak_entity();
-        let Some(tab) = self.tab_mut(id).filter(|tab| !tab.is_local()) else {
+        let Some(tab) = self.tab_mut(id) else {
             return;
         };
-        let directory = tab.files.directory.clone();
-        let state = cx.new(|cx| {
+        let directory = SharedString::from(tab.files.directory.clone());
+        let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入路径后按 Enter")
-                .default_value(directory)
+                .placeholder("输入 SFTP 地址")
+                .default_value(directory.clone())
         });
-        let subscription = window.subscribe(&state, cx, move |state, event, _, cx| {
-            if matches!(
-                event,
+        let subscription =
+            window.subscribe(&input, cx, move |input, event, window, cx| match event {
+                InputEvent::Focus => {
+                    let value = input.read(cx).value();
+                    let clean = view.read_with(cx, |this, _| {
+                        this.tab(id)
+                            .and_then(|tab| tab.files.address.as_ref())
+                            .is_some_and(|address| address.synced_directory == value)
+                    });
+                    if clean.unwrap_or_default() {
+                        input.update(cx, |input, cx| input.select_all(window, cx));
+                    }
+                }
                 InputEvent::PressEnter {
                     secondary: false,
-                    shift: false
+                    shift: false,
+                } => {
+                    let value = input.read(cx).value();
+                    let _ = view.update(cx, |this, cx| this.submit_file_address(id, value, cx));
                 }
-            ) {
-                let value = state.read(cx).value();
-                let _ = view.update(cx, |this, cx| this.submit_file_address(id, &value, cx));
-            }
+                _ => {}
+            });
+        tab.files.address = Some(FileAddress {
+            input,
+            _subscription: subscription,
+            synced_directory: directory,
+            submitted: None,
         });
-        state.update(cx, |state, cx| {
-            state.focus(window, cx);
-            state.select_all(window, cx);
-        });
-        tab.files.address = Some((state, subscription));
-        cx.notify();
     }
 
-    fn submit_file_address(&mut self, id: u64, value: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab(id) else {
+    fn submit_file_address(&mut self, id: u64, value: SharedString, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab(id).filter(|tab| tab.has_file_browser()) else {
             return;
         };
-        let Some(path) = resolve_file_address(&tab.files.directory, &tab.files.home, value) else {
+        let Some(path) = resolve_file_address(&tab.files.directory, &tab.files.home, &value) else {
             self.announce("请输入有效的 SFTP 路径", cx);
             return;
         };
-        self.cancel_file_address(id, cx);
         self.list(id, path, cx);
+        if let Some(tab) = self.tab_mut(id)
+            && let Some(address) = &mut tab.files.address
+        {
+            address.submitted = Some((tab.files.listing, value));
+        }
     }
 
-    fn cancel_file_address(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.files.address = None;
-            cx.notify();
+    fn revert_file_address(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut(id)
+            && let Some(address) = &mut tab.files.address
+        {
+            address.set_directory(&tab.files.directory, window, cx);
         }
     }
 
@@ -1941,34 +1953,20 @@ impl VisibleFileRows {
     }
 }
 
-fn breadcrumbs(directory: &str, width: Pixels, local: bool) -> Vec<(String, String)> {
-    let mut path = String::new();
-    let mut parts: Vec<_> = if local {
-        let mut parts = Path::new(directory)
-            .ancestors()
-            .filter(|path| path.is_absolute())
-            .filter_map(|path| {
-                let value = path.to_str()?;
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_else(|| value.trim_end_matches(['\\', '/']));
-                Some((name.to_owned(), value.to_owned()))
-            })
-            .collect::<Vec<_>>();
-        parts.reverse();
-        parts
-    } else {
-        directory
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                path.push('/');
-                path.push_str(part);
-                (part.to_owned(), path.clone())
-            })
-            .collect()
-    };
+fn breadcrumbs(directory: &str, width: Pixels) -> Vec<(String, String)> {
+    let mut parts: Vec<_> = Path::new(directory)
+        .ancestors()
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| {
+            let value = path.to_str()?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_else(|| value.trim_end_matches(['\\', '/']));
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect();
+    parts.reverse();
     let max_chars = (f32::from(width) - 108.).max(16.) as usize / 7;
     let mut chars = parts
         .iter()
