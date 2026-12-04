@@ -9,6 +9,10 @@ on:
         description: Existing release tag to build and add macOS and Linux packages to
         type: string
         required: true
+      reuse_macos:
+        description: Build Linux packages and use the macOS packages already on this release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,18 +26,31 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      unix: ${{ steps.tag.outputs.unix }}
     steps:
       - name: Validate release tag
         id: tag
         env:
           TAG: ${{ inputs.release_tag || github.ref_name }}
           GH_TOKEN: ${{ github.token }}
+          REUSE_MACOS: ${{ inputs.reuse_macos }}
+          UNIX_MATRIX: >-
+            [
+              {"runner":"macos-15","platform":"macos","arch":"arm64"},
+              {"runner":"macos-15-intel","platform":"macos","arch":"x86_64"},
+              {"runner":"ubuntu-24.04","platform":"linux","arch":"amd64"},
+              {"runner":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}
+            ]
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            gh release view "$TAG" --repo "$GITHUB_REPOSITORY"
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent
           fi
+          matrix=$(jq -c --arg reuse "$REUSE_MACOS" '
+            if $reuse == "true" then map(select(.platform == "linux")) else . end
+          ' <<< "$UNIX_MATRIX")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "unix=$matrix" >> "$GITHUB_OUTPUT"
 
   windows:
     needs: version
@@ -46,11 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: macos-15, platform: macos, arch: arm64 }
-          - { runner: macos-15-intel, platform: macos, arch: x86_64 }
-          - { runner: ubuntu-24.04, platform: linux, arch: amd64 }
-          - { runner: ubuntu-24.04-arm, platform: linux, arch: arm64 }
+        include: ${{ fromJSON(needs.version.outputs.unix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -131,8 +144,12 @@ jobs:
         env:
           TAG: ${{ needs.version.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
+          REUSE_MACOS: ${{ inputs.reuse_macos }}
         run: |
           base="CapTerm-${TAG#v}"
+          if [[ "$REUSE_MACOS" == true ]]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$base-macos-*.dmg"
+          fi
           unix=("$base-linux-amd64.deb" "$base-linux-arm64.deb" \
                 "$base-macos-arm64.dmg" "$base-macos-x86_64.dmg")
           sha256sum "${unix[@]}" > SHA256SUMS-unix.txt
