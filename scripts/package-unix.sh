@@ -119,13 +119,15 @@ EOF
         dpkg-deb --root-owner-group --build "$stage" "$deb"
         sudo apt-get install -y "$deb"
         cmp "$binary" /usr/bin/capterm
+        # Older tags use the short title when rebuilding their packages.
+        version_pattern=${version//./[.]}
         env -u WAYLAND_DISPLAY xvfb-run -a bash -euc '
             capterm &
             pid=$!
             trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
-            timeout 30s xdotool search --sync --onlyvisible --name "^CapTerm$" >/dev/null
+            timeout 30s xdotool search --sync --onlyvisible --name "$1" >/dev/null
             kill -0 "$pid"
-        '
+        ' _ "^CapTerm( v${version_pattern})?$"
         ;;
     *)
         echo "Unsupported packaging platform: $platform" >&2
