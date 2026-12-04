@@ -614,6 +614,11 @@ impl Workbench {
     }
 
     fn top(&self, p: Palette, mono: SharedString, width: Pixels, cx: &Context<Self>) -> TitleBar {
+        let files_open = if self.compact {
+            self.drawer == Some(Drawer::Files)
+        } else {
+            self.left_visible
+        };
         let logo = img(app_icon()).size(px(22.)).flex_shrink_0();
         TitleBar::new()
             .h(px(40.))
@@ -631,14 +636,13 @@ impl Workbench {
                             .font_weight(FontWeight::BOLD)
                             .child("CapTerm"),
                     )
-                    .when(width >= px(960.), |bar| {
-                        bar.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(p.muted)
-                                .child("默认工作区"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(crate::updates::VERSION),
+                    ),
             )
             .child(
                 row()
@@ -699,17 +703,22 @@ impl Workbench {
                             .child(
                                 chrome_icon_tool(
                                     "toggle-files",
-                                    IconName::PanelLeft,
-                                    self.settings
-                                        .shortcuts
-                                        .with_label(ShortcutAction::ToggleFiles, "文件面板"),
+                                    if files_open {
+                                        IconName::PanelLeftClose
+                                    } else {
+                                        IconName::PanelLeftOpen
+                                    },
+                                    self.settings.shortcuts.with_label(
+                                        ShortcutAction::ToggleFiles,
+                                        if files_open {
+                                            "收起文件面板"
+                                        } else {
+                                            "展开文件面板"
+                                        },
+                                    ),
                                     p,
                                 )
-                                .when(
-                                    self.left_visible && !self.compact
-                                        || self.drawer == Some(Drawer::Files),
-                                    |el| el.text_color(p.accent),
-                                )
+                                .when(files_open, |el| el.text_color(p.accent))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_left(cx))),
                             )
                             .child(
@@ -1034,12 +1043,14 @@ impl Workbench {
         let name = SharedString::from(tab.name().to_owned());
         let drag_name = name.clone();
         let selected = self.active == Some(id) && self.active_file_editor.is_none();
+        let foreground = if selected { p.ink } else { p.muted };
         let agent = tab.observed_terminal.agent_running;
         let symbol = tab
             .profile()
             .map(|profile| profile_icon(self.settings.session_icon(&profile.id), profile.protocol));
         row()
             .id(("session-tab-drop", id))
+            .group("session-tab")
             .h_full()
             .relative()
             .gap(px(3.))
@@ -1047,6 +1058,8 @@ impl Workbench {
             .border_r_1()
             .border_color(p.line)
             .bg(if selected { p.base } else { p.app })
+            .text_color(foreground)
+            .hover(|style| style.bg(p.hover).text_color(p.ink))
             .drag_over::<TabDrag>(move |style, drag, _, _| {
                 if drag.0 == id {
                     style
@@ -1084,8 +1097,6 @@ impl Workbench {
                         })
                     })
                     .tab_stop(true)
-                    .text_color(if selected { p.ink } else { p.muted })
-                    .hover(|style| style.bg(p.hover))
                     .child(status_dot(tab.phase, p, 7.))
                     .when_some(symbol, |el, symbol| {
                         el.child(div().flex_shrink_0().child(icon(symbol, 13., p.muted)))
@@ -1111,6 +1122,8 @@ impl Workbench {
             )
             .child(
                 tab_close_tool(("close-session-tab", id), IconName::X, "关闭标签", p)
+                    .text_color(foreground)
+                    .group_hover("session-tab", |style| style.text_color(p.ink))
                     .mr(px(5.))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.close_tab(id, window, cx)),
@@ -1539,7 +1552,10 @@ impl Workbench {
         };
         let narrow = width < px(650.);
         let completions = tab
-            .filter(|tab| tab.draft.focus_handle(cx).is_focused(window))
+            .filter(|tab| {
+                self.settings.terminal_auto_completion
+                    && tab.draft.focus_handle(cx).is_focused(window)
+            })
             .map(|tab| tab.sender_completions(&self.settings.snippets, cx))
             .unwrap_or_default();
         let weak = cx.weak_entity();

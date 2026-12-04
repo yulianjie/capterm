@@ -1,6 +1,7 @@
 //! A native VT viewport driven by raw bytes from an interactive SSH PTY.
 
 mod cell_graphics;
+pub(crate) mod completion;
 pub(crate) mod highlight;
 mod input;
 mod nested_telnet;
@@ -30,6 +31,7 @@ use alacritty_terminal::{
     vte::ansi::Processor,
 };
 use chrono::{DateTime, Local};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, DispatchPhase,
     Div, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
@@ -45,10 +47,11 @@ use gpui_kit::{
     div, point, px, rgb, size,
 };
 
+use completion::{Completion, Shell, ShellInput};
 use highlight::LinuxHighlights;
 use osc::{Marker, Scanner};
 use paint::{Frame, FrameOptions, Palette, color_components, terminal_font};
-use parser::{KeyboardProtocol, ParserHandler, SyncTimeout, Tracking};
+use parser::{KeyboardProtocol, ParserHandler, PowerShellPadding, SyncTimeout, Tracking};
 use search::Search;
 use timeline::{Stamp, Timeline};
 
@@ -264,6 +267,7 @@ pub struct TerminalView {
     term: Term<TerminalEvents>,
     parser: Processor<SyncTimeout>,
     keyboard: KeyboardProtocol,
+    powershell_padding: Option<PowerShellPadding>,
     sync_flush: Option<(Instant, Task<()>)>,
     events: TerminalEvents,
     send: Box<dyn Fn(TerminalCommand)>,
@@ -293,6 +297,7 @@ pub struct TerminalView {
     notification_serial: u64,
     prompt_serial: u64,
     prompt: Option<(u64, String)>,
+    completion: Completion,
     fullscreen: Option<(Instant, Option<String>)>,
     last_program: Option<String>,
     clipboard_request: Option<String>,
@@ -338,6 +343,7 @@ impl TerminalView {
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             keyboard: KeyboardProtocol::default(),
+            powershell_padding: None,
             sync_flush: None,
             events,
             send: Box::new(send),
@@ -367,6 +373,7 @@ impl TerminalView {
             notification_serial: 0,
             prompt_serial: 0,
             prompt: None,
+            completion: Completion::new(),
             fullscreen: None,
             last_program: None,
             clipboard_request: None,
@@ -417,8 +424,19 @@ impl TerminalView {
         self.manual_raw || self.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    pub(crate) fn enable_powershell_padding_fix(&mut self) {
+        self.powershell_padding = Some(PowerShellPadding::default());
+    }
+
+    fn flush_powershell_padding(&mut self) {
+        if let Some(padding) = &mut self.powershell_padding {
+            padding.flush(&mut self.term);
+        }
+    }
+
     pub fn set_raw(&mut self, raw: bool, cx: &mut Context<Self>) {
         if self.manual_raw != raw {
+            self.flush_powershell_padding();
             self.manual_raw = raw;
             if raw {
                 self.term.scroll_display(Scroll::Bottom);
@@ -515,6 +533,27 @@ impl TerminalView {
         self.prompt_serial
     }
 
+    pub(crate) fn configure_completion(&mut self, shell: Option<Shell>, snippets: &[String]) {
+        self.completion.configure(shell, snippets);
+    }
+
+    fn completion_input(&self) -> Option<ShellInput> {
+        if self.completion.shell.is_none()
+            || self.raw()
+            || self.agent_name().is_some()
+            || self.search.open
+            || self.clipboard_request.is_some()
+            || self.mode().intersects(TermMode::MOUSE_MODE)
+            || !self.preedit.text.is_empty()
+            || self.term.selection.is_some()
+            || self.term.grid().display_offset() != 0
+            || self.timeline_offset != 0
+        {
+            return None;
+        }
+        self.timeline.shell_input(self.term.grid())
+    }
+
     pub fn prompt_text(&self) -> Option<&str> {
         let (number, row) = self.prompt.as_ref()?;
         Some(self.timeline.captured_prompt(*number).unwrap_or(row))
@@ -564,6 +603,7 @@ impl TerminalView {
         if self.parser.sync_timeout().deadline().is_some() {
             self.finish_sync(now, cx);
         }
+        self.flush_powershell_padding();
         if self.mode().contains(TermMode::ALT_SCREEN) {
             self.advance(b"\x1b[?1049l", now, cx);
         }
@@ -572,6 +612,7 @@ impl TerminalView {
         self.title_agent = None;
         self.agent_started = None;
         self.clipboard_request = None;
+        self.completion.clear();
         cx.notify();
     }
 
@@ -638,6 +679,10 @@ impl TerminalView {
                 keyboard: &mut self.keyboard,
                 events: &self.events,
                 synchronized_output,
+                powershell_padding: self
+                    .powershell_padding
+                    .as_mut()
+                    .filter(|_| !self.manual_raw),
                 tracking: Some(Tracking {
                     timeline: &mut self.timeline,
                     reflow: &mut self.primary_snapshot,
@@ -729,6 +774,10 @@ impl TerminalView {
             keyboard: &mut self.keyboard,
             events: &self.events,
             synchronized_output,
+            powershell_padding: self
+                .powershell_padding
+                .as_mut()
+                .filter(|_| !self.manual_raw),
             tracking: Some(Tracking {
                 timeline: &mut self.timeline,
                 reflow: &mut self.primary_snapshot,
@@ -800,11 +849,14 @@ impl TerminalView {
 
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = self.preedit.commit(text);
+        let input = self.completion_input();
+        self.completion.edit(input, &bytes);
         self.send_input(bytes, cx);
         cx.notify();
     }
 
     pub fn send_draft(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) {
+        self.completion.clear();
         let bytes = if execute {
             self.timeline.start_fallback(Local::now());
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -999,6 +1051,7 @@ impl TerminalView {
         let grid_changed = self.size.cols != size.cols || self.size.rows != size.rows;
         self.size = size;
         if grid_changed {
+            self.flush_powershell_padding();
             let alternate = self.mode().contains(TermMode::ALT_SCREEN);
             let logical = (!alternate).then(|| self.timeline.before_resize(self.term.grid()));
             self.term.resize(size);
@@ -1024,6 +1077,7 @@ impl TerminalView {
         if !focused {
             self.preedit.clear();
             self.ruler_drag = None;
+            self.completion.clear();
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             let message = if focused { b"\x1b[I" } else { b"\x1b[O" };
@@ -1298,6 +1352,11 @@ impl TerminalView {
             }
             return;
         }
+        if self.completion_key(key, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let clipboard_shortcut = m.platform || (m.control && m.shift && !m.alt);
         let copied = (key.key == "c" && (clipboard_shortcut || (m.control && !m.shift && !m.alt)))
             .then(|| self.term.selection_to_string())
@@ -1326,6 +1385,9 @@ impl TerminalView {
                 if !self.raw()
                     && input::is_line_enter(key, mode | self.keyboard.mode(mode), self.shift_enter)
                 {
+                    if let Some(input) = self.completion_input() {
+                        self.completion.submitted(&input);
+                    }
                     self.timeline.start_fallback(Local::now());
                     if let Some((_, prompt)) = &self.prompt {
                         let grid = self.term.grid();
@@ -1353,6 +1415,15 @@ impl TerminalView {
         if let Some(bytes) =
             input::key_bytes(key, mode | self.keyboard.mode(mode), self.shift_enter)
         {
+            let input = self.completion_input();
+            if !key.modifiers.modified() && matches!(key.key.as_str(), "left" | "right") {
+                self.completion.move_cursor(input, key.key == "left");
+            } else {
+                self.completion.edit(input, &bytes);
+            }
+            if self.completion.shell.is_some() {
+                cx.notify();
+            }
             self.send_input(bytes, cx);
             true
         } else {
@@ -1364,17 +1435,173 @@ impl TerminalView {
         if !self.preedit.text.is_empty() {
             return;
         }
-        self.send_key(
-            &Keystroke {
-                key: "tab".into(),
-                key_char: None,
-                modifiers: Modifiers {
-                    shift,
-                    ..Modifiers::default()
-                },
+        let key = Keystroke {
+            key: "tab".into(),
+            key_char: None,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
             },
-            cx,
-        );
+        };
+        if !self.completion_key(&key, cx) {
+            self.send_key(&key, cx);
+        }
+    }
+
+    fn completion_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let modifiers = key.modifiers;
+        let name = key.key.as_str();
+        let history = name == "r"
+            && modifiers.alt
+            && !modifiers.control
+            && !modifiers.shift
+            && !modifiers.platform;
+        if !history
+            && (modifiers.modified() || !matches!(name, "up" | "down" | "enter" | "tab" | "escape"))
+        {
+            return false;
+        }
+        let Some(input) = self.completion_input() else {
+            return false;
+        };
+        if history {
+            if !self.completion.open_history(&input) {
+                return false;
+            }
+        } else {
+            let candidates = self.completion.candidates(&input);
+            let count = candidates.len();
+            if count == 0 {
+                return false;
+            }
+            match name {
+                "up" => {
+                    self.completion.selected = Some(
+                        self.completion
+                            .selected
+                            .and_then(|index| index.checked_sub(1))
+                            .unwrap_or(count - 1),
+                    );
+                }
+                "down" => {
+                    self.completion.selected = Some(
+                        self.completion
+                            .selected
+                            .map_or(0, |index| (index + 1) % count),
+                    );
+                }
+                "enter" | "tab" => {
+                    if let Some(candidate) = self
+                        .completion
+                        .selected
+                        .and_then(|index| candidates.get(index))
+                    {
+                        self.type_text(&candidate.insert, cx);
+                    } else {
+                        return false;
+                    }
+                }
+                "escape" => self.completion.dismiss(),
+                _ => return false,
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn render_completion(&self, palette: Palette, cx: &Context<Self>) -> Option<Div> {
+        let geometry = self.geometry?;
+        let input = self.completion_input()?;
+        let candidates = self.completion.candidates(&input);
+        if candidates.is_empty() {
+            return None;
+        }
+        let cursor = self.term.grid().cursor.point;
+        let row = self
+            .line_map
+            .iter()
+            .position(|line| *line == Some(cursor.line))?;
+        let width = px(360.).min(geometry.bounds.size.width - px(8.));
+        let row_height = px(24.);
+        let height = row_height * candidates.len() as f32 + px(30.);
+        let left = (geometry.grid.origin.x - geometry.bounds.origin.x
+            + geometry.cell_width * cursor.column.0 as f32)
+            .clamp(
+                px(4.),
+                (geometry.bounds.size.width - width - px(4.)).max(px(4.)),
+            );
+        let cursor_top =
+            geometry.grid.origin.y - geometry.bounds.origin.y + geometry.line_height * row as f32;
+        let below = cursor_top + geometry.line_height;
+        let top = if below + height <= geometry.bounds.size.height {
+            below
+        } else {
+            (cursor_top - height).max(px(0.))
+        };
+        Some(
+            div()
+                .absolute()
+                .left(left)
+                .top(top)
+                .w(width)
+                .p(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.border()))
+                .bg(rgb(palette.raised()))
+                .shadow_md()
+                .children(
+                    candidates
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, candidate)| {
+                            let expected = input.clone();
+                            let insert = candidate.insert;
+                            div()
+                                .id(("terminal-completion", index))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .h(row_height)
+                                .px(px(6.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.text()))
+                                .when(self.completion.selected == Some(index), |row| {
+                                    row.bg(rgb(palette.active()))
+                                })
+                                .hover(|row| row.bg(rgb(palette.active())))
+                                .child(div().flex_1().min_w_0().truncate().child(candidate.text))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.secondary()))
+                                        .child(candidate.source.label()),
+                                )
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if view.completion_input().as_ref() == Some(&expected)
+                                        && view
+                                            .completion
+                                            .candidates(&expected)
+                                            .iter()
+                                            .any(|candidate| candidate.insert == insert)
+                                    {
+                                        view.type_text(&insert, cx);
+                                    }
+                                }))
+                        }),
+                )
+                .child(
+                    div()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.secondary()))
+                        .child("↑↓ 选择　Tab / Enter 插入　Esc 关闭"),
+                ),
+        )
     }
 
     fn mouse_reporting(&self, modifiers: Modifiers) -> bool {
@@ -1888,6 +2115,11 @@ impl Render for TerminalView {
             .size_full()
             .overflow_hidden()
             .child(viewport);
+        if self.focus.is_focused(window)
+            && let Some(completion) = self.render_completion(palette, cx)
+        {
+            viewport = viewport.child(completion);
+        }
         if self.search.open {
             viewport = viewport.child(self.render_search(palette, cx));
         }

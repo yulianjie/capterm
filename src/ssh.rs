@@ -87,6 +87,7 @@ pub struct RemoteEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
     pub hidden: bool,
     pub size: Option<u64>,
     pub mtime: Option<u32>,
@@ -887,32 +888,14 @@ impl Connection {
     pub async fn list(&self, path: &str) -> Result<(String, Vec<RemoteEntry>)> {
         let sftp = self.sftp().await?;
         let path = sftp.canonicalize(path).await?;
-        let mut entries = sftp
-            .read_dir(&path)
-            .await?
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                if !valid_remote_name(&name) {
-                    return None;
-                }
-                let metadata = entry.metadata();
-                Some(RemoteEntry {
-                    path: join_remote(&path, &name),
-                    hidden: name.starts_with('.'),
-                    name,
-                    is_dir: entry.file_type().is_dir(),
-                    size: metadata.size,
-                    mtime: metadata.mtime,
-                    permissions: metadata.permissions,
-                })
-            })
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let entries = files::read_directory(&sftp, &path).await?;
         Ok((path, entries))
+    }
+
+    pub(crate) async fn list_branch(&self, path: &str) -> Result<Vec<RemoteEntry>> {
+        let sftp = self.sftp().await?;
+        // Keep paths under the branch the user expanded, including symlink aliases.
+        files::read_directory(&sftp, path).await
     }
 
     pub async fn metrics(&self) -> Result<Metrics> {
@@ -1800,6 +1783,9 @@ mod tests {
     const METRIC_SAMPLE: &[u8] = b"platform Linux\nos Test Linux\ncpu 1000000000000 500000000000\nmemory 1048576 262144\nswap 0 0\nload 0.42 0.44 0.48\nuptime 3600\ndisk 68% 680000 1000000 /volume with spaces\nnet en0 10000 20000\nprocess 12 125.3 8.5 build worker\n";
     const FIXTURE_TEXT: &str = "capterm\r\n你好\r\n";
     const FIXTURE_PATH: &str = "/fixture/notes.txt";
+    const FIXTURE_DIRECTORY: &str = "/fixture/config";
+    const FIXTURE_DIRECTORY_LINK: &str = "/fixture/config-link";
+    const FIXTURE_BROKEN_LINK: &str = "/fixture/missing-link";
     const FIXTURE_LARGE_PATH: &str = "/fixture/large.log";
     const FIXTURE_FOLLOW_PATH: &str = "/fixture/follow.log";
     const FIXTURE_LARGE_SIZE: u64 = 64 * crate::file_text::MEBIBYTE;
@@ -2028,12 +2014,32 @@ mod tests {
         assert!(error.to_string().contains("SFTP subsystem"));
         let (directory, entries) = connection.list(".").await?;
         assert_eq!(directory, "/fixture");
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 4);
         assert!(entries[0].is_dir);
-        assert_eq!(entries[0].path, "/fixture/config");
-        assert_eq!(entries[1].path, FIXTURE_PATH);
-        assert_eq!(entries[1].mtime, Some(FIXTURE_MTIME));
-        assert_eq!(entries[1].size, Some(FIXTURE_TEXT.len() as u64));
+        assert_eq!(entries[0].path, FIXTURE_DIRECTORY);
+        let link = &entries[1];
+        assert_eq!(link.path, FIXTURE_DIRECTORY_LINK);
+        assert!(link.is_dir && link.is_symlink);
+        assert_eq!(entries[2].path, FIXTURE_BROKEN_LINK);
+        assert!(entries[2].is_symlink && !entries[2].is_dir);
+        assert_eq!(entries[3].path, FIXTURE_PATH);
+        assert_eq!(entries[3].mtime, Some(FIXTURE_MTIME));
+        assert_eq!(entries[3].size, Some(FIXTURE_TEXT.len() as u64));
+        let children = connection.list_branch(FIXTURE_DIRECTORY_LINK).await?;
+        assert_eq!(children[0].path, "/fixture/config-link/nested.txt");
+        let (resolved, children) = connection.list(FIXTURE_DIRECTORY_LINK).await?;
+        assert_eq!(resolved, FIXTURE_DIRECTORY);
+        assert_eq!(children[0].path, "/fixture/config/nested.txt");
+        connection
+            .mutate_remote(RemoteMutation::Delete(link.clone()))
+            .await?;
+        let (_, entries) = connection.list(".").await?;
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.path == FIXTURE_DIRECTORY_LINK)
+        );
+        assert_eq!(connection.list_branch(FIXTURE_DIRECTORY).await?.len(), 1);
         let text = connection
             .open_remote_text(FIXTURE_PATH, TextEncoding::Utf8, 5)
             .await?
@@ -2611,6 +2617,8 @@ mod tests {
                             FIXTURE_PATH.to_owned(),
                             (FIXTURE_TEXT.as_bytes().to_vec(), fixture_file_attrs()),
                         ),
+                        fixture_link(FIXTURE_DIRECTORY_LINK, FIXTURE_DIRECTORY),
+                        fixture_link(FIXTURE_BROKEN_LINK, "/fixture/missing"),
                         (FIXTURE_FOLLOW_PATH.to_owned(), (log, log_attributes)),
                         (
                             FIXTURE_LARGE_PATH.to_owned(),
@@ -2898,37 +2906,73 @@ mod tests {
         }
 
         async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-            assert!(matches!(path.as_str(), "." | "/fixture"));
+            let path = match path.as_str() {
+                "." | "/fixture" => "/fixture",
+                FIXTURE_DIRECTORY | FIXTURE_DIRECTORY_LINK => FIXTURE_DIRECTORY,
+                _ => return Err(StatusCode::NoSuchFile),
+            };
             Ok(Name {
                 id,
-                files: vec![SftpFile::dummy("/fixture")],
+                files: vec![SftpFile::dummy(path)],
             })
         }
 
         async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-            assert_eq!(path, "/fixture");
+            if path != "/fixture"
+                && !self
+                    .stat(id, path.clone())
+                    .await?
+                    .attrs
+                    .file_type()
+                    .is_dir()
+            {
+                return Err(StatusCode::Failure);
+            }
             self.sent_directory = false;
             Ok(Handle { id, handle: path })
         }
 
         async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-            assert_eq!(handle, "/fixture");
             if std::mem::replace(&mut self.sent_directory, true) {
                 return Err(StatusCode::Eof);
             }
-            Ok(Name {
-                id,
-                files: vec![
+            let files = if handle == "/fixture" {
+                let mut entries = vec![
                     SftpFile::new("notes.txt", fixture_file_attrs()),
-                    SftpFile::new(
-                        "config",
-                        FileAttributes {
-                            permissions: Some(0o040755),
-                            ..Default::default()
-                        },
-                    ),
-                ],
-            })
+                    SftpFile::new("config", fixture_directory_attrs()),
+                ];
+                let files = self.files.lock().unwrap();
+                entries.extend(files.iter().filter_map(|(path, (_, attrs))| {
+                    attrs
+                        .file_type()
+                        .is_symlink()
+                        .then(|| SftpFile::new(path.rsplit('/').next().unwrap(), attrs.clone()))
+                }));
+                entries
+            } else {
+                vec![SftpFile::new("nested.txt", fixture_file_attrs())]
+            };
+            Ok(Name { id, files })
+        }
+
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            if path == FIXTURE_DIRECTORY {
+                return Ok(Attrs {
+                    id,
+                    attrs: fixture_directory_attrs(),
+                });
+            }
+            let files = self.files.lock().unwrap();
+            let (contents, attrs) = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+            let attrs = if attrs.file_type().is_symlink() {
+                if contents != FIXTURE_DIRECTORY.as_bytes() {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                fixture_directory_attrs()
+            } else {
+                attrs.clone()
+            };
+            Ok(Attrs { id, attrs })
         }
 
         async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -3093,5 +3137,25 @@ mod tests {
             mtime: Some(FIXTURE_MTIME),
             ..Default::default()
         }
+    }
+
+    fn fixture_directory_attrs() -> FileAttributes {
+        FileAttributes {
+            permissions: Some(0o040755),
+            ..Default::default()
+        }
+    }
+
+    fn fixture_link(path: &str, target: &str) -> (String, (Vec<u8>, FileAttributes)) {
+        (
+            path.to_owned(),
+            (
+                target.as_bytes().to_vec(),
+                FileAttributes {
+                    permissions: Some(0o120777),
+                    ..Default::default()
+                },
+            ),
+        )
     }
 }

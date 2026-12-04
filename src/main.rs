@@ -9,6 +9,7 @@ mod shortcuts;
 mod ssh;
 mod telnet;
 mod terminal;
+mod updates;
 mod workbench;
 
 fn main() {

@@ -6,6 +6,7 @@ use russh_sftp::client::error::Error as SftpError;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::file_text::{
     FileText, MEBIBYTE, PREVIEW_BYTES, SaveTextResult, TEXT_PROBE_BYTES, TextEncoding, decode_tail,
@@ -18,7 +19,7 @@ pub(crate) enum RemoteMutation {
     CreateFile(String),
     CreateDirectory(String),
     Rename { old: String, new: String },
-    Delete { path: String, directory: bool },
+    Delete(RemoteEntry),
     Chmod { path: String, mode: u32 },
 }
 
@@ -56,6 +57,59 @@ pub(crate) enum TransferSignal {
     Running,
     Paused,
     Cancelled,
+}
+
+pub(super) async fn read_directory(
+    sftp: &Arc<SftpSession>,
+    path: &str,
+) -> Result<Vec<RemoteEntry>> {
+    const MAX_LINK_REQUESTS: usize = 8;
+    let mut entries = Vec::new();
+    let mut links = JoinSet::new();
+    for item in sftp.read_dir(path).await? {
+        let name = item.file_name();
+        if !valid_remote_name(&name) {
+            continue;
+        }
+        let metadata = item.metadata();
+        let file_type = metadata.file_type();
+        let mut entry = RemoteEntry {
+            path: join_remote(path, &name),
+            hidden: name.starts_with('.'),
+            name,
+            is_dir: file_type.is_dir(),
+            is_symlink: file_type.is_symlink(),
+            size: metadata.size,
+            mtime: metadata.mtime,
+            permissions: metadata.permissions,
+        };
+        if entry.is_symlink {
+            let sftp = sftp.clone();
+            links.spawn(async move {
+                entry.is_dir = sftp
+                    .metadata(&entry.path)
+                    .await
+                    .is_ok_and(|target| target.file_type().is_dir());
+                entry
+            });
+            if links.len() == MAX_LINK_REQUESTS
+                && let Some(entry) = links.join_next().await
+            {
+                entries.push(entry?);
+            }
+        } else {
+            entries.push(entry);
+        }
+    }
+    while let Some(entry) = links.join_next().await {
+        entries.push(entry?);
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
 }
 
 impl Connection {
@@ -246,11 +300,11 @@ impl Connection {
                 validate_path_name(&new)?;
                 sftp.rename(old, new).await?;
             }
-            RemoteMutation::Delete { path, directory } => {
-                if directory {
-                    sftp.remove_dir(path).await?;
+            RemoteMutation::Delete(entry) => {
+                if entry.is_dir && !entry.is_symlink {
+                    sftp.remove_dir(entry.path).await?;
                 } else {
-                    sftp.remove_file(path).await?;
+                    sftp.remove_file(entry.path).await?;
                 }
             }
             RemoteMutation::Chmod { path, mode } => {

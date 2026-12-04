@@ -68,7 +68,7 @@ pub fn open(cx: &mut App) {
     options.window_bounds = Some(WindowBounds::Windowed(window_bounds));
     options.window_min_size = Some(size(px(500.), px(460.)));
     if let Some(titlebar) = &mut options.titlebar {
-        titlebar.title = Some("CapTerm".into());
+        titlebar.title = Some(format!("CapTerm {}", crate::updates::VERSION).into());
     }
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workbench::new(settings, load_error, runtime, window, cx))
@@ -1009,6 +1009,9 @@ impl Workbench {
             )
         });
         terminal.update(cx, |terminal, cx| {
+            if cfg!(windows) && matches!(session, Session::Local(LocalShell::PowerShell)) {
+                terminal.enable_powershell_padding_fix();
+            }
             terminal.set_light(self.settings.light, cx);
             terminal.set_compact(self.compact, cx);
             terminal.set_gutters(
@@ -1622,6 +1625,12 @@ fn configure_terminal(
     .then(|| linux_highlights.clone());
     terminal.set_linux_highlights(highlights, cx);
     terminal.set_clipboard_preferences(settings.osc52_write, settings.confirm_multiline_paste, cx);
+    terminal.configure_completion(
+        settings
+            .terminal_auto_completion
+            .then(|| sender::completion_shell(session)),
+        &settings.snippets,
+    );
 }
 
 async fn run_telnet(

@@ -14,15 +14,17 @@ use crate::config::{
     self, Osc52WritePreference, Settings, ShiftEnterPreference, TerminalNotificationPreference,
     ThemePreference, TimestampPreference, TransferConflictPreference,
 };
+use crate::updates;
 use crate::workbench::ui::font_family_index;
 
-const NAV: [(IconName, &str); 6] = [
+const NAV: [(IconName, &str); 7] = [
     (IconName::SunMoon, "外观"),
     (IconName::SquareTerminal, "终端"),
     (IconName::KeyRound, "SSH 与会话"),
     (IconName::ArrowUpFromLine, "文件传输"),
     (IconName::Activity, "主机监控"),
     (IconName::Keyboard, "快捷键"),
+    (IconName::Info, "关于与更新"),
 ];
 type View = WeakEntity<Workbench>;
 
@@ -1080,6 +1082,21 @@ fn terminal_settings(
             palette,
         )),
     )
+    .child(
+        settings_section("命令补全", "", palette)
+            .border_t_1()
+            .child(setting_line(
+                "显示补全建议",
+                "输入时显示候选，方向键选择，Tab 或 Enter 插入。Alt+R 打开终端命令历史。",
+                toggle_setting(
+                    "set-terminal-auto-completion",
+                    settings.terminal_auto_completion,
+                    view,
+                    |settings, value| settings.terminal_auto_completion = value,
+                ),
+                palette,
+            )),
+    )
     .child(linux_highlight_settings(settings, view, palette))
     .child(
         settings_section("终端显示", "", palette)
@@ -1588,6 +1605,83 @@ fn monitor_settings(settings: &Settings, view: &View, palette: Palette) -> Div {
     ))
 }
 
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Current,
+    Available(semver::Version),
+    Failed,
+}
+
+fn about_settings(
+    state: &Rc<RefCell<UpdateState>>,
+    runtime: &tokio::runtime::Handle,
+    palette: Palette,
+) -> Div {
+    let result = state.borrow();
+    let checking = matches!(*result, UpdateState::Checking);
+    let (message, color) = match &*result {
+        UpdateState::Idle => (String::new(), palette.dim),
+        UpdateState::Checking => ("正在检查更新…".into(), palette.dim),
+        UpdateState::Current => ("当前已是最新版本".into(), palette.green),
+        UpdateState::Available(version) => (format!("发现新版本 v{version}"), palette.accent),
+        UpdateState::Failed => ("检查更新失败，请重试".into(), palette.warn),
+    };
+    let download_url = match &*result {
+        UpdateState::Available(version) => Some(updates::release_url(version)),
+        _ => None,
+    };
+    let state = state.clone();
+    let runtime = runtime.clone();
+    settings_section("CapTerm", "", palette)
+        .child(setting_line(
+            "当前版本",
+            "",
+            div().text_color(palette.muted).child(updates::VERSION),
+            palette,
+        ))
+        .child(setting_line(
+            "软件更新",
+            "",
+            button("check-updates", "检查更新", palette)
+                .disabled(checking)
+                .on_click(move |_, window, cx| {
+                    if matches!(*state.borrow(), UpdateState::Checking) {
+                        return;
+                    }
+                    state.replace(UpdateState::Checking);
+                    window.refresh();
+                    let request = runtime.spawn(updates::check());
+                    let state = state.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let result = match request.await {
+                                Ok(Ok(Some(version))) => UpdateState::Available(version),
+                                Ok(Ok(None)) => UpdateState::Current,
+                                _ => UpdateState::Failed,
+                            };
+                            state.replace(result);
+                            let _ = cx.update(|window, _| window.refresh());
+                        })
+                        .detach();
+                }),
+            palette,
+        ))
+        .when(!message.is_empty(), |section| {
+            section.child(div().text_size(px(12.)).text_color(color).child(message))
+        })
+        .when_some(download_url, |section, url| {
+            section.child(
+                row().pt(px(8.)).child(
+                    button("open-release", "打开下载页面", palette)
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+            )
+        })
+}
+
 impl Workbench {
     pub(in crate::workbench) fn settings_dialog(
         &mut self,
@@ -1595,6 +1689,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let selected = Rc::new(Cell::new(0));
+        let update_state = Rc::new(RefCell::new(UpdateState::default()));
+        let runtime = self.runtime.handle().clone();
         let view = cx.weak_entity();
         let (shortcut_recorder, shortcut_keys) = shortcut_editor::ShortcutRecorder::new(cx);
         let idle_input = IdleInput::new(&self.settings, &view, window, cx);
@@ -1671,7 +1767,8 @@ impl Workbench {
                 2 => ssh_settings(settings, &view, palette, theme.mono_font_family.clone()),
                 3 => transfer_settings(settings, &view, palette, theme.mono_font_family.clone()),
                 4 => monitor_settings(settings, &view, palette),
-                _ => shortcut_recorder.render(settings, &view, palette, window),
+                5 => shortcut_recorder.render(settings, &view, palette, window),
+                _ => about_settings(&update_state, &runtime, palette),
             };
             styled_dialog(dialog, f32::from(width), palette).child(
                 col()

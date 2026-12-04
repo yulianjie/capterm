@@ -1,3 +1,5 @@
+mod log;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
@@ -75,7 +77,7 @@ impl FileEditor {
         let large = current.text.len() > FULL_EDITOR_BYTES;
         let text = normalize(&current.text);
         let wrap = wrap_editor_text(&text, large);
-        let language = if large { "text" } else { self.language.1 };
+        let language = editor_highlighter(self.language.1, large);
         self.baseline = self.state.update(cx, |state, cx| {
             if large != self.large {
                 state.set_highlighter(language, cx);
@@ -170,13 +172,17 @@ impl Workbench {
         let normalized = normalize(&original.text);
         let wrap = wrap_editor_text(&normalized, large);
         let state = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(if large { "text" } else { language.1 })
+            let mut state = EditorState::new(window, cx)
+                .language(editor_highlighter(language.1, large))
                 .soft_wrap(wrap)
                 .folding(!large)
                 .line_number(true)
                 .gutter_decorations_width(px(4.))
-                .default_value(normalized.as_ref())
+                .default_value(normalized.as_ref());
+            if language.1 == log::LANGUAGE {
+                log::install(&mut state, cx);
+            }
+            state
         });
         if original.readonly {
             original.text = String::new();
@@ -518,11 +524,14 @@ impl Workbench {
             return;
         }
         let state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
+                .language(log::LANGUAGE)
                 .soft_wrap(true)
                 .folding(false)
                 .line_number(false)
-                .scroll_beyond_last_line(Some(0))
+                .scroll_beyond_last_line(Some(0));
+            log::install(&mut state, cx);
+            state
         });
         let (refresh, mut signal) = watch::channel(());
         let task = cx.spawn_in(window, async move |view, cx| {
@@ -650,7 +659,7 @@ impl Workbench {
                 format!("行 {}，列 {}", editor.cursor.0 + 1, editor.cursor.1 + 1)
             },
             if editor.follow.is_some() {
-                "纯文本"
+                log::LABEL
             } else {
                 editor.language.0
             },
@@ -905,8 +914,8 @@ impl Workbench {
                     .text_color(palette.muted)
                     .text_size(px(11.))
                     .child(if following {
-                        "纯文本"
-                    } else if editor.large {
+                        log::LABEL
+                    } else if editor.large && editor.language.1 != log::LANGUAGE {
                         "大文件 · 纯文本"
                     } else {
                         editor.language.0
@@ -1175,8 +1184,23 @@ fn line_endings(text: &str) -> &'static str {
     }
 }
 
+fn editor_highlighter(language: &'static str, large: bool) -> &'static str {
+    if large && language != log::LANGUAGE {
+        "text"
+    } else {
+        language
+    }
+}
+
 fn editor_language(name: &str) -> (&'static str, &'static str) {
     let name = name.to_ascii_lowercase();
+    if name.ends_with(".log")
+        || name.rsplit_once(".log.").is_some_and(|(_, rotation)| {
+            !rotation.is_empty() && rotation.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return (log::LABEL, log::LANGUAGE);
+    }
     match name.as_str() {
         "dockerfile" => return ("Dockerfile", "dockerfile"),
         ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".profile" | "bashrc"
@@ -1205,7 +1229,20 @@ fn editor_language(name: &str) -> (&'static str, &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::editor_language;
+    use super::{editor_highlighter, editor_language, log};
+
+    #[test]
+    fn log_files_keep_highlighting_at_large_sizes() {
+        for name in ["service.log", "service.LOG", "service.log.2"] {
+            let language = editor_language(name);
+            assert_eq!(language, (log::LABEL, log::LANGUAGE));
+            assert_eq!(editor_highlighter(language.1, true), log::LANGUAGE);
+        }
+        assert_eq!(
+            editor_highlighter(editor_language("main.rs").1, true),
+            "text"
+        );
+    }
 
     #[test]
     fn bash_startup_files_use_shell_highlighting() {

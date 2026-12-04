@@ -54,6 +54,13 @@ impl FileSource {
         }
     }
 
+    async fn list_branch(&self, directory: &str) -> anyhow::Result<Vec<RemoteEntry>> {
+        match self {
+            Self::Ssh(connection) => connection.list_branch(directory).await,
+            Self::Local => local::list(directory).await.map(|(_, entries)| entries),
+        }
+    }
+
     async fn open_text(
         &self,
         path: &str,
@@ -119,6 +126,7 @@ pub(super) struct FilePane {
     pending_editors: HashMap<String, PendingEditor>,
     follow_disabled: bool,
     hide_hidden: bool,
+    address: Option<(Entity<InputState>, Subscription)>,
     filter_open: bool,
     filter: Option<(Entity<InputState>, Subscription)>,
     drop_hover: Option<(Point<Pixels>, String, usize)>,
@@ -333,11 +341,7 @@ impl Workbench {
             let operation_id = tab.operation_id;
             let events = self.events.clone();
             self.runtime.spawn(async move {
-                let result = source
-                    .list(&entry.path)
-                    .await
-                    .map(|(_, entries)| entries)
-                    .map_err(report_error);
+                let result = source.list_branch(&entry.path).await.map_err(report_error);
                 let _ = events
                     .send(Event::File(
                         operation_id,
@@ -1191,11 +1195,7 @@ impl Workbench {
         let operation_id = tab.operation_id;
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = source
-                .list(&updated)
-                .await
-                .map(|(_, entries)| entries)
-                .map_err(report_error);
+            let result = source.list_branch(&updated).await.map_err(report_error);
             let _ = events
                 .send(Event::File(
                     operation_id,
@@ -1554,6 +1554,7 @@ mod tests {
             name: "notes.txt".into(),
             path: "/srv/project/docs/notes.txt".into(),
             is_dir: false,
+            is_symlink: false,
             hidden: false,
             size: None,
             mtime: None,

@@ -57,6 +57,7 @@ fn read_directory(directory: &str) -> Result<(String, Vec<RemoteEntry>)> {
         };
         let metadata = entry.metadata().ok();
         let is_dir = metadata.as_ref().is_some_and(is_directory);
+        let is_symlink = metadata.as_ref().is_some_and(|meta| meta.is_symlink());
         let hidden = name.starts_with('.') || metadata.as_ref().is_some_and(is_hidden);
         let mtime = metadata
             .as_ref()
@@ -67,6 +68,7 @@ fn read_directory(directory: &str) -> Result<(String, Vec<RemoteEntry>)> {
             path,
             name,
             is_dir,
+            is_symlink,
             size: metadata.as_ref().map(fs::Metadata::len),
             mtime,
             permissions: None,

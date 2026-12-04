@@ -402,6 +402,7 @@ pub struct Settings {
     pub terminal_font_size: f32,
     pub terminal_line_height: f32,
     pub terminal_scrollback_lines: u64,
+    pub terminal_auto_completion: bool,
     pub ssh_terminal_type: Option<String>,
     pub kitty_keyboard: bool,
     pub synchronized_output: bool,
@@ -454,6 +455,7 @@ impl Default for Settings {
             terminal_font_size: 13.,
             terminal_line_height: 20.,
             terminal_scrollback_lines: 10_000,
+            terminal_auto_completion: true,
             ssh_terminal_type: None,
             kitty_keyboard: true,
             synchronized_output: true,
@@ -1634,6 +1636,15 @@ mod tests {
     fn legacy_settings_default_to_ten_thousand_scrollback_rows() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.scrollback_lines(), 10_000);
+    }
+
+    #[test]
+    fn legacy_settings_enable_terminal_completion_and_allow_disabling_it() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        let disabled: Settings =
+            serde_json::from_str(r#"{"terminal_auto_completion":false}"#).unwrap();
+        assert!(legacy.terminal_auto_completion);
+        assert!(!disabled.terminal_auto_completion);
     }
 
     #[test]

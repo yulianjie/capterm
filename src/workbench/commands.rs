@@ -665,6 +665,7 @@ impl Workbench {
                         let mut settings = view.settings.clone();
                         settings.snippets.push(current.clone());
                         if view.persist(settings, cx) {
+                            view.apply_terminal_preferences(cx);
                             view.announce("已保存命令片段", cx);
                         }
                     },

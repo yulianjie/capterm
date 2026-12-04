@@ -13,7 +13,10 @@ use alacritty_terminal::{
 };
 use chrono::{DateTime, Local};
 
-use super::prompt::{Prompt, PromptColors};
+use super::{
+    completion::ShellInput,
+    prompt::{Prompt, PromptColors, cell_chars},
+};
 
 #[derive(Clone, Copy, Default)]
 pub enum TimestampFormat {
@@ -62,6 +65,26 @@ pub(super) struct CommandBlock {
     pub(super) last_line: Option<u64>,
     pub(super) collapsed: bool,
     prompt: Option<Prompt>,
+    edit_prompt: Option<EditPrompt>,
+}
+
+struct EditPrompt {
+    column: usize,
+    text: String,
+}
+
+impl EditPrompt {
+    fn capture(grid: &Grid<Cell>, line: Line) -> Option<Self> {
+        let cursor = grid.cursor.point.column.0;
+        let row = &grid[line];
+        (!grid.cursor.input_needs_wrap
+            && !wraps(grid, line)
+            && !row[Column(cursor)..].iter().any(has_text))
+        .then(|| Self {
+            column: cursor,
+            text: cells_text(&row[..Column(cursor)]),
+        })
+    }
 }
 
 impl CommandBlock {
@@ -73,6 +96,7 @@ impl CommandBlock {
             last_line: None,
             collapsed: false,
             prompt: None,
+            edit_prompt: None,
         }
     }
 
@@ -88,6 +112,33 @@ impl Timeline {
 
     pub(super) fn captured_prompt(&self, number: u64) -> Option<&str> {
         Some(self.commands.get(&number)?.prompt.as_ref()?.text())
+    }
+
+    pub(super) fn shell_input(&self, grid: &Grid<Cell>) -> Option<ShellInput> {
+        let number = self.active_command?;
+        let block = self.commands.get(&number)?;
+        let prompt = block.edit_prompt.as_ref()?;
+        let cursor = grid.cursor.point;
+        let row = &grid[cursor.line];
+        if block.started.is_some()
+            || block.last_line.is_some()
+            || self.stamp(grid, cursor.line)?.number != number
+            || self.logical_start(grid, cursor.line, number) != cursor.line
+            || wraps(grid, cursor.line)
+            || grid.cursor.input_needs_wrap
+            || cursor.column.0 < prompt.column
+            || row[cursor.column].flags.contains(Flags::WIDE_CHAR_SPACER)
+            || cells_text(&row[..Column(prompt.column)]) != prompt.text
+        {
+            return None;
+        }
+        Some(ShellInput {
+            prompt: number,
+            before: cells_text(&row[Column(prompt.column)..cursor.column]),
+            after: cells_text(&row[cursor.column..row.line_length().max(cursor.column)])
+                .trim_end()
+                .to_owned(),
+        })
     }
 
     pub(super) fn touch(
@@ -364,6 +415,9 @@ impl Timeline {
             let first = self.logical_start(grid, line, number);
             if let Some(block) = self.commands.get_mut(&number) {
                 block.prompt = Prompt::capture(grid, first, column);
+                if first == line {
+                    block.edit_prompt = EditPrompt::capture(grid, line);
+                }
             }
         }
     }
@@ -480,8 +534,16 @@ impl Timeline {
         };
         let text = row_text(grid, line);
         let prompt = text.trim_end();
-        let cursor = grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap);
         let has_prompt_suffix = prompt.ends_with(['$', '#', '❯', '%', '>']);
+        let recognizable = is_powershell_prompt(prompt)
+            || is_cmd_prompt(prompt)
+            || is_minimal_shell_prompt(prompt)
+            || has_prompt_suffix
+                && prompt.split_whitespace().next().is_some_and(|part| {
+                    (part.contains('@') && (part.contains(':') || prompt.contains(' ')))
+                        || matches!(part, "❯" | "%")
+                });
+        let cursor = grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap);
         let styled_prompt = if has_prompt_suffix
             && self
                 .commands
@@ -496,8 +558,7 @@ impl Timeline {
             None
         };
         if styled_prompt.is_some()
-            || is_powershell_prompt(prompt)
-            || is_minimal_shell_prompt(prompt)
+            || recognizable
             || has_prompt_suffix
                 && prompt.split_whitespace().next().is_some_and(|part| {
                     part.contains('@')
@@ -521,6 +582,9 @@ impl Timeline {
                 .commands
                 .entry(stamp.number)
                 .or_insert_with(CommandBlock::new);
+            if recognizable && block.edit_prompt.is_none() && block.started.is_none() {
+                block.edit_prompt = EditPrompt::capture(grid, line);
+            }
             if let Some(prompt) = styled_prompt {
                 block.prompt = Some(prompt);
             }
@@ -552,6 +616,29 @@ impl Timeline {
             .retain(|number, block| block.last_line.unwrap_or(*number) >= oldest);
         self.systems.retain(|number, _| *number >= oldest);
     }
+}
+
+fn is_cmd_prompt(prompt: &str) -> bool {
+    let bytes = prompt.as_bytes();
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && prompt
+            .strip_suffix('>')
+            .is_some_and(|path| !path.contains(['>', '<', '|', '"']))
+}
+
+fn cells_text(cells: &[Cell]) -> String {
+    cells
+        .iter()
+        .filter(|cell| {
+            !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        })
+        .flat_map(cell_chars)
+        .collect()
 }
 
 fn is_minimal_shell_prompt(prompt: &str) -> bool {
@@ -648,6 +735,56 @@ fn row_text_hash(grid: &Grid<Cell>, line: Line) -> Option<NonZeroU64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_grid_line(grid: &mut Grid<Cell>, text: &str) {
+        for (column, ch) in text.chars().enumerate() {
+            grid[Line(0)][Column(column)].c = ch;
+        }
+        grid.cursor.point.column = Column(text.chars().count());
+    }
+
+    #[test]
+    fn shell_completion_reads_only_the_current_marked_command_and_preserves_the_suffix() {
+        let mut grid = Grid::<Cell>::new(2, 80, 0);
+        let mut timeline = Timeline::default();
+        let now = Local::now();
+        timeline.prompt(&grid, now);
+        write_grid_line(&mut grid, "custom prompt: ");
+        timeline.end_prompt(&grid);
+
+        write_grid_line(&mut grid, "custom prompt: git tus");
+        grid.cursor.point.column -= 3;
+        let input = timeline.shell_input(&grid).unwrap();
+        assert_eq!(input.before, "git ");
+        assert_eq!(input.after, "tus");
+        timeline.start_command(now);
+        assert!(timeline.shell_input(&grid).is_none());
+    }
+
+    #[test]
+    fn shell_completion_fallback_ignores_program_prompts_and_starts_at_a_new_shell_prompt() {
+        let mut grid = Grid::<Cell>::new(2, 80, 0);
+        let mut timeline = Timeline::default();
+        let now = Local::now();
+        write_grid_line(&mut grid, "user@host:~$ ");
+        timeline.output(&grid, now);
+        write_grid_line(&mut grid, "user@host:~$ passwd");
+        assert_eq!(timeline.shell_input(&grid).unwrap().before, "passwd");
+        timeline.start_fallback(now);
+        assert!(timeline.shell_input(&grid).is_none());
+
+        grid[Line(0)].reset(&Cell::default());
+        timeline.clear_reused(&grid, Line(0));
+        write_grid_line(&mut grid, "New password: ");
+        timeline.output(&grid, now);
+        assert!(timeline.shell_input(&grid).is_none());
+
+        grid[Line(0)].reset(&Cell::default());
+        timeline.clear_reused(&grid, Line(0));
+        write_grid_line(&mut grid, "C:\\Users\\Jack>");
+        timeline.output(&grid, now);
+        assert!(timeline.shell_input(&grid).unwrap().before.is_empty());
+    }
 
     #[test]
     fn timestamp_cleanup_evicts_rewritten_rows_even_with_an_older_live_row() {

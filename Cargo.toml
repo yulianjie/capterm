@@ -1,6 +1,6 @@
 [package]
 name = "capterm"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 rust-version = "1.95"
 description = "Native SSH and local terminal workbench with SFTP and host monitoring"
@@ -31,8 +31,10 @@ gpui-kit = { version = "=0.9.0", features = [
     "tree-sitter-yaml",
 ] }
 regex = "1"
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["rustls-tls-native-roots"] }
 russh = { version = "=0.65.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "=3.0.1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

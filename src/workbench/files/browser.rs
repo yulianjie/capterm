@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::InputEvent;
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
+use gpui_kit::component::input::{Escape, InputEvent};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, WindowExt};
 use gpui_kit::prelude::*;
@@ -72,6 +72,46 @@ impl NameAction {
             },
             Self::Chmod(_) => unreachable!(),
         })
+    }
+}
+
+fn directory_creation_menu(
+    menu: PopupMenu,
+    id: u64,
+    view: &WeakEntity<Workbench>,
+    directory: &str,
+) -> PopupMenu {
+    let file = directory.to_owned();
+    let folder = directory.to_owned();
+    menu.item(menu_action(
+        "新建文件…",
+        view,
+        move |this, window, cx| {
+            this.file_name_dialog(id, NameAction::File(file.clone()), window, cx);
+        },
+    ))
+    .item(menu_action(
+        "新建文件夹…",
+        view,
+        move |this, window, cx| {
+            this.file_name_dialog(id, NameAction::Directory(folder.clone()), window, cx);
+        },
+    ))
+}
+
+fn resolve_file_address(directory: &str, home: &str, value: &str) -> Option<String> {
+    if value.is_empty() || value.contains('\0') {
+        return None;
+    }
+    let home = if home.is_empty() { "." } else { home };
+    if value == "~" {
+        Some(home.to_owned())
+    } else if let Some(relative) = value.strip_prefix("~/") {
+        Some(remote_path(home, relative))
+    } else if value.starts_with('/') || directory.is_empty() {
+        Some(value.to_owned())
+    } else {
+        Some(remote_path(directory, value))
     }
 }
 
@@ -195,8 +235,18 @@ impl Workbench {
                     .text_size(px(12.))
                     .child(tab.map_or_else(String::new, |tab| tab.name().to_owned())),
             )
-            .child(refresh)
-            .child(more);
+            .when(!telnet, |row| row.child(refresh).child(more))
+            .when(telnet, |row| {
+                row.child(
+                    file_tool(
+                        "collapse-telnet-files",
+                        IconName::PanelLeftClose,
+                        "收起文件面板",
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_left(cx))),
+                )
+            });
         let pane = col()
             .w(width)
             .h_full()
@@ -253,6 +303,54 @@ impl Workbench {
         let can_operate = !directory.is_empty();
         let crumb_values = breadcrumbs(&directory, width, local);
         let separator = if local { "\\" } else { "/" };
+        let address = if let Some((state, _)) = &files.address {
+            div()
+                .id(("file-address-editor", id))
+                .flex_1()
+                .min_w_0()
+                .on_action(cx.listener(move |this, _: &Escape, _, cx| {
+                    this.cancel_file_address(id, cx);
+                }))
+                .child(input(state, "SFTP 地址", palette).h(px(25.)))
+                .into_any_element()
+        } else {
+            row()
+                .flex_1()
+                .font_family(mono.clone())
+                .text_size(px(12.))
+                .gap(px(3.))
+                .overflow_hidden()
+                .text_color(palette.muted)
+                .when(!local, |path| path.child("/"))
+                .children(
+                    crumb_values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (name, path))| {
+                            let title = path.clone();
+                            row()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .when(i > 0, |crumb| crumb.child(separator))
+                                .child(
+                                    div()
+                                        .id(("file-crumb", i))
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .tab_stop(true)
+                                        .hover(|style| style.text_color(palette.accent))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(title.clone()).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.list(id, path.clone(), cx)
+                                        }))
+                                        .child(name),
+                                )
+                        }),
+                )
+                .into_any_element()
+        };
         let pathbar = row()
             .h(px(32.))
             .flex_shrink_0()
@@ -267,43 +365,24 @@ impl Workbench {
                     },
                 )),
             )
-            .child(
-                row()
-                    .flex_1()
-                    .font_family(mono.clone())
-                    .text_size(px(12.))
-                    .gap(px(3.))
-                    .overflow_hidden()
-                    .text_color(palette.muted)
-                    .when(!local, |path| path.child("/"))
-                    .children(
-                        crumb_values
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (name, path))| {
-                                let title = path.clone();
-                                row()
-                                    .min_w_0()
-                                    .gap(px(3.))
-                                    .when(i > 0, |crumb| crumb.child(separator))
-                                    .child(
-                                        div()
-                                            .id(("file-crumb", i))
-                                            .truncate()
-                                            .cursor_pointer()
-                                            .tab_stop(true)
-                                            .hover(|style| style.text_color(palette.accent))
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(title.clone()).build(window, cx)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.list(id, path.clone(), cx)
-                                            }))
-                                            .child(name),
-                                    )
-                            }),
-                    ),
-            )
+            .child(address)
+            .when(!local, |pathbar| {
+                pathbar.child(if files.address.is_some() {
+                    file_tool("file-address-cancel", IconName::X, "取消编辑地址", palette).on_click(
+                        cx.listener(move |this, _, _, cx| this.cancel_file_address(id, cx)),
+                    )
+                } else {
+                    file_tool(
+                        "file-address-edit",
+                        IconName::Pencil,
+                        "编辑 SFTP 地址",
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_file_address(id, window, cx);
+                    }))
+                })
+            })
             .child(
                 Button::new("file-follow")
                     .ghost()
@@ -519,6 +598,7 @@ impl Workbench {
         .flex_1()
         .w_full()
         .min_h_0();
+        let drop_directory = directory.clone();
         let scroll = col()
             .id(("file-rows", id))
             .relative()
@@ -547,7 +627,7 @@ impl Workbench {
                         this.update_drop_target(
                             id,
                             event.event.position,
-                            &directory,
+                            &drop_directory,
                             count,
                             event.bounds.contains(&event.event.position),
                             false,
@@ -623,11 +703,38 @@ impl Workbench {
                             ),
                     )
             });
+        let scroll = scroll.children(drop_hint);
+        let scroll = if !local && can_operate {
+            let view = cx.weak_entity();
+            let path = directory;
+            scroll
+                .context_menu(move |menu, _, _| {
+                    let menu = directory_creation_menu(menu, id, &view, &path);
+                    let path = path.clone();
+                    menu.item(menu_action(
+                        "上传文件…",
+                        &view,
+                        move |this, window, cx| {
+                            this.pick_upload(id, window, cx);
+                        },
+                    ))
+                    .separator()
+                    .item(menu_action("复制当前路径", &view, move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                    }))
+                    .item(menu_action("刷新", &view, move |this, _, cx| {
+                        this.refresh_files(id, cx);
+                    }))
+                })
+                .into_any_element()
+        } else {
+            scroll.into_any_element()
+        };
         pane.child(pathbar)
             .child(toolbar)
             .children(filter)
             .child(columns)
-            .child(scroll.children(drop_hint))
+            .child(scroll)
             .children(self.render_transfers(id, files, palette, window, cx))
             .when(!local && platform::drag_supported(), |pane| {
                 pane.child(self.track_native_file_drag(id, cx))
@@ -672,6 +779,56 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    fn edit_file_address(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let Some(tab) = self.tab_mut(id).filter(|tab| !tab.is_local()) else {
+            return;
+        };
+        let directory = tab.files.directory.clone();
+        let state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入路径后按 Enter")
+                .default_value(directory)
+        });
+        let subscription = window.subscribe(&state, cx, move |state, event, _, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
+                }
+            ) {
+                let value = state.read(cx).value();
+                let _ = view.update(cx, |this, cx| this.submit_file_address(id, &value, cx));
+            }
+        });
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+        tab.files.address = Some((state, subscription));
+        cx.notify();
+    }
+
+    fn submit_file_address(&mut self, id: u64, value: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        let Some(path) = resolve_file_address(&tab.files.directory, &tab.files.home, value) else {
+            self.announce("请输入有效的 SFTP 路径", cx);
+            return;
+        };
+        self.cancel_file_address(id, cx);
+        self.list(id, path, cx);
+    }
+
+    fn cancel_file_address(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.files.address = None;
+            cx.notify();
+        }
     }
 
     fn toggle_file_filter(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -940,7 +1097,6 @@ impl Workbench {
                     parent_path(&entry.path)
                 };
                 let cd = directory.clone();
-                let new = directory.clone();
                 let rename = entry.clone();
                 let chmod = entry.clone();
                 let delete = entry.clone();
@@ -973,64 +1129,53 @@ impl Workbench {
                         },
                     ))
                 };
-                menu.item(menu_action("复制路径", &view, move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-                }))
-                .item(menu_action(
-                    "在终端中 cd 到此处",
+                let menu = menu
+                    .item(menu_action("复制路径", &view, move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                    }))
+                    .item(menu_action(
+                        "在终端中 cd 到此处",
+                        &view,
+                        move |this, _, cx| {
+                            if let Some(tab) = this.tab(id) {
+                                tab.link.forward(TerminalCommand::Data(
+                                    format!("cd -- {}\r", shell_quote(&cd)).into_bytes(),
+                                ));
+                            }
+                            this.active_file_editor = None;
+                            this.file_editor_to_activate = None;
+                            cx.notify();
+                        },
+                    ))
+                    .separator()
+                    .item(menu_action(
+                        "重命名…",
+                        &view,
+                        move |this, window, cx| {
+                            this.file_name_dialog(
+                                id,
+                                NameAction::Rename(rename.clone()),
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .item(menu_action(
+                        "修改权限…",
+                        &view,
+                        move |this, window, cx| {
+                            this.file_name_dialog(id, NameAction::Chmod(chmod.clone()), window, cx)
+                        },
+                    ))
+                    .item(menu_action("删除…", &view, move |this, window, cx| {
+                        this.confirm_delete(id, delete.clone(), window, cx)
+                    }))
+                    .separator();
+                directory_creation_menu(menu, id, &view, &directory).item(menu_action(
+                    "刷新",
                     &view,
-                    move |this, _, cx| {
-                        if let Some(tab) = this.tab(id) {
-                            tab.link.forward(TerminalCommand::Data(
-                                format!("cd -- {}\r", shell_quote(&cd)).into_bytes(),
-                            ));
-                        }
-                        this.active_file_editor = None;
-                        this.file_editor_to_activate = None;
-                        cx.notify();
-                    },
+                    move |this, _, cx| this.refresh_files(id, cx),
                 ))
-                .separator()
-                .item(menu_action(
-                    "重命名…",
-                    &view,
-                    move |this, window, cx| {
-                        this.file_name_dialog(id, NameAction::Rename(rename.clone()), window, cx)
-                    },
-                ))
-                .item(menu_action(
-                    "修改权限…",
-                    &view,
-                    move |this, window, cx| {
-                        this.file_name_dialog(id, NameAction::Chmod(chmod.clone()), window, cx)
-                    },
-                ))
-                .item(menu_action("删除…", &view, move |this, window, cx| {
-                    this.confirm_delete(id, delete.clone(), window, cx)
-                }))
-                .separator()
-                .item(menu_action(
-                    "新建文件…",
-                    &view,
-                    move |this, window, cx| {
-                        this.file_name_dialog(id, NameAction::File(new.clone()), window, cx)
-                    },
-                ))
-                .item(menu_action(
-                    "新建文件夹…",
-                    &view,
-                    move |this, window, cx| {
-                        this.file_name_dialog(
-                            id,
-                            NameAction::Directory(directory.clone()),
-                            window,
-                            cx,
-                        )
-                    },
-                ))
-                .item(menu_action("刷新", &view, move |this, _, cx| {
-                    this.refresh_files(id, cx)
-                }))
             })
             .into_any_element()
     }
@@ -1053,7 +1198,11 @@ impl Workbench {
         let action = Rc::new(action);
         let view = cx.weak_entity();
         let error = Rc::new(RefCell::new(None::<&'static str>));
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        let focus_name = Cell::new(true);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if focus_name.replace(false) {
+                state.focus_handle(cx).focus(window, cx);
+            }
             let view = view.clone();
             let action = action.clone();
             let current = state.clone();
@@ -1097,8 +1246,7 @@ impl Workbench {
         let view = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
-            let path = entry.path.clone();
-            let directory = entry.is_dir;
+            let deleted = entry.clone();
             alert
                 .confirm()
                 .title("删除远端文件")
@@ -1108,14 +1256,7 @@ impl Workbench {
                 .cancel_text("取消")
                 .on_ok(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.mutate_file(
-                            id,
-                            RemoteMutation::Delete {
-                                path: path.clone(),
-                                directory,
-                            },
-                            cx,
-                        )
+                        this.mutate_file(id, RemoteMutation::Delete(deleted.clone()), cx);
                     });
                     true
                 })
@@ -1858,7 +1999,25 @@ fn file_message(text: impl Into<SharedString>, color: Hsla) -> Div {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{FilePane, RemoteEntry, SharedString, VisibleFileRows};
+    use super::{FilePane, RemoteEntry, SharedString, VisibleFileRows, resolve_file_address};
+
+    #[test]
+    fn resolves_addresses_relative_to_the_sftp_directory_or_home() {
+        let resolve = |value| resolve_file_address("/srv/current", "/home/dev", value);
+        assert_eq!(resolve("/var/log").as_deref(), Some("/var/log"));
+        assert_eq!(
+            resolve("../目录 with spaces ").as_deref(),
+            Some("/srv/current/../目录 with spaces ")
+        );
+        assert_eq!(resolve("~").as_deref(), Some("/home/dev"));
+        assert_eq!(resolve("~/src").as_deref(), Some("/home/dev/src"));
+        assert_eq!(
+            resolve_file_address("", "", "~/src").as_deref(),
+            Some("./src")
+        );
+        assert_eq!(resolve(""), None);
+        assert_eq!(resolve("bad\0path"), None);
+    }
 
     #[test]
     fn sftp_drop_on_an_expanded_file_uses_the_visible_parent_branch() {
@@ -1866,6 +2025,7 @@ mod tests {
             name: name.into(),
             path: path.into(),
             is_dir,
+            is_symlink: false,
             hidden: false,
             size: None,
             mtime: None,

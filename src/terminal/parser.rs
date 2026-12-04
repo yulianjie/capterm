@@ -11,13 +11,13 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
     grid::Dimensions,
-    index::Line,
-    term::TermMode,
+    index::{Column, Line},
+    term::{TermMode, cell::Flags},
     vte::ansi::{
-        Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-        KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode,
-        PrivateMode, Rgb, StandardCharset, StdSyncHandler, TabulationClearMode, Timeout,
-        cursor_icon::CursorIcon,
+        Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
+        KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys,
+        NamedColor, NamedPrivateMode, PrivateMode, Rgb, StandardCharset, StdSyncHandler,
+        TabulationClearMode, Timeout, cursor_icon::CursorIcon,
     },
 };
 use chrono::{DateTime, Local};
@@ -100,11 +100,38 @@ fn screen_index(mode: TermMode) -> usize {
     usize::from(mode.contains(TermMode::ALT_SCREEN))
 }
 
+#[derive(Default)]
+pub(super) struct PowerShellPadding {
+    clean_line: bool,
+    pending: Option<Padding>,
+}
+
+struct Padding {
+    expected: usize,
+    spaces: usize,
+    carriage_return: bool,
+}
+
+impl PowerShellPadding {
+    pub(super) fn flush(&mut self, term: &mut Term<TerminalEvents>) {
+        if let Some(padding) = self.pending.take() {
+            for _ in 0..padding.spaces {
+                term.input(' ');
+            }
+            if padding.carriage_return {
+                term.carriage_return();
+            }
+        }
+        self.clean_line = false;
+    }
+}
+
 pub(super) struct ParserHandler<'a> {
     pub(super) term: &'a mut Term<TerminalEvents>,
     pub(super) keyboard: &'a mut KeyboardProtocol,
     pub(super) events: &'a TerminalEvents,
     pub(super) synchronized_output: bool,
+    pub(super) powershell_padding: Option<&'a mut PowerShellPadding>,
     pub(super) tracking: Option<Tracking<'a>>,
 }
 
@@ -124,6 +151,7 @@ pub(super) struct Tracking<'a> {
 
 impl ParserHandler<'_> {
     fn keyboard_screen(&mut self) -> Option<&mut KeyboardScreen> {
+        self.interrupt_padding();
         if self.keyboard.disabled {
             return None;
         }
@@ -131,13 +159,92 @@ impl ParserHandler<'_> {
     }
 
     fn reset_input_run(&mut self) {
+        self.interrupt_padding();
+        self.reset_tracking_input();
+    }
+
+    fn reset_tracking_input(&mut self) {
         if let Some(track) = &mut self.tracking {
             track.last_input = None;
         }
     }
 
+    fn interrupt_padding(&mut self) {
+        let Some(state) = self.powershell_padding.as_mut() else {
+            return;
+        };
+        state.clean_line = false;
+        if let Some(padding) = state.pending.take() {
+            for _ in 0..padding.spaces {
+                self.input_character(' ');
+            }
+            if padding.carriage_return {
+                self.return_carriage();
+            }
+        }
+    }
+
+    fn is_powershell_padding(&mut self, character: char) -> bool {
+        let Some(state) = self.powershell_padding.as_mut() else {
+            return false;
+        };
+        if let Some(pending) = &mut state.pending {
+            if character == ' ' && !pending.carriage_return && pending.spaces < pending.expected {
+                pending.spaces += 1;
+                return true;
+            }
+            self.interrupt_padding();
+            return false;
+        }
+        let grid = self.term.grid();
+        if !state.clean_line || !grid.cursor.input_needs_wrap {
+            return false;
+        }
+        state.clean_line = false;
+        let mode = *self.term.mode();
+        let line = grid.cursor.point.line;
+        if character != ' '
+            || !mode.contains(TermMode::LINE_WRAP)
+            || mode
+                .intersects(TermMode::ALT_SCREEN | TermMode::INSERT | TermMode::LINE_FEED_NEW_LINE)
+            || !grid.cursor.template.flags.is_empty()
+            || grid.cursor.template.bg != Color::Named(NamedColor::Background)
+            || grid.cursor.template.hyperlink().is_some()
+            || (line > grid.topmost_line() && timeline::wraps(grid, line - 1))
+        {
+            return false;
+        }
+
+        // Windows PowerShell counts a full-width BMP character as one column
+        // with a UTF-8 console code page, and pads formatted rows to width - 1.
+        // Only defer the exact excess at the right margin of an unedited row.
+        let units: usize = (0..grid.columns())
+            .map(|column| &grid[line][Column(column)])
+            .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
+            .map(|cell| {
+                cell.c.len_utf16()
+                    + cell
+                        .zerowidth()
+                        .into_iter()
+                        .flatten()
+                        .map(|ch| ch.len_utf16())
+                        .sum::<usize>()
+            })
+            .sum();
+        let expected = grid.columns().saturating_sub(units + 1);
+        if expected == 0 {
+            return false;
+        }
+        state.pending = Some(Padding {
+            expected,
+            spaces: 1,
+            carriage_return: false,
+        });
+        true
+    }
+
     fn touch_edited_row(&mut self) {
-        self.reset_input_run();
+        self.reset_tracking_input();
         if !self.term.mode().contains(TermMode::ALT_SCREEN)
             && let Some(track) = &mut self.tracking
         {
@@ -149,6 +256,54 @@ impl ParserHandler<'_> {
                     .touch(grid, line, track.now, false, stamp.live);
             }
         }
+    }
+
+    fn input_character(&mut self, character: char) {
+        let Some(track) = self
+            .tracking
+            .as_mut()
+            .filter(|_| !self.term.mode().contains(TermMode::ALT_SCREEN))
+        else {
+            self.term.input(character);
+            return;
+        };
+        let grid = self.term.grid();
+        let cursor = grid.cursor.point;
+        let before = cursor.line;
+        let needs_wrap = grid.cursor.input_needs_wrap;
+        let replaces_agent_cell = track.inline_agent && !needs_wrap && grid[cursor].c != ' ';
+        // An ASCII character inside the same physical row cannot change its
+        // logical line number. The row has already been stamped for this batch.
+        if character.is_ascii()
+            && !needs_wrap
+            && let Some((line, live)) = track.last_input
+            && line == before
+            && live == replaces_agent_cell
+        {
+            self.term.input(character);
+            return;
+        }
+        let key = timeline::row_key(grid, before);
+        self.term.input(character);
+        let grid = self.term.grid();
+        let after = grid.cursor.point.line;
+        let after_key = timeline::row_key(grid, after);
+        let fresh = before == after && key != after_key;
+        let live = !fresh
+            && (*track.redraw == Some(after_key) || (before == after && replaces_agent_cell));
+        track.timeline.touch(grid, after, track.now, fresh, live);
+        // A pending redraw can belong to a different row after wrapping.
+        track.last_input = track.redraw.is_none().then_some((after, live));
+    }
+
+    fn return_carriage(&mut self) {
+        self.reset_tracking_input();
+        if let Some(track) = &mut self.tracking {
+            let grid = self.term.grid();
+            let line = grid.cursor.point.line;
+            *track.redraw = (grid.cursor.point.column.0 > 0).then(|| timeline::row_key(grid, line));
+        }
+        self.term.carriage_return();
     }
 }
 
@@ -218,21 +373,25 @@ impl Handler for ParserHandler<'_> {
     }
 
     fn insert_blank(&mut self, count: usize) {
+        self.interrupt_padding();
         self.term.insert_blank(count);
         self.touch_edited_row();
     }
 
     fn erase_chars(&mut self, count: usize) {
+        self.interrupt_padding();
         self.term.erase_chars(count);
         self.touch_edited_row();
     }
 
     fn delete_chars(&mut self, count: usize) {
+        self.interrupt_padding();
         self.term.delete_chars(count);
         self.touch_edited_row();
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
+        self.interrupt_padding();
         self.term.clear_line(mode);
         self.touch_edited_row();
     }
@@ -254,6 +413,7 @@ impl Handler for ParserHandler<'_> {
     }
 
     fn set_title(&mut self, title: Option<String>) {
+        self.interrupt_padding();
         if let Some(track) = &mut self.tracking
             && let Some((_, label)) = track.fullscreen
             && let Some(title) = title.as_ref().filter(|title| !title.trim().is_empty())
@@ -270,54 +430,35 @@ impl Handler for ParserHandler<'_> {
     }
 
     fn input(&mut self, character: char) {
-        let Some(track) = self
-            .tracking
-            .as_mut()
-            .filter(|_| !self.term.mode().contains(TermMode::ALT_SCREEN))
-        else {
-            self.term.input(character);
-            return;
-        };
-        let grid = self.term.grid();
-        let cursor = grid.cursor.point;
-        let before = cursor.line;
-        let needs_wrap = grid.cursor.input_needs_wrap;
-        let replaces_agent_cell = track.inline_agent && !needs_wrap && grid[cursor].c != ' ';
-        // An ASCII character inside the same physical row cannot change its
-        // logical line number. The row has already been stamped for this batch.
-        if character.is_ascii()
-            && !needs_wrap
-            && let Some((line, live)) = track.last_input
-            && line == before
-            && live == replaces_agent_cell
-        {
-            self.term.input(character);
-            return;
+        if !self.is_powershell_padding(character) {
+            self.input_character(character);
         }
-        let key = timeline::row_key(grid, before);
-        self.term.input(character);
-        let grid = self.term.grid();
-        let after = grid.cursor.point.line;
-        let after_key = timeline::row_key(grid, after);
-        let fresh = before == after && key != after_key;
-        let live = !fresh
-            && (*track.redraw == Some(after_key) || (before == after && replaces_agent_cell));
-        track.timeline.touch(grid, after, track.now, fresh, live);
-        // A pending redraw can belong to a different row after wrapping.
-        track.last_input = track.redraw.is_none().then_some((after, live));
     }
 
     fn carriage_return(&mut self) {
-        self.reset_input_run();
-        if let Some(track) = &mut self.tracking {
-            let grid = self.term.grid();
-            let line = grid.cursor.point.line;
-            *track.redraw = (grid.cursor.point.column.0 > 0).then(|| timeline::row_key(grid, line));
+        if let Some(padding) = self
+            .powershell_padding
+            .as_mut()
+            .and_then(|state| state.pending.as_mut())
+            .filter(|padding| !padding.carriage_return && padding.spaces == padding.expected)
+        {
+            padding.carriage_return = true;
+            return;
         }
-        self.term.carriage_return();
+        self.interrupt_padding();
+        self.return_carriage();
     }
 
     fn linefeed(&mut self) {
+        if let Some(state) = self.powershell_padding.as_mut()
+            && state
+                .pending
+                .as_ref()
+                .is_some_and(|padding| padding.carriage_return)
+        {
+            state.pending = None;
+            self.return_carriage();
+        }
         self.reset_input_run();
         let primary = !self.term.mode().contains(TermMode::ALT_SCREEN);
         let grid = self.term.grid();
@@ -330,6 +471,9 @@ impl Handler for ParserHandler<'_> {
             }
         }
         self.term.linefeed();
+        if let Some(state) = self.powershell_padding.as_mut() {
+            state.clean_line = self.term.grid().cursor.point.column.0 == 0;
+        }
         if primary && let Some(track) = &mut self.tracking {
             let grid = self.term.grid();
             if grid.cursor.point.line == line && timeline::row_key(grid, line) != key {
@@ -487,6 +631,7 @@ mod tests {
         reflowed: bool,
         redraw: Option<usize>,
         fullscreen: Option<(Instant, Option<String>)>,
+        powershell_padding: Option<PowerShellPadding>,
     }
 
     impl TerminalFixture {
@@ -515,6 +660,7 @@ mod tests {
                 reflowed: false,
                 redraw: None,
                 fullscreen: None,
+                powershell_padding: None,
             }
         }
 
@@ -529,6 +675,7 @@ mod tests {
                 keyboard: &mut self.keyboard,
                 events: &self.events,
                 synchronized_output: self.parser.sync_timeout().enabled(),
+                powershell_padding: self.powershell_padding.as_mut(),
                 tracking: Some(Tracking {
                     timeline: &mut self.timeline,
                     reflow: &mut self.reflow,
@@ -572,6 +719,48 @@ mod tests {
                 stamp.time.format("%H:%M:%S").to_string(),
                 stamp.live,
             )
+        }
+    }
+
+    #[test]
+    fn powershell_wide_padding_does_not_create_a_continuation_row() {
+        let mut fixture = TerminalFixture::new(8, 6);
+        fixture.powershell_padding = Some(PowerShellPadding::default());
+        fixture.feed("\r\n中文x   ".as_bytes(), 1);
+        fixture.feed(b" \r", 2);
+        fixture.feed(b"\nascii\r\n\r\nafter", 3);
+        let grid = fixture.term.grid();
+        assert_eq!(timeline::row_text(grid, Line(1)).trim_end(), "中文x");
+        assert!(!timeline::wraps(grid, Line(1)));
+        assert_eq!(timeline::row_text(grid, Line(2)).trim_end(), "ascii");
+        assert!(timeline::row_text(grid, Line(3)).trim().is_empty());
+        assert_eq!(timeline::row_text(grid, Line(4)).trim_end(), "after");
+    }
+
+    #[test]
+    fn powershell_preserves_unrelated_wrapping_and_control_sequences() {
+        for (enabled, input) in [
+            (false, "\r\n中文x    \r\nz"),
+            (true, "\r\n中文x     \r\nz"),
+            (true, "\r\n中文x    z"),
+            (true, "\r\n\x1b[2;1H中文x    \r\nz"),
+            (true, "\r\n中文x    \x1b[0m\r\nz"),
+            (true, "\x1b[20h\r\n中文x    \r\nz"),
+            (true, "\x1b[?1049h\r\n中文x    \r\nz"),
+        ] {
+            let mut fixture = TerminalFixture::new(8, 6);
+            if enabled {
+                fixture.powershell_padding = Some(PowerShellPadding::default());
+            }
+            fixture.feed(input.as_bytes(), 1);
+            let grid = fixture.term.grid();
+            assert!(timeline::wraps(grid, Line(1)), "{input:?}");
+            let last = if input.ends_with("    z") {
+                Line(2)
+            } else {
+                Line(3)
+            };
+            assert_eq!(timeline::row_text(grid, last).trim(), "z", "{input:?}");
         }
     }
 
@@ -716,6 +905,7 @@ mod tests {
             keyboard: &mut keyboard,
             events: &events,
             synchronized_output: true,
+            powershell_padding: None,
             tracking: None,
         };
         parser.advance(&mut handler, b"\x1b[>3");
@@ -809,6 +999,7 @@ mod tests {
             keyboard: &mut keyboard,
             events: &events,
             synchronized_output: true,
+            powershell_padding: None,
             tracking: None,
         };
         parser.advance(&mut handler, &b"\x1b[>1u".repeat(4097));
@@ -831,6 +1022,7 @@ mod tests {
             keyboard: &mut keyboard,
             events: &events,
             synchronized_output: true,
+            powershell_padding: None,
             tracking: None,
         };
         parser.advance(&mut handler, b"\x1b[3");
