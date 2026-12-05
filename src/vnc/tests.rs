@@ -316,7 +316,12 @@ async fn closing_the_input_stops_a_stalled_frame_read() {
             expect_setup(&mut stream, 2, 2).await;
             stream.write_u8(0).await.unwrap();
             sent.send(()).unwrap();
-            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            // Closing with pending input can reset the peer's socket.
+            match stream.read(&mut [0]).await {
+                Ok(0) => (),
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => (),
+                result => panic!("expected the VNC client to close, got {result:?}"),
+            }
         },
         async move |port| {
             let (input, receiver) = mpsc::channel(1);
