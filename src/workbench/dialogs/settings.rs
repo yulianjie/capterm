@@ -12,7 +12,7 @@ use self::idle_input::IdleInput;
 use super::*;
 use crate::config::{
     self, Osc52WritePreference, Settings, ShiftEnterPreference, TerminalNotificationPreference,
-    ThemePreference, TimestampPreference, TransferConflictPreference,
+    ThemePreference, TimestampPreference, TransferConflictPreference, UI_FONT_SIZE_RANGE,
 };
 use crate::updates;
 use crate::workbench::ui::font_family_index;
@@ -38,8 +38,8 @@ fn settings_section(title: &'static str, description: &'static str, palette: Pal
         .child(
             div()
                 .mb(px(4.))
-                .text_size(px(13.))
-                .line_height(px(19.))
+                .text_size(ui_text(13.))
+                .line_height(ui_text(19.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -47,8 +47,8 @@ fn settings_section(title: &'static str, description: &'static str, palette: Pal
             section.child(
                 div()
                     .mb(px(14.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(ui_text(12.))
+                    .line_height(ui_text(18.))
                     .text_color(palette.dim)
                     .child(description),
             )
@@ -73,16 +73,16 @@ fn setting_line(
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
+                        .text_size(ui_text(12.5))
+                        .line_height(ui_text(19.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(label),
                 )
                 .when(!detail.is_empty(), |line| {
                     line.child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
+                            .text_size(ui_text(11.5))
+                            .line_height(ui_text(17.))
                             .text_color(palette.dim)
                             .child(detail),
                     )
@@ -199,7 +199,7 @@ fn dropdown_field<T: Clone + 'static>(
                             .min_w_0()
                             .truncate()
                             .text_left()
-                            .text_size(px(12.5))
+                            .text_size(ui_text(12.5))
                             .text_color(palette.ink)
                             .child(value.clone()),
                     )
@@ -392,7 +392,7 @@ impl FontPicker {
                     .rounded(px(6.))
                     .bg(palette.input)
                     .border_color(palette.line)
-                    .text_size(px(12.5))
+                    .text_size(ui_text(12.5))
                     .icon(icon(IconName::ChevronsUpDown, 12., palette.muted))
                     .accessibility_label(label)
                     .search_placeholder("搜索字体")
@@ -416,7 +416,7 @@ struct FontPickers {
 fn setting_note(value: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .truncate()
-        .text_size(px(12.))
+        .text_size(ui_text(12.))
         .text_color(palette.dim)
         .child(value.into())
 }
@@ -438,15 +438,15 @@ fn settings_head(path: &str, palette: Palette) -> Div {
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(15.))
-                        .line_height(px(22.))
+                        .text_size(ui_text(15.))
+                        .line_height(ui_text(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("设置"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .text_size(ui_text(12.))
+                        .line_height(ui_text(18.))
                         .text_color(palette.dim)
                         .truncate()
                         .child(format!("修改即时生效，保存在 {path}")),
@@ -666,8 +666,8 @@ fn theme_cards(settings: &Settings, view: &View, palette: Palette, show_caption:
                                 .gap(px(8.))
                                 .px(px(2.))
                                 .pb(px(2.))
-                                .text_size(px(12.5))
-                                .line_height(px(18.))
+                                .text_size(ui_text(12.5))
+                                .line_height(ui_text(18.))
                                 .text_color(palette.ink)
                                 .child(
                                     div()
@@ -689,7 +689,7 @@ fn theme_cards(settings: &Settings, view: &View, palette: Palette, show_caption:
                                             .flex_1()
                                             .truncate()
                                             .text_right()
-                                            .text_size(px(11.))
+                                            .text_size(ui_text(11.))
                                             .text_color(palette.dim)
                                             .child(subtitle),
                                     )
@@ -749,6 +749,30 @@ fn appearance(
                     "界面字体",
                     "标签、菜单与表单。",
                     fonts.ui.render("set-ui-font", "界面字体", palette),
+                    palette,
+                ))
+                .child(setting_line(
+                    "界面字号",
+                    "调整工作台、菜单和设置中的文字大小。默认 13 px。",
+                    dropdown_field(
+                        "set-ui-font-size",
+                        format!("{} px", settings.ui_font_size()),
+                        number_options(UI_FONT_SIZE_RANGE.map(u64::from), |size| {
+                            format!("{size} px")
+                        }),
+                        100.,
+                        palette,
+                        {
+                            let view = view.clone();
+                            move |size, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    let mut settings = this.settings.clone();
+                                    settings.ui_font_size = size as f32;
+                                    this.persist(settings, cx);
+                                });
+                            }
+                        },
+                    ),
                     palette,
                 ))
                 .child(setting_line(
@@ -1187,15 +1211,15 @@ fn ssh_settings(settings: &Settings, view: &View, palette: Palette, mono: Shared
                             div()
                                 .truncate()
                                 .font_family(mono.clone())
-                                .text_size(px(12.))
-                                .line_height(px(18.))
+                                .text_size(ui_text(12.))
+                                .line_height(ui_text(18.))
                                 .child(config::display_path(&path)),
                         )
                         .child(
                             div()
                                 .text_color(palette.dim)
-                                .text_size(px(11.))
-                                .line_height(px(16.))
+                                .text_size(ui_text(11.))
+                                .line_height(ui_text(16.))
                                 .child(format!("已链接，{count} 个主机 · {updated}")),
                         ),
                 )
@@ -1308,7 +1332,7 @@ fn ssh_settings(settings: &Settings, view: &View, palette: Palette, mono: Shared
                     div()
                         .truncate()
                         .font_family(mono)
-                        .text_size(px(12.))
+                        .text_size(ui_text(12.))
                         .text_color(palette.dim)
                         .child(known_hosts),
                     palette,
@@ -1416,14 +1440,14 @@ fn transfer_settings(
                         .truncate()
                         .flex_1()
                         .font_family(mono)
-                        .text_size(px(12.))
+                        .text_size(ui_text(12.))
                         .text_color(palette.dim)
                         .child(config::display_path(&downloads.to_string_lossy())),
                 )
                 .child(
                     button("change-download-location", "更改…", palette)
                         .h(px(22.))
-                        .text_size(px(11.5))
+                        .text_size(ui_text(11.5))
                         .on_click(move |_, window, cx| {
                             let picker = cx.prompt_for_paths(PathPromptOptions {
                                 files: false,
@@ -1454,7 +1478,7 @@ fn transfer_settings(
                     row.child(
                         button("reset-download-location", "恢复默认", palette)
                             .h(px(22.))
-                            .text_size(px(11.5))
+                            .text_size(ui_text(11.5))
                             .on_click(move |_, _, cx| {
                                 let _ = reset.update(cx, |this, cx| {
                                     let mut settings = this.settings.clone();
@@ -1670,7 +1694,12 @@ fn about_settings(
             palette,
         ))
         .when(!message.is_empty(), |section| {
-            section.child(div().text_size(px(12.)).text_color(color).child(message))
+            section.child(
+                div()
+                    .text_size(ui_text(12.))
+                    .text_color(color)
+                    .child(message),
+            )
         })
         .when_some(download_url, |section, url| {
             section.child(
@@ -1745,7 +1774,7 @@ impl Workbench {
                                     div()
                                         .truncate()
                                         .text_left()
-                                        .text_size(px(12.5))
+                                        .text_size(ui_text(12.5))
                                         .text_color(if active {
                                             palette.ink
                                         } else {

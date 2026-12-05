@@ -5,11 +5,13 @@ mod credentials;
 mod file_text;
 mod local;
 mod platform;
+mod rdp;
 mod shortcuts;
 mod ssh;
 mod telnet;
 mod terminal;
 mod updates;
+mod vnc;
 mod workbench;
 
 fn main() {

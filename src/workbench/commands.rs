@@ -4,7 +4,7 @@ use gpui_kit::component::{Icon, Theme};
 use gpui_kit::prelude::*;
 use std::fmt::Write as _;
 
-use super::ui::{Palette, button, col, input, row};
+use super::ui::{Palette, button, col, input, row, ui_text};
 use super::*;
 use crate::shortcuts::ShortcutAction;
 
@@ -55,12 +55,27 @@ impl Picker {
         let text = self.query.read(cx).value();
         let mut items = Vec::new();
         if self.quick_connect
-            && let Some(profile) = quick_telnet_profile(&text)
+            && let Some(profile) = quick_remote_profile(&text)
         {
+            let protocol = profile.protocol;
+            if protocol == Protocol::Vnc {
+                let mut password = profile.clone();
+                password.auth = AuthMethod::Password;
+                items.push(Choice::new(
+                    format!("用密码连接到 {}", ui::target(&password)),
+                    "VNC 快速连接",
+                    IconName::KeyRound,
+                    move |view, window, cx| view.connect(password.clone(), None, window, cx),
+                ));
+            }
             items.push(Choice::new(
                 format!("连接到 {}", ui::target(&profile)),
-                "Telnet 快速连接",
-                IconName::Terminal,
+                match protocol {
+                    Protocol::Vnc => "VNC 快速连接 · 无密码",
+                    Protocol::Rdp => "RDP 快速连接 · 在外部客户端打开",
+                    _ => "Telnet 快速连接",
+                },
+                ui::profile_icon(config::SessionIcon::Default, protocol),
                 move |view, window, cx| view.connect(profile.clone(), None, window, cx),
             ));
         }
@@ -175,7 +190,7 @@ impl Render for Picker {
                                 div()
                                     .max_w(relative(0.45))
                                     .truncate()
-                                    .text_size(px(11.))
+                                    .text_size(ui_text(11.))
                                     .text_color(p.dim)
                                     .child(choice.detail),
                             )
@@ -191,7 +206,7 @@ impl Render for Picker {
                     .border_t_1()
                     .border_color(p.line)
                     .text_color(p.dim)
-                    .text_size(px(11.))
+                    .text_size(ui_text(11.))
                     .child("↑ ↓ 选择     Enter 执行     Esc 关闭"),
             )
     }
@@ -221,14 +236,17 @@ fn quick_profile(value: &str) -> Option<ConnectionProfile> {
     })
 }
 
-fn quick_telnet_profile(value: &str) -> Option<ConnectionProfile> {
-    let value = value.trim().strip_prefix("telnet://")?;
-    let (host, port) = config::parse_telnet_address(value).ok()?;
-    let port = port.unwrap_or_else(|| Protocol::Telnet.default_port());
+fn quick_remote_profile(value: &str) -> Option<ConnectionProfile> {
+    let value = value.trim();
+    let protocol = [Protocol::Telnet, Protocol::Vnc, Protocol::Rdp]
+        .into_iter()
+        .find(|protocol| value.starts_with(protocol.scheme()))?;
+    let (host, port) = config::parse_remote_address(protocol, value).ok()?;
+    let port = port.unwrap_or_else(|| protocol.default_port());
     Some(ConnectionProfile {
-        id: format!("quick:{}", config::telnet_address(host, port)),
+        id: format!("quick:{}", config::remote_address(protocol, host, port)),
         name: host.to_owned(),
-        protocol: Protocol::Telnet,
+        protocol,
         host: host.to_owned(),
         user: String::new(),
         port,
@@ -272,11 +290,18 @@ impl Workbench {
                 CloseTab => self.close_active(window, cx),
                 NextTab => self.cycle_tabs(false, window, cx),
                 PreviousTab => self.cycle_tabs(true, window, cx),
-                SearchTerminal if self.active_file_editor.is_none() => {
+                SearchTerminal
+                    if self.active_file_editor.is_none()
+                        && self.active_tab().and_then(Tab::terminal).is_some() =>
+                {
                     self.search_terminal(window, cx);
                 }
-                FocusSender => self.focus_sender(window, cx),
-                ToggleGutters => self.toggle_gutters(None, cx),
+                FocusSender if self.active_tab().and_then(Tab::draft).is_some() => {
+                    self.focus_sender(window, cx)
+                }
+                ToggleGutters if self.active_tab().and_then(Tab::terminal).is_some() => {
+                    self.toggle_gutters(None, cx)
+                }
                 ToggleFiles => self.toggle_left(cx),
                 ToggleSessions => self.toggle_right(cx),
                 ToggleTheme => self.toggle_theme(window, cx),
@@ -295,7 +320,12 @@ impl Workbench {
             && !m.modified()
             && self.active_file_editor.is_none()
             && let Some(tab) = self.active_tab().filter(|tab| tab.can_reconnect())
-            && tab.terminal.read(cx).is_focused(window)
+            && (tab
+                .terminal()
+                .is_some_and(|terminal| terminal.read(cx).is_focused(window))
+                || tab
+                    .vnc()
+                    .is_some_and(|viewer| viewer.read(cx).is_focused(window)))
         {
             self.request_reconnect(tab.id, window, cx);
             return true;
@@ -437,7 +467,7 @@ impl Workbench {
         }
         self.picker(
             "命令面板",
-            "搜索会话、命令，或输入 user@host / telnet://host",
+            "搜索会话、命令，或输入 user@host / vnc://host / rdp://host",
             items,
             true,
             window,
@@ -482,6 +512,9 @@ impl Workbench {
         let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) else {
             return;
         };
+        let Some(terminal) = tab.terminal().cloned() else {
+            return;
+        };
         match field {
             Some(true) => tab.line_numbers = !tab.line_numbers,
             Some(false) => tab.timestamps = !tab.timestamps,
@@ -491,7 +524,7 @@ impl Workbench {
                 tab.timestamps = show;
             }
         }
-        tab.terminal.update(cx, |term, cx| {
+        terminal.update(cx, |term, cx| {
             term.set_gutters(tab.line_numbers, tab.timestamps, cx)
         });
         cx.notify();
@@ -499,31 +532,34 @@ impl Workbench {
 
     pub(super) fn search_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_file_editor.is_none()
-            && let Some(tab) = self.active_tab()
+            && let Some(terminal) = self.active_tab().and_then(Tab::terminal)
         {
-            tab.terminal
-                .update(cx, |term, cx| term.open_search(window, cx));
+            terminal.update(cx, |term, cx| term.open_search(window, cx));
         }
     }
 
     fn sender_focused(&self, window: &Window, cx: &App) -> bool {
         self.active_tab()
-            .is_some_and(|tab| tab.draft.focus_handle(cx).is_focused(window))
+            .and_then(Tab::draft)
+            .is_some_and(|draft| draft.focus_handle(cx).is_focused(window))
     }
 
     pub(super) fn focus_sender(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) {
+        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id))
+            && let Some(draft) = tab.draft().cloned()
+        {
             tab.sender_override = Some(true);
-            tab.draft.focus_handle(cx).focus(window, cx);
+            draft.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
     }
 
     pub(super) fn collapse_sender(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) {
+        if let Some(tab) = self.active.and_then(|id| self.tab_mut(id))
+            && let Some(terminal) = tab.terminal().cloned()
+        {
             tab.sender_override = Some(false);
-            tab.terminal
-                .update(cx, |terminal, cx| terminal.focus(window, cx));
+            terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
             cx.notify();
         }
     }
@@ -533,6 +569,7 @@ impl Workbench {
             .iter()
             .filter(|tab| {
                 tab.phase == Phase::Connected
+                    && tab.shell().is_some()
                     && match &self.send_target {
                         SendTarget::Active => tab.id == active,
                         SendTarget::All => true,
@@ -552,7 +589,7 @@ impl Workbench {
         let tabs = self
             .tabs
             .iter()
-            .filter(|tab| tab.phase == Phase::Connected)
+            .filter(|tab| tab.phase == Phase::Connected && tab.shell().is_some())
             .map(|tab| (tab.id, tab.name().to_owned()))
             .collect::<Vec<_>>();
         let weak = cx.weak_entity();
@@ -590,9 +627,8 @@ impl Workbench {
 
     fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_sender(window, cx);
-        if let Some(tab) = self.active_tab() {
-            tab.draft
-                .update(cx, |draft, cx| draft.set_value(text.to_owned(), window, cx));
+        if let Some(draft) = self.active_tab().and_then(Tab::draft) {
+            draft.update(cx, |draft, cx| draft.set_value(text.to_owned(), window, cx));
         }
     }
 
@@ -605,11 +641,14 @@ impl Workbench {
         let Some(tab) = self.active.and_then(|id| self.tab_mut(id)) else {
             return false;
         };
+        let Some(draft) = tab.draft().cloned() else {
+            return false;
+        };
         let history = tab.command_history.borrow();
         if history.is_empty() {
             return false;
         }
-        let value = tab.draft.read(cx).value();
+        let value = draft.read(cx).value();
         if tab.history_index.is_none() {
             if !older || value.contains('\n') {
                 return false;
@@ -628,8 +667,7 @@ impl Workbench {
             || tab.history_draft.clone(),
             |i| history[i.min(history.len() - 1)].clone(),
         );
-        tab.draft
-            .update(cx, |draft, cx| draft.set_value(text, window, cx));
+        draft.update(cx, |draft, cx| draft.set_value(text, window, cx));
         true
     }
 
@@ -654,8 +692,8 @@ impl Workbench {
 
     pub(super) fn snippet_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mut items = Vec::new();
-        if let Some(tab) = self.active_tab() {
-            let current = tab.draft.read(cx).value().to_string();
+        if let Some(draft) = self.active_tab().and_then(Tab::draft) {
+            let current = draft.read(cx).value().to_string();
             if !current.trim().is_empty() && !self.settings.snippets.contains(&current) {
                 items.push(Choice::new(
                     "将当前输入保存为命令片段",
@@ -758,7 +796,7 @@ impl Workbench {
 
     pub(super) fn duplicate_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_tab().map(|tab| &tab.session) {
-            Some(Session::Ssh(profile) | Session::Telnet(profile)) => {
+            Some(Session::Ssh(profile) | Session::Telnet(profile) | Session::Vnc(profile)) => {
                 self.connect_new(profile.clone(), None, window, cx)
             }
             Some(Session::Local(shell)) => self.launch_local(*shell, window, cx),
@@ -808,7 +846,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab_mut(id) else { return };
-        let terminal = tab.terminal.read(cx);
+        let Some(terminal) = tab.terminal().cloned() else {
+            return;
+        };
+        let terminal = terminal.read(cx);
         let observed = &mut tab.observed_terminal;
         let dir = (observed.directory != terminal.cwd_serial())
             .then(|| terminal.cwd().map(str::to_owned))
@@ -888,8 +929,10 @@ impl Workbench {
     }
 
     pub(super) fn export_terminal(&self, id: u64, window: &Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab(id) else { return };
-        let log = tab.terminal.read(cx).formatted_log();
+        let Some(terminal) = self.tab(id).and_then(Tab::terminal) else {
+            return;
+        };
+        let log = terminal.read(cx).formatted_log();
         self.export_text(log, "capterm-session.log", "会话日志", window, cx);
     }
 
@@ -1070,7 +1113,50 @@ fn write_ssh_value(out: &mut String, name: &str, value: &str) -> anyhow::Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{config, quick_profile, ssh_config_fragment};
+    use super::{Protocol, config, quick_profile, quick_remote_profile, ssh_config_fragment};
+
+    #[test]
+    fn quick_remote_profiles_keep_protocol_ports_and_ipv6_distinct() {
+        for (address, protocol, port, target) in [
+            (
+                "telnet://localhost",
+                Protocol::Telnet,
+                23,
+                "telnet://localhost:23",
+            ),
+            ("vnc://[::1]:5901", Protocol::Vnc, 5901, "vnc://[::1]:5901"),
+            (
+                "vnc://localhost",
+                Protocol::Vnc,
+                5900,
+                "vnc://localhost:5900",
+            ),
+            (
+                "rdp://localhost",
+                Protocol::Rdp,
+                3389,
+                "rdp://localhost:3389",
+            ),
+        ] {
+            let profile = quick_remote_profile(address).unwrap();
+            assert_eq!(profile.protocol, protocol);
+            assert_eq!(profile.port, port);
+            assert_eq!(super::ui::target(&profile), target);
+            assert!(profile.ssh_command().is_empty());
+        }
+        for address in [
+            "ssh://host",
+            "vnc://user@host",
+            "vnc://host:0",
+            "rdp://host..",
+            "rdp://host/path",
+        ] {
+            assert!(
+                quick_remote_profile(address).is_none(),
+                "accepted {address}"
+            );
+        }
+    }
 
     #[test]
     fn ssh_config_fragment_preserves_jump_credentials() -> anyhow::Result<()> {

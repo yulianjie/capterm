@@ -10,7 +10,9 @@ CapTerm is a native SSH workbench built with Rust and [GPUI Kit](https://github.
 
 ## Features
 
-- **SSH, Telnet, and sessions.** Save, group, and search sessions, choose a distinct icon for each one, and drag terminal tabs to reorder them. CapTerm restores the tab order on startup. SSH supports jump hosts, connection tests, network proxies, and TCP forwarding. Telnet sessions have their own terminals.
+- **SSH, Telnet, and sessions.** Save, group, and search sessions, choose a distinct icon for each one, and drag tabs to reorder them. CapTerm restores the tab order on startup. SSH supports jump hosts, connection tests, network proxies, and TCP forwarding. Telnet sessions have their own terminals.
+- **VNC and RDP.** VNC displays the remote desktop in a CapTerm tab with keyboard and mouse control. It supports no authentication and classic VNC passwords. Classic VNC traffic is unencrypted. Use a trusted network, VPN, or SSH local forward. RDP opens in an external client for login. Windows uses Remote Desktop Connection, macOS uses Windows App with `rdp://` support, and Linux uses Remmina with its RDP plugin.
+- **Interface text size.** Change the interface text size immediately in Settings → Appearance → Interface Text Size. Terminal text size has its own setting under Terminal.
 - **OpenSSH configuration.** Preview the import, then link the configuration file for future sync or copy its hosts as local sessions. The preview flags skipped entries and unsupported options. Export local sessions as OpenSSH configuration snippets.
 - **Terminal and send bar.** Scrollback includes logical line numbers, timestamps, and command blocks. Search by text or regular expression. The send bar suggests completions from session history and common commands. Press Tab or click to accept a suggestion. The send bar also supports line-by-line execution, whole-draft paste, and reusable snippets. Background terminal alerts can appear in both CapTerm and the system notification center.
 - **Scrollback limit.** Each terminal tab keeps 10,000 history rows by default. Adjust the limit under Settings → Terminal → Scrollback History. The change applies to newly opened tabs. Rows beyond the limit are discarded and cannot be searched or exported.
@@ -38,7 +40,7 @@ The macOS app uses an ad hoc signature and has no Apple notarization. On first l
 
 ## Quick start
 
-1. Press `Ctrl+Shift+P` to open the command palette. Enter `user@host[:port]` for SSH or `telnet://host[:port]` for Telnet. You can also click a saved session on the right. In Settings → SSH & Sessions, choose whether a click switches to an existing tab or connects in a new one.
+1. Press `Ctrl+Shift+P` to open the command palette. Enter `user@host[:port]` for SSH, `telnet://host[:port]` for Telnet, `vnc://host[:port]` for VNC, or `rdp://host[:port]` for RDP. VNC defaults to port 5900, and RDP defaults to port 3389. Use New Session on the right to save a connection. In Settings → SSH & Sessions, choose how a click opens a saved session that runs in a CapTerm tab.
 2. On the first SSH connection, verify the host key fingerprint and choose whether to trust it for this connection or save it in CapTerm's own `known_hosts` file. To replace a saved key, enter the corresponding hostname.
 3. Run commands in the terminal or open a remote text file from the SFTP pane on the left. After SSH disconnects, press `Enter` in the terminal or click the reconnect prompt to reconnect in the current tab. Press `Ctrl+Shift+F` to search terminal output and `Ctrl+Shift+Enter` to toggle focus mode.
 

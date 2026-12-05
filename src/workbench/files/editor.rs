@@ -16,7 +16,9 @@ use super::browser::{byte_size, file_icon, file_time, short_time, small_icon};
 use super::*;
 use crate::file_text::{FOLLOW_BYTES, FOLLOW_LINES, normalize_line_endings as normalize};
 use crate::shortcuts::ShortcutAction;
-use crate::workbench::ui::{Palette, TabDragPreview, button, col, primary, row, tab_close_tool};
+use crate::workbench::ui::{
+    Palette, TabDragPreview, button, col, primary, row, tab_close_tool, ui_text,
+};
 
 const FULL_EDITOR_BYTES: usize = 256 * 1024;
 const LONG_LINE_BYTES: usize = 128 * 1024;
@@ -140,6 +142,7 @@ impl Workbench {
         let Some(editor) = self.file_editors.iter().find(|editor| editor.id == id) else {
             return;
         };
+        self.release_active_vnc_input(cx);
         self.file_editor_to_activate = None;
         self.active_file_editor = Some(id);
         self.active = self.tab(editor.terminal).map(|tab| tab.id);
@@ -735,7 +738,7 @@ impl Workbench {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(ui_text(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(editor.entry.name.clone()),
                     )
@@ -793,7 +796,7 @@ impl Workbench {
         )
         .h(px(24.))
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(ui_text(12.))
         .font_weight(FontWeight::MEDIUM)
         .icon(small_icon(IconName::RefreshCw, palette.muted))
         .disabled(!(local || connected) || editor.activity.is_some())
@@ -811,7 +814,7 @@ impl Workbench {
         )
         .h(px(24.))
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(ui_text(12.))
         .font_weight(FontWeight::MEDIUM)
         .icon(small_icon(IconName::ScrollText, palette.muted))
         .disabled(
@@ -825,7 +828,7 @@ impl Workbench {
         let download_button = button(("editor-download", id), "下载", palette)
             .h(px(24.))
             .flex_shrink_0()
-            .text_size(px(12.))
+            .text_size(ui_text(12.))
             .font_weight(FontWeight::MEDIUM)
             .icon(small_icon(IconName::Download, palette.muted))
             .disabled(!connected)
@@ -843,7 +846,7 @@ impl Workbench {
         )
         .h(px(24.))
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(ui_text(12.))
         .icon(small_icon(IconName::Save, palette.primary_text))
         .child(Kbd::new(
             self.settings.shortcuts.keystroke(ShortcutAction::SaveFile),
@@ -874,7 +877,7 @@ impl Workbench {
                         div()
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(px(12.))
+                            .text_size(ui_text(12.))
                             .child(entry.path.clone()),
                     )
                     .child(
@@ -886,7 +889,7 @@ impl Workbench {
                             .border_1()
                             .border_color(palette.line)
                             .font_family(mono.clone())
-                            .text_size(px(12.))
+                            .text_size(ui_text(12.))
                             .text_color(palette.muted)
                             .child(small_icon(
                                 if local {
@@ -912,7 +915,7 @@ impl Workbench {
                     .whitespace_nowrap()
                     .font_family(mono.clone())
                     .text_color(palette.muted)
-                    .text_size(px(11.))
+                    .text_size(ui_text(11.))
                     .child(if following {
                         log::LABEL
                     } else if editor.large && editor.language.1 != log::LANGUAGE {
@@ -954,7 +957,7 @@ impl Workbench {
                     .px(px(10.))
                     .gap(px(8.))
                     .flex_shrink_0()
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .bg(palette.tint)
                     .child(small_icon(IconName::ScrollText, palette.accent))
                     .child(if follow.pending {
@@ -1004,13 +1007,13 @@ impl Workbench {
                 palette,
             )
             .h(px(24.))
-            .text_size(px(12.))
+            .text_size(ui_text(12.))
             .font_weight(FontWeight::MEDIUM)
             .disabled(conflict.current.is_none())
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_file_diff(id, cx)));
             let reload = button(("editor-reload", id), "重新加载", palette)
                 .h(px(24.))
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .disabled(conflict.current.is_none() || editor.activity.is_some())
                 .on_click(
@@ -1018,7 +1021,7 @@ impl Workbench {
                 );
             let overwrite = button(("editor-overwrite", id), "仍然保存", palette)
                 .h(px(24.))
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .disabled(
                     editor.activity.is_some()
@@ -1039,7 +1042,7 @@ impl Workbench {
                         row()
                             .flex_1()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(ui_text(12.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1066,16 +1069,13 @@ impl Workbench {
                     .flex_shrink_0()
                     .bg(palette.tint)
                     .child(small_icon(IconName::Info, palette.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .child(if editor.original.truncated {
-                                "只读预览，显示文件的前 1 MB。"
-                            } else {
-                                "此文件为只读。"
-                            }),
-                    )
+                    .child(div().flex_1().text_size(ui_text(12.)).child(
+                        if editor.original.truncated {
+                            "只读预览，显示文件的前 1 MB。"
+                        } else {
+                            "此文件为只读。"
+                        },
+                    ))
                     .child(
                         button(
                             ("editor-open-local", id),
@@ -1087,7 +1087,7 @@ impl Workbench {
                             palette,
                         )
                         .h(px(24.))
-                        .text_size(px(12.))
+                        .text_size(ui_text(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .disabled(!local && !connected)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1109,7 +1109,7 @@ impl Workbench {
                 .gap(px(8.))
                 .bg(palette.danger.opacity(0.10))
                 .text_color(palette.danger)
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .child(small_icon(IconName::TriangleAlert, palette.danger))
                 .child(error.clone())
         }));

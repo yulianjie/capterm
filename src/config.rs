@@ -51,6 +51,8 @@ pub enum Protocol {
     #[default]
     Ssh,
     Telnet,
+    Vnc,
+    Rdp,
 }
 
 impl Protocol {
@@ -58,6 +60,26 @@ impl Protocol {
         match self {
             Self::Ssh => 22,
             Self::Telnet => 23,
+            Self::Vnc => 5900,
+            Self::Rdp => 3389,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Telnet => "Telnet",
+            Self::Vnc => "VNC",
+            Self::Rdp => "RDP",
+        }
+    }
+
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh://",
+            Self::Telnet => "telnet://",
+            Self::Vnc => "vnc://",
+            Self::Rdp => "rdp://",
         }
     }
 }
@@ -238,22 +260,41 @@ impl ConnectionProfile {
     }
 }
 
-pub fn telnet_address(host: &str, port: u16) -> String {
+pub fn remote_address(protocol: Protocol, host: &str, port: u16) -> String {
+    let scheme = protocol.scheme();
     if host.contains(':') {
-        format!("telnet://[{host}]:{port}")
+        format!("{scheme}[{host}]:{port}")
     } else {
-        format!("telnet://{host}:{port}")
+        format!("{scheme}{host}:{port}")
     }
 }
 
-pub fn parse_telnet_address(value: &str) -> Result<(&str, Option<u16>)> {
-    let value = value.strip_prefix("telnet://").unwrap_or(value);
+pub fn parse_remote_address(protocol: Protocol, value: &str) -> Result<(&str, Option<u16>)> {
+    let value = value.strip_prefix(protocol.scheme()).unwrap_or(value);
+    let label = protocol.label();
     ensure!(
         !value.contains("://") && !value.chars().any(char::is_control),
-        "请输入有效的 Telnet 主机。"
+        "请输入有效的 {label} 主机。"
     );
-    let (host, user, port) = parse_hop(value)?;
-    ensure!(user.is_none(), "Telnet 用户名在终端登录时输入。");
+    let (host, user, port) = parse_hop(value).with_context(|| format!("{label} 地址无效"))?;
+    ensure!(user.is_none(), "{label} 地址只填写主机和端口。");
+    if matches!(protocol, Protocol::Vnc | Protocol::Rdp) {
+        let dns = host.strip_suffix('.').unwrap_or(host);
+        ensure!(
+            host.parse::<std::net::IpAddr>().is_ok()
+                || (dns.len() <= 253
+                    && dns.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    })),
+            "请输入有效的 {label} 主机名或 IP 地址。"
+        );
+    }
     Ok((host, port))
 }
 
@@ -383,6 +424,9 @@ pub enum SessionIcon {
     Gateway,
 }
 
+pub const DEFAULT_UI_FONT_SIZE: f32 = 13.;
+pub const UI_FONT_SIZE_RANGE: std::ops::RangeInclusive<u8> = 11..=18;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -411,6 +455,7 @@ pub struct Settings {
     pub osc52_write: Osc52WritePreference,
     pub confirm_multiline_paste: bool,
     pub ui_font_family: Option<String>,
+    pub ui_font_size: f32,
     pub mono_font_family: Option<String>,
     pub watch_ssh_configs: bool,
     pub linked_configs: Vec<LinkedConfig>,
@@ -464,6 +509,7 @@ impl Default for Settings {
             osc52_write: Osc52WritePreference::default(),
             confirm_multiline_paste: true,
             ui_font_family: None,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
             mono_font_family: None,
             watch_ssh_configs: true,
             linked_configs: Vec::new(),
@@ -493,6 +539,16 @@ impl Default for Settings {
 pub const MAX_SCROLLBACK_LINES: u64 = 100_000;
 
 impl Settings {
+    pub fn ui_font_size(&self) -> f32 {
+        if !self.ui_font_size.is_finite() {
+            return DEFAULT_UI_FONT_SIZE;
+        }
+        self.ui_font_size.clamp(
+            f32::from(*UI_FONT_SIZE_RANGE.start()),
+            f32::from(*UI_FONT_SIZE_RANGE.end()),
+        )
+    }
+
     pub fn session_icon(&self, id: &str) -> SessionIcon {
         self.session_icons.get(id).copied().unwrap_or_default()
     }
@@ -1652,6 +1708,26 @@ mod tests {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.osc52_write, Osc52WritePreference::Ask);
         assert!(settings.confirm_multiline_paste);
+    }
+
+    #[test]
+    fn ui_font_size_defaults_and_round_trips_independently_of_the_terminal() -> Result<()> {
+        let mut settings: Settings = serde_json::from_str(r#"{"terminal_font_size":17}"#)?;
+        assert_eq!(settings.ui_font_size(), DEFAULT_UI_FONT_SIZE);
+
+        settings.ui_font_size = 16.;
+        let mut loaded: Settings = serde_json::from_value(serde_json::to_value(settings)?)?;
+        assert_eq!(loaded.ui_font_size(), 16.);
+        assert_eq!(loaded.terminal_font_size, 17.);
+
+        loaded.ui_font_size = 0.;
+        assert_eq!(
+            loaded.ui_font_size(),
+            f32::from(*UI_FONT_SIZE_RANGE.start())
+        );
+        loaded.ui_font_size = 300.;
+        assert_eq!(loaded.ui_font_size(), f32::from(*UI_FONT_SIZE_RANGE.end()));
+        Ok(())
     }
 
     #[test]

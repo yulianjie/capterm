@@ -884,13 +884,14 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "apple-native-keyring-store",
  "async-channel",
  "chrono",
+ "des",
  "dirs 6.0.0",
  "embed-resource",
  "encoding_rs",
@@ -898,6 +899,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-reqwest",
  "hex",
+ "image",
  "keyring-core",
  "libc",
  "portable-pty",

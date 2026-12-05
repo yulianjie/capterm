@@ -19,7 +19,7 @@ use tokio::{sync::watch, time};
 
 use super::{
     Event, Phase, SendTarget, Tab, Workbench,
-    ui::{Palette, col, icon, icon_tool, row, tool},
+    ui::{Palette, col, icon, icon_tool, row, tool, ui_text},
 };
 use crate::ssh::{Connection, Metrics, ProcessSample, Usage};
 
@@ -205,7 +205,7 @@ impl Workbench {
                 .h(px(20.))
                 .min_w(px(36.))
                 .px(px(8.))
-                .text_size(px(11.5))
+                .text_size(ui_text(11.5))
                 .rounded(px(4.))
                 .disabled(tab_id.is_none())
                 .when(
@@ -231,7 +231,7 @@ impl Workbench {
             .border_color(palette.line)
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(ui_text(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("监控"),
             )
@@ -242,7 +242,7 @@ impl Workbench {
                     .truncate()
                     .font_family(mono.clone())
                     .pl(px(4.))
-                    .text_size(px(11.5))
+                    .text_size(ui_text(11.5))
                     .text_color(palette.dim)
                     .child(ssh_tab.map_or("", Tab::name).to_owned()),
             )
@@ -366,8 +366,8 @@ impl Workbench {
         let mut sys = row()
             .flex_wrap()
             .gap_x(px(10.))
-            .text_size(px(11.5))
-            .line_height(px(16.))
+            .text_size(ui_text(11.5))
+            .line_height(ui_text(16.))
             .text_color(palette.dim);
         if let Some(os) = &metrics.os {
             sys = sys.child(
@@ -393,8 +393,8 @@ impl Workbench {
                     col()
                         .w(px(74.))
                         .flex_shrink_0()
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(ui_text(12.))
+                        .line_height(ui_text(16.))
                         .text_color(palette.muted)
                         .child(
                             row()
@@ -406,16 +406,16 @@ impl Workbench {
                         )
                         .child(
                             div()
-                                .text_size(px(18.))
-                                .line_height(px(24.))
+                                .text_size(ui_text(18.))
+                                .line_height(ui_text(24.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.ink)
                                 .child(cpu),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
+                                .text_size(ui_text(11.))
+                                .line_height(ui_text(14.))
                                 .text_color(palette.dim)
                                 .child(cores),
                         ),
@@ -463,20 +463,20 @@ impl Workbench {
                 row()
                     .items_baseline()
                     .gap(px(12.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(ui_text(12.))
+                    .line_height(ui_text(18.))
                     .text_color(palette.muted)
                     .child("负载")
                     .children([one, five, fifteen].into_iter().map(|load| {
                         div()
-                            .text_size(px(13.))
+                            .text_size(ui_text(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.ink)
                             .child(format!("{load:.2}"))
                     }))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui_text(11.))
                             .text_color(palette.dim)
                             .child("1 / 5 / 15 分钟"),
                     ),
@@ -508,16 +508,17 @@ impl Workbench {
             .reduce(f64::max);
         col()
             .flex_1()
-            .text_size(px(11.))
+            .text_size(ui_text(11.))
             .text_color(palette.dim)
             .child(
                 row()
                     .items_baseline()
                     .h(px(18.))
+                    .min_h(ui_text(18.))
                     .flex_shrink_0()
                     .gap(px(6.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(ui_text(12.))
+                    .line_height(ui_text(18.))
                     .text_color(palette.muted)
                     .child(icon(
                         if matches!(trend, Trend::Receive) {
@@ -533,7 +534,7 @@ impl Workbench {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.))
+                            .text_size(ui_text(13.))
                             .text_color(palette.ink)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(current),
@@ -542,7 +543,7 @@ impl Workbench {
                         row.child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_size(ui_text(11.))
                                 .text_color(palette.dim)
                                 .child(unit),
                         )
@@ -553,7 +554,7 @@ impl Workbench {
                     .mt(px(4.))
                     .child(self.sparkline(tab, trend, px(30.), palette, cx)),
             )
-            .child(div().mt(px(2.)).line_height(px(16.)).child(format!(
+            .child(div().mt(px(2.)).line_height(ui_text(16.)).child(format!(
                 "峰值 {}",
                 peak.map_or("—".into(), |n| trend.value(n))
             )))
@@ -671,8 +672,8 @@ impl Workbench {
                         .rounded(px(5.))
                         .shadow_sm()
                         .bg(palette.raised)
-                        .text_size(px(10.))
-                        .line_height(px(13.))
+                        .text_size(ui_text(10.))
+                        .line_height(ui_text(13.))
                         .text_color(palette.dim)
                         .child(
                             div()
@@ -723,7 +724,7 @@ impl Workbench {
             .child(
                 row()
                     .justify_between()
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .child(format!("{} · 近 5 分钟", trend.label()))
                     .child(
                         tool("monitor-data-back", "‹ 返回", "返回监控概览", palette)
@@ -767,9 +768,8 @@ impl Workbench {
             .first()
             .map_or(1., |sample| sample.cpu.max(1.));
         let agent = tab
-            .terminal
-            .read(cx)
-            .agent_name()
+            .terminal()
+            .and_then(|terminal| terminal.read(cx).agent_name())
             .and_then(|name| name.split_whitespace().next())
             .map(str::to_ascii_lowercase);
         let time = tab
@@ -784,7 +784,7 @@ impl Workbench {
                 row()
                     .pb(px(8.))
                     .justify_between()
-                    .text_size(px(11.))
+                    .text_size(ui_text(11.))
                     .text_color(palette.muted)
                     .child(format!("按 CPU 排序，共 {count} 个进程"))
                     .child(time),
@@ -794,7 +794,7 @@ impl Workbench {
                     .h(px(24.))
                     .border_b_1()
                     .border_color(palette.line)
-                    .text_size(px(11.))
+                    .text_size(ui_text(11.))
                     .text_color(palette.muted)
                     .child(div().w(px(44.)).child("PID"))
                     .child(div().flex_1().child("命令"))
@@ -815,7 +815,7 @@ impl Workbench {
             .child(
                 div()
                     .pt(px(8.))
-                    .text_size(px(11.))
+                    .text_size(ui_text(11.))
                     .text_color(palette.muted)
                     .child("右键进程可复制 PID、准备发送信号或在终端中查看详情。"),
             )
@@ -837,7 +837,7 @@ impl Workbench {
             .h(px(26.))
             .border_b_1()
             .border_color(palette.line.opacity(0.6))
-            .text_size(px(11.))
+            .text_size(ui_text(11.))
             .font_family(mono)
             .when(highlighted, |row| row.bg(palette.accent.opacity(0.12)))
             .hover(|style| style.bg(palette.raised))
@@ -917,12 +917,14 @@ impl Workbench {
         else {
             return;
         };
-        if !tab.draft.read(cx).value().is_empty() {
+        let Some(draft) = tab.draft().cloned() else {
+            return;
+        };
+        if !draft.read(cx).value().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(command));
             self.announce("输入栏已有内容，命令已复制。", cx);
             return;
         }
-        let draft = tab.draft.clone();
         self.send_target = SendTarget::Active;
         draft.update(cx, |draft, cx| {
             draft.set_value(command, window, cx);
@@ -950,12 +952,12 @@ fn empty_state(palette: Palette, title: &str, hint: &str) -> Div {
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(13.))
+                .text_size(ui_text(13.))
                 .child(title.to_owned()),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui_text(11.))
                 .text_color(palette.muted)
                 .child(hint.to_owned()),
         )
@@ -971,7 +973,7 @@ fn table_line(
         .justify_between()
         .border_b_1()
         .border_color(palette.line)
-        .text_size(px(11.))
+        .text_size(ui_text(11.))
         .text_color(palette.muted)
         .child(first.into())
         .child(second.into())
@@ -991,8 +993,8 @@ fn meter(
         .child(
             row()
                 .gap(px(6.))
-                .text_size(px(12.))
-                .line_height(px(16.))
+                .text_size(ui_text(12.))
+                .line_height(ui_text(16.))
                 .text_color(palette.muted)
                 .child(div().flex_shrink_0().child(title))
                 .when_some(mount, |row, mount| {
@@ -1001,7 +1003,7 @@ fn meter(
                             .min_w_0()
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(px(11.5))
+                            .text_size(ui_text(11.5))
                             .text_color(palette.ink)
                             .child(mount.to_owned()),
                     )
@@ -1011,7 +1013,7 @@ fn meter(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(ui_text(11.))
                         .text_color(palette.dim)
                         .child(usage_label(usage, mount.is_some())),
                 )
@@ -1060,7 +1062,7 @@ fn severity_tag(color: Hsla, (symbol, label): (IconName, &'static str)) -> Div {
     row()
         .flex_shrink_0()
         .gap(px(2.))
-        .text_size(px(10.))
+        .text_size(ui_text(10.))
         .text_color(color)
         .child(icon(symbol, 11., color))
         .child(label)

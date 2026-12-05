@@ -68,7 +68,7 @@ impl IdleInput {
                     .suffix(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .text_size(ui_text(11.))
                             .text_color(palette.dim)
                             .child("秒"),
                     )
@@ -77,7 +77,7 @@ impl IdleInput {
             .when_some(error, |field, error| {
                 field.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui_text(11.))
                         .text_color(palette.danger)
                         .child(error),
                 )

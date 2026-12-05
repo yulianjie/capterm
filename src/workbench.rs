@@ -5,6 +5,7 @@ mod monitor;
 mod sender;
 mod sessions;
 mod ui;
+mod vnc_viewer;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,6 +34,7 @@ use crate::telnet;
 use crate::terminal::highlight::{BUNDLED, LinuxHighlights};
 use crate::terminal::{ClipboardImage, TerminalCommand, TerminalSize, TerminalView};
 use files::{FileEvent, FilePane};
+use vnc_viewer::{VncPhaseChanged, VncReconnectRequested, VncViewer};
 
 const DRAFT_HINT: &str = "输入命令，Enter 发送，↑ 调出历史";
 const SENDER_HISTORY_LIMIT: usize = 200;
@@ -179,7 +181,24 @@ impl TerminalLink {
 enum Session {
     Ssh(ConnectionProfile),
     Telnet(ConnectionProfile),
+    Vnc(ConnectionProfile),
     Local(LocalShell),
+}
+
+enum TabContent {
+    Terminal(TerminalTab),
+    Vnc {
+        viewer: Entity<VncViewer>,
+        _subscriptions: [Subscription; 2],
+    },
+}
+
+struct TerminalTab {
+    terminal: Entity<TerminalView>,
+    draft: Entity<TextareaState>,
+    link: Rc<TerminalLink>,
+    _draft_subscription: Subscription,
+    _terminal_subscriptions: [Subscription; 2],
 }
 
 struct Tab {
@@ -187,12 +206,10 @@ struct Tab {
     operation_id: u64,
     session: Session,
     terminal_type: String,
-    ssh_password_auth: bool,
+    password_auth: bool,
     ssh_password_rejected: bool,
     phase: Phase,
-    terminal: Entity<TerminalView>,
-    draft: Entity<TextareaState>,
-    link: Rc<TerminalLink>,
+    content: TabContent,
     line_numbers: bool,
     timestamps: bool,
     sender_override: Option<bool>,
@@ -210,14 +227,14 @@ struct Tab {
     monitor_state: monitor::MonitorState,
     sample: Option<Arc<Metrics>>,
     files: FilePane,
-    _draft_subscription: Subscription,
-    _terminal_subscriptions: [Subscription; 2],
 }
 
 impl Tab {
     fn name(&self) -> &str {
         match &self.session {
-            Session::Ssh(profile) | Session::Telnet(profile) => &profile.name,
+            Session::Ssh(profile) | Session::Telnet(profile) | Session::Vnc(profile) => {
+                &profile.name
+            }
             Session::Local(shell) => shell.label(),
         }
     }
@@ -231,7 +248,9 @@ impl Tab {
 
     fn profile(&self) -> Option<&ConnectionProfile> {
         match &self.session {
-            Session::Ssh(profile) | Session::Telnet(profile) => Some(profile),
+            Session::Ssh(profile) | Session::Telnet(profile) | Session::Vnc(profile) => {
+                Some(profile)
+            }
             Session::Local(_) => None,
         }
     }
@@ -244,8 +263,26 @@ impl Tab {
         matches!(self.session, Session::Local(_))
     }
 
-    fn is_telnet(&self) -> bool {
-        matches!(self.session, Session::Telnet(_))
+    fn shell(&self) -> Option<&TerminalTab> {
+        match &self.content {
+            TabContent::Terminal(shell) => Some(shell),
+            TabContent::Vnc { .. } => None,
+        }
+    }
+
+    fn terminal(&self) -> Option<&Entity<TerminalView>> {
+        self.shell().map(|shell| &shell.terminal)
+    }
+
+    fn draft(&self) -> Option<&Entity<TextareaState>> {
+        self.shell().map(|shell| &shell.draft)
+    }
+
+    fn vnc(&self) -> Option<&Entity<VncViewer>> {
+        match &self.content {
+            TabContent::Vnc { viewer, .. } => Some(viewer),
+            TabContent::Terminal(_) => None,
+        }
     }
 
     fn has_file_browser(&self) -> bool {
@@ -253,16 +290,21 @@ impl Tab {
     }
 
     fn bind_shell(&mut self, commands: ShellInput) {
+        let TabContent::Terminal(shell) = &self.content else {
+            return;
+        };
         self.phase = Phase::Connected;
-        let size = self.link.size.get();
-        *self.link.commands.borrow_mut() = Some(commands);
-        self.link.forward(TerminalCommand::Resize(size));
+        let size = shell.link.size.get();
+        *shell.link.commands.borrow_mut() = Some(commands);
+        shell.link.forward(TerminalCommand::Resize(size));
     }
 }
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        self.link.commands.borrow_mut().take();
+        if let Some(shell) = self.shell() {
+            shell.link.commands.borrow_mut().take();
+        }
         if let Some(operation) = self.operation.take()
             && matches!(self.phase, Phase::Connecting | Phase::Connected)
         {
@@ -292,6 +334,7 @@ enum Event {
     ShellError(u64, String),
     Sample(u64, Metrics),
     File(u64, FileEvent),
+    RdpLaunched(String),
     DragFinished(String),
 }
 
@@ -478,7 +521,12 @@ impl Workbench {
                     self.settings.transfer_concurrency != settings.transfer_concurrency;
                 let monitor_pause_changed = self.settings.monitor_pause_in_background
                     != settings.monitor_pause_in_background;
+                let ui_font_size = settings.ui_font_size();
+                let ui_font_size_changed = self.settings.ui_font_size() != ui_font_size;
                 self.settings = settings;
+                if ui_font_size_changed {
+                    Theme::update(cx, |theme| theme.font_size = px(ui_font_size));
+                }
                 self.monitor_interval.store(
                     self.settings.monitor_interval.clamp(1, 60),
                     Ordering::Relaxed,
@@ -491,9 +539,11 @@ impl Workbench {
                         if timestamps_changed {
                             tab.timestamps = self.settings.show_timestamps;
                         }
-                        tab.terminal.update(cx, |term, cx| {
-                            term.set_gutters(tab.line_numbers, tab.timestamps, cx);
-                        });
+                        if let Some(terminal) = tab.terminal() {
+                            terminal.update(cx, |term, cx| {
+                                term.set_gutters(tab.line_numbers, tab.timestamps, cx);
+                            });
+                        }
                     }
                 }
                 if concurrency_changed {
@@ -546,16 +596,18 @@ impl Workbench {
     fn update_theme(&mut self, light: bool, cx: &mut Context<Self>) {
         self.settings.light = light;
         ui::apply_theme(&self.settings, cx);
-        for tab in &self.tabs {
-            tab.terminal
-                .update(cx, |terminal, cx| terminal.set_light(light, cx));
+        for terminal in self.tabs.iter().filter_map(Tab::terminal) {
+            terminal.update(cx, |terminal, cx| terminal.set_light(light, cx));
         }
         cx.notify();
     }
 
     fn apply_terminal_preferences(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
-            tab.terminal.update(cx, |term, cx| {
+            let Some(terminal) = tab.terminal() else {
+                continue;
+            };
+            terminal.update(cx, |term, cx| {
                 configure_terminal(
                     term,
                     &self.settings,
@@ -608,8 +660,10 @@ impl Workbench {
 
     fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab(id) {
-            tab.terminal
-                .update(cx, |terminal, cx| terminal.focus(window, cx));
+            if self.active != Some(id) {
+                self.release_active_vnc_input(cx);
+            }
+            self.focus_tab(tab, window, cx);
             self.active = Some(id);
             self.active_file_editor = None;
             self.file_editor_to_activate = None;
@@ -622,6 +676,23 @@ impl Workbench {
             }
             self.drawer = None;
             cx.notify();
+        }
+    }
+
+    fn release_active_vnc_input(&self, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_tab().and_then(Tab::vnc) {
+            viewer.update(cx, |viewer, cx| viewer.release_input(cx));
+        }
+    }
+
+    fn focus_tab(&self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        match &tab.content {
+            TabContent::Vnc { viewer, .. } => {
+                viewer.update(cx, |viewer, cx| viewer.focus(window, cx))
+            }
+            TabContent::Terminal(shell) => shell
+                .terminal
+                .update(cx, |terminal, cx| terminal.focus(window, cx)),
         }
     }
 
@@ -737,10 +808,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if profile.protocol == Protocol::Telnet {
-            let id = self.start_telnet_tab(profile, window, cx);
-            self.select_tab(id, window, cx);
-            return;
+        match profile.protocol {
+            Protocol::Telnet => {
+                let id = self.start_telnet_tab(profile, window, cx);
+                self.select_tab(id, window, cx);
+                return;
+            }
+            Protocol::Rdp => {
+                self.open_rdp(profile, cx);
+                return;
+            }
+            _ => {}
         }
         let password = if password.is_none() && profile.auth == AuthMethod::Password {
             let Some(password) = self.load_or_prompt_password(
@@ -755,6 +833,11 @@ impl Workbench {
         } else {
             password
         };
+        if profile.protocol == Protocol::Vnc {
+            let id = self.add_tab(Session::Vnc(profile), password.is_some(), window, cx);
+            self.reconnect_vnc(id, password, window, cx);
+            return;
+        }
         match self.start_ssh_tab(profile, password, window, cx) {
             Ok(id) => self.select_tab(id, window, cx),
             Err(error) => self.announce(format!("无法打开已知主机文件：{error:#}"), cx),
@@ -796,6 +879,20 @@ impl Workbench {
         let Some(tab) = self.tab(id).filter(|tab| tab.can_reconnect()) else {
             return;
         };
+        if let Session::Vnc(profile) = &tab.session {
+            if tab.password_auth || profile.auth == AuthMethod::Password {
+                self.credential_dialog(
+                    profile.clone(),
+                    dialogs::CredentialTarget::Reconnect(id),
+                    None,
+                    window,
+                    cx,
+                );
+            } else {
+                self.reconnect_vnc(id, None, window, cx);
+            }
+            return;
+        }
         if let Session::Telnet(profile) = &tab.session {
             let target = profile.clone();
             self.restart_tab(
@@ -807,7 +904,7 @@ impl Workbench {
             );
             return;
         }
-        if tab.ssh_password_auth
+        if tab.password_auth
             && let Some(profile) = tab.ssh_profile().cloned()
         {
             if tab.ssh_password_rejected {
@@ -831,6 +928,48 @@ impl Workbench {
         } else {
             self.reconnect_ssh(id, None, window, cx);
         }
+    }
+
+    fn reconnect_vnc(
+        &mut self,
+        id: u64,
+        password: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.start_vnc(id, password, cx) {
+            self.select_tab(id, window, cx);
+        }
+    }
+
+    fn start_vnc(&mut self, id: u64, password: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tab_mut(id).filter(|tab| tab.can_reconnect()) else {
+            return false;
+        };
+        let (TabContent::Vnc { viewer, .. }, Session::Vnc(profile)) = (&tab.content, &tab.session)
+        else {
+            return false;
+        };
+        tab.password_auth = password.is_some();
+        tab.phase = Phase::Connecting;
+        let host = profile.host.clone();
+        let port = profile.port;
+        viewer.update(cx, |view, cx| view.connect(host, port, password, cx));
+        self.notice.clear();
+        cx.notify();
+        true
+    }
+
+    fn open_rdp(&mut self, profile: ConnectionProfile, cx: &mut Context<Self>) {
+        self.announce(format!("正在打开 RDP 会话 · {}", profile.name), cx);
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            let notice = match crate::rdp::launch(&profile.host, profile.port).await {
+                Ok(()) => format!("已交给远程桌面客户端 · {}", profile.name),
+                Err(error) => format!("无法打开 RDP 会话 · {} · {error:#}", profile.name),
+            };
+            let _ = events.send(Event::RdpLaunched(notice)).await;
+        });
     }
 
     fn reconnect_ssh(
@@ -887,12 +1026,13 @@ impl Workbench {
         run: impl FnOnce(u64, TerminalSize, async_channel::Sender<Event>) -> F,
     ) {
         let Some(tab) = self.tab(id) else { return };
+        let Some(shell) = tab.shell() else { return };
         let terminal_type = match &session {
             Session::Ssh(profile) => self.settings.terminal_type(profile),
             _ => config::DEFAULT_TERMINAL_TYPE,
         }
         .to_owned();
-        let initial = tab.link.size.get();
+        let initial = shell.link.size.get();
         let link = Rc::new(TerminalLink::default());
         link.size.set(initial);
         let (numbers, timestamps) = (tab.line_numbers, tab.timestamps);
@@ -903,17 +1043,20 @@ impl Workbench {
         });
         let operation_id = self.new_id();
         let tab = self.tab_mut(id).expect("retrying tab is still open");
+        let TabContent::Terminal(shell) = &mut tab.content else {
+            return;
+        };
         let previous = tab.operation.take();
         tab.operation_id = operation_id;
         tab.phase = Phase::Connecting;
         tab.ssh_password_rejected = false;
         tab.session = session;
         tab.terminal_type = terminal_type;
-        tab.link = link;
-        tab.terminal = terminal;
+        shell.link = link;
+        shell.terminal = terminal;
         tab.observed_terminal = TerminalObservation::default();
         tab.route.clear();
-        tab._terminal_subscriptions = subscriptions;
+        shell._terminal_subscriptions = subscriptions;
         let run = run(operation_id, initial, self.events.clone());
         let operation = self.runtime.spawn(async move {
             // Finish closing the old transport and its forwarding listeners before rebinding.
@@ -1040,14 +1183,18 @@ impl Workbench {
     fn start_tab<F: Future<Output = ()> + Send + 'static>(
         &mut self,
         session: Session,
-        ssh_password_auth: bool,
+        password_auth: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         run: impl FnOnce(u64, TerminalSize, async_channel::Sender<Event>) -> F,
     ) -> u64 {
-        let id = self.add_tab(session, ssh_password_auth, window, cx);
+        let id = self.add_tab(session, password_auth, window, cx);
         let tab = self.tabs.last_mut().expect("tab was just added");
-        let initial = tab.terminal.read(cx).size();
+        let initial = tab
+            .terminal()
+            .expect("shell tab was just added")
+            .read(cx)
+            .size();
         tab.phase = Phase::Connecting;
         tab.operation = Some(self.runtime.spawn(run(id, initial, self.events.clone())));
         self.notice.clear();
@@ -1057,14 +1204,100 @@ impl Workbench {
     fn add_tab(
         &mut self,
         session: Session,
-        ssh_password_auth: bool,
+        password_auth: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
         let id = self.new_id();
+        let content = if matches!(session, Session::Vnc(_)) {
+            let viewer = cx.new(|cx| VncViewer::new(self.runtime.handle().clone(), cx));
+            let status = cx.subscribe(&viewer, move |this, viewer, _: &VncPhaseChanged, cx| {
+                if let Some(tab) = this.tab_mut(id) {
+                    tab.phase = viewer.read(cx).phase();
+                    cx.notify();
+                }
+            });
+            let retry = cx.subscribe_in(
+                &viewer,
+                window,
+                move |this, _, _: &VncReconnectRequested, window, cx| {
+                    this.request_reconnect(id, window, cx);
+                },
+            );
+            TabContent::Vnc {
+                viewer,
+                _subscriptions: [status, retry],
+            }
+        } else {
+            TabContent::Terminal(self.build_shell_tab(id, &session, window, cx))
+        };
+        let (history_key, saved_history, terminal_type) = match &session {
+            Session::Ssh(profile) => (
+                Some(format!("ssh:{}", profile.id)),
+                self.settings.sender_history.get(&profile.id),
+                self.settings.terminal_type(profile),
+            ),
+            Session::Local(shell) => (
+                Some(format!("local:{}", shell.label())),
+                None,
+                config::DEFAULT_TERMINAL_TYPE,
+            ),
+            Session::Telnet(profile) => (
+                Some(format!("telnet:{}", profile.id)),
+                None,
+                config::DEFAULT_TERMINAL_TYPE,
+            ),
+            Session::Vnc(_) => (None, None, "VNC"),
+        };
+        let terminal_type = terminal_type.to_owned();
+        let command_history = history_key.map_or_else(Rc::default, |key| {
+            self.sender_histories
+                .entry(key)
+                .or_insert_with(|| {
+                    Rc::new(RefCell::new(saved_history.cloned().unwrap_or_default()))
+                })
+                .clone()
+        });
+        self.tabs.push(Tab {
+            id,
+            operation_id: id,
+            session,
+            terminal_type,
+            password_auth,
+            ssh_password_rejected: false,
+            phase: Phase::Disconnected,
+            content,
+            line_numbers: self.settings.show_line_numbers,
+            timestamps: self.settings.show_timestamps,
+            sender_override: None,
+            paste_mode: None,
+            completion_dismissed: false,
+            command_history,
+            history_index: None,
+            history_draft: String::new(),
+            pending_notification: false,
+            observed_terminal: TerminalObservation::default(),
+            route: Vec::new(),
+            connection: None,
+            operation: None,
+            monitor: None,
+            monitor_state: monitor::MonitorState::default(),
+            sample: None,
+            files: FilePane::default(),
+        });
+        id
+    }
+
+    fn build_shell_tab(
+        &self,
+        id: u64,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TerminalTab {
         let link = Rc::new(TerminalLink::default());
         let (terminal, terminal_subscriptions) =
-            self.build_terminal(id, &session, &link, window, cx);
+            self.build_terminal(id, session, &link, window, cx);
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -1095,60 +1328,13 @@ impl Workbench {
                 _ => {}
             },
         );
-        let (history_key, saved_history, terminal_type) = match &session {
-            Session::Ssh(profile) => (
-                format!("ssh:{}", profile.id),
-                self.settings.sender_history.get(&profile.id),
-                self.settings.terminal_type(profile).to_owned(),
-            ),
-            Session::Local(shell) => (
-                format!("local:{}", shell.label()),
-                None,
-                config::DEFAULT_TERMINAL_TYPE.to_owned(),
-            ),
-            Session::Telnet(profile) => (
-                format!("telnet:{}", profile.id),
-                None,
-                config::DEFAULT_TERMINAL_TYPE.to_owned(),
-            ),
-        };
-        let command_history = self
-            .sender_histories
-            .entry(history_key)
-            .or_insert_with(|| Rc::new(RefCell::new(saved_history.cloned().unwrap_or_default())))
-            .clone();
-        self.tabs.push(Tab {
-            id,
-            operation_id: id,
-            session,
-            terminal_type,
-            ssh_password_auth,
-            ssh_password_rejected: false,
-            phase: Phase::Disconnected,
+        TerminalTab {
             terminal,
             draft,
             link,
-            line_numbers: self.settings.show_line_numbers,
-            timestamps: self.settings.show_timestamps,
-            sender_override: None,
-            paste_mode: None,
-            completion_dismissed: false,
-            command_history,
-            history_index: None,
-            history_draft: String::new(),
-            pending_notification: false,
-            observed_terminal: TerminalObservation::default(),
-            route: Vec::new(),
-            connection: None,
-            operation: None,
-            monitor: None,
-            monitor_state: monitor::MonitorState::default(),
-            sample: None,
-            files: FilePane::default(),
             _draft_subscription: draft_subscription,
             _terminal_subscriptions: terminal_subscriptions,
-        });
-        id
+        }
     }
 
     fn test(&mut self, profile: ConnectionProfile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1174,7 +1360,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let password = if profile.protocol == Protocol::Ssh
+        let password = if matches!(profile.protocol, Protocol::Ssh | Protocol::Vnc)
             && password.is_none()
             && profile.auth == AuthMethod::Password
         {
@@ -1216,14 +1402,20 @@ impl Workbench {
         }
         let id = self.new_id();
         let events = self.events.clone();
-        let task = if profile.protocol == Protocol::Telnet {
+        let task = if profile.protocol != Protocol::Ssh {
+            let protocol = profile.protocol;
             let host = profile.host.clone();
             let port = profile.port;
             self.runtime.spawn(async move {
-                let result = telnet::connect(&host, port, telnet::DEFAULT_TIMEOUT)
-                    .await
-                    .map(drop)
-                    .map_err(|error| format!("{error:#}"));
+                let result = match protocol {
+                    Protocol::Telnet => telnet::connect(&host, port, telnet::DEFAULT_TIMEOUT)
+                        .await
+                        .map(drop),
+                    Protocol::Vnc => crate::vnc::probe(&host, port, password.as_deref()).await,
+                    Protocol::Rdp => crate::rdp::probe(&host, port, Duration::from_secs(10)).await,
+                    Protocol::Ssh => unreachable!("SSH route is handled separately"),
+                };
+                let result = result.map_err(|error| format!("{error:#}"));
                 let _ = events.send(Event::TestFinished(id, result)).await;
             })
         } else {
@@ -1285,16 +1477,17 @@ impl Workbench {
 
     fn send_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tab(id) else { return };
+        let Some(shell) = tab.shell() else { return };
         if tab.phase != Phase::Connected || !tab.sender_expanded(cx) {
             return;
         }
-        let command = tab.draft.read(cx).value();
+        let command = shell.draft.read(cx).value();
         if command.trim().is_empty() {
             return;
         }
         let execute = !tab
             .paste_mode
-            .unwrap_or_else(|| tab.terminal.read(cx).agent_name().is_some());
+            .unwrap_or_else(|| shell.terminal.read(cx).agent_name().is_some());
         let receivers = self.draft_receivers(id);
         if receivers.is_empty() {
             self.announce("请选择至少一个已连接的发送目标", cx);
@@ -1302,10 +1495,10 @@ impl Workbench {
         }
         if !execute
             && command.chars().any(char::is_control)
-            && let Some(receiver) = receivers
-                .iter()
-                .filter_map(|id| self.tab(*id))
-                .find(|tab| !tab.terminal.read(cx).bracketed_paste_enabled())
+            && let Some(receiver) = receivers.iter().filter_map(|id| self.tab(*id)).find(|tab| {
+                tab.terminal()
+                    .is_some_and(|terminal| !terminal.read(cx).bracketed_paste_enabled())
+            })
         {
             self.announce(
                 format!(
@@ -1317,8 +1510,8 @@ impl Workbench {
             return;
         }
         for receiver in receivers {
-            if let Some(tab) = self.tab(receiver) {
-                tab.terminal.update(cx, |terminal, cx| {
+            if let Some(terminal) = self.tab(receiver).and_then(Tab::terminal) {
+                terminal.update(cx, |terminal, cx| {
                     terminal.send_draft(&command, execute, cx)
                 });
             }
@@ -1327,7 +1520,9 @@ impl Workbench {
             let tab = self.tab_mut(id).expect("sender tab is still open");
             tab.history_index = None;
             tab.history_draft.clear();
-            tab.draft.update(cx, |draft, cx| draft.clean(window, cx));
+            if let Some(draft) = tab.draft() {
+                draft.update(cx, |draft, cx| draft.clean(window, cx));
+            }
             let mut history = tab.command_history.borrow_mut();
             if command.len() <= SENDER_HISTORY_ENTRY_BYTES
                 && history.front().is_none_or(|last| last != command.as_ref())
@@ -1375,10 +1570,12 @@ impl Workbench {
                 let id = tab.id;
                 tab.connection = Some(connection.clone());
                 tab.bind_shell(ShellInput::Remote(commands));
-                for rule in connection.forwardings() {
-                    tab.terminal.update(cx, |terminal, cx| {
-                        terminal.system_message(format!("已启用端口转发 · {rule}"), cx);
-                    });
+                if let Some(terminal) = tab.terminal() {
+                    for rule in connection.forwardings() {
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.system_message(format!("已启用端口转发 · {rule}"), cx);
+                        });
+                    }
                 }
                 let monitor = self.runtime.spawn(monitor::sample_host(
                     operation_id,
@@ -1427,6 +1624,12 @@ impl Workbench {
                     let notice = match result {
                         Ok(()) if test.profile.protocol == Protocol::Telnet => {
                             format!("Telnet 端口可连接 · {name}")
+                        }
+                        Ok(()) if test.profile.protocol == Protocol::Vnc => {
+                            format!("VNC 握手与认证通过 · {name}")
+                        }
+                        Ok(()) if test.profile.protocol == Protocol::Rdp => {
+                            format!("RDP 协议协商通过 · {name}")
                         }
                         Ok(())
                             if times.as_ref().is_some_and(|times| {
@@ -1485,16 +1688,17 @@ impl Workbench {
                     if let Some(error) = progress.error.as_deref() {
                         message.push_str(&format!(" · {error}"));
                     }
-                    tab.terminal
-                        .update(cx, |terminal, cx| terminal.system_message(message, cx));
+                    if let Some(terminal) = tab.terminal() {
+                        terminal.update(cx, |terminal, cx| terminal.system_message(message, cx));
+                    }
                     record_hop(&mut tab.route, progress);
                     cx.notify();
                 }
             }
             Event::ShellOutput(operation_id, bytes, _budget) => {
-                if let Some(tab) = self.tab_for_operation(operation_id) {
-                    tab.terminal
-                        .update(cx, |terminal, cx| terminal.feed(&bytes, cx));
+                if let Some(terminal) = self.tab_for_operation(operation_id).and_then(Tab::terminal)
+                {
+                    terminal.update(cx, |terminal, cx| terminal.feed(&bytes, cx));
                 }
             }
             Event::ShellExited(operation_id, code) => {
@@ -1507,6 +1711,7 @@ impl Workbench {
                     (Session::Ssh(_), Some(code)) => format!("SSH 会话已退出 · 退出码 {code}"),
                     (Session::Ssh(_), None) => "SSH 通道已关闭".into(),
                     (Session::Telnet(_), _) => "Telnet 连接已关闭".into(),
+                    (Session::Vnc(_), _) => return,
                 };
                 self.finish_tab(operation_id, Phase::Disconnected, &reason, cx);
             }
@@ -1530,7 +1735,7 @@ impl Workbench {
             Event::File(operation_id, event) => {
                 self.apply_file_event(operation_id, event, window, cx)
             }
-            Event::DragFinished(notice) => self.announce(notice, cx),
+            Event::DragFinished(notice) | Event::RdpLaunched(notice) => self.announce(notice, cx),
         }
     }
 
@@ -1551,7 +1756,9 @@ impl Workbench {
         self.cancel_file_transfers(id, cx);
         let Some(tab) = self.tab_mut(id) else { return };
         tab.phase = phase;
-        tab.link.commands.borrow_mut().take();
+        if let Some(shell) = tab.shell() {
+            shell.link.commands.borrow_mut().take();
+        }
         if let Some(monitor) = tab.monitor.take() {
             monitor.abort();
         }
@@ -1560,10 +1767,12 @@ impl Workbench {
         tab.files = FilePane::default();
         tab.connection = None;
         let reason = reason.replace(['\r', '\n', '\x1b'], " ");
-        tab.terminal.update(cx, |terminal, cx| {
-            terminal.end_session(cx);
-            terminal.system_message(reason.clone(), cx);
-        });
+        if let Some(terminal) = tab.terminal() {
+            terminal.update(cx, |terminal, cx| {
+                terminal.end_session(cx);
+                terminal.system_message(reason.clone(), cx);
+            });
+        }
         let notice = format!("{} · {reason}", tab.name());
         self.announce(notice, cx);
     }

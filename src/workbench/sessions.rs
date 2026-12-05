@@ -32,6 +32,13 @@ enum SavedTab {
     QuickTelnet {
         profile: Box<ConnectionProfile>,
     },
+    Vnc {
+        profile_id: String,
+        password_override: bool,
+    },
+    QuickVnc {
+        profile: Box<ConnectionProfile>,
+    },
 }
 
 impl SessionSnapshot {
@@ -60,7 +67,7 @@ impl SessionSnapshot {
                     }
                     Session::Ssh(profile) => SavedTab::Ssh {
                         profile_id: profile.id.clone(),
-                        password_override: tab.ssh_password_auth
+                        password_override: tab.password_auth
                             && profile.auth != AuthMethod::Password,
                     },
                     Session::Telnet(profile) if profile.id.starts_with("quick:") => {
@@ -70,6 +77,16 @@ impl SessionSnapshot {
                     }
                     Session::Telnet(profile) => SavedTab::Telnet {
                         profile_id: profile.id.clone(),
+                    },
+                    Session::Vnc(profile) if profile.id.starts_with("quick:") => {
+                        SavedTab::QuickVnc {
+                            profile: Box::new(profile.clone()),
+                        }
+                    }
+                    Session::Vnc(profile) => SavedTab::Vnc {
+                        profile_id: profile.id.clone(),
+                        password_override: tab.password_auth
+                            && profile.auth != AuthMethod::Password,
                     },
                 })
                 .collect(),
@@ -117,10 +134,14 @@ impl Workbench {
         for (index, entry) in snapshot.tabs.iter().enumerate() {
             let id = match entry {
                 SavedTab::Local { shell } if LocalShell::available().contains(shell) => {
-                    self.start_local_tab(*shell, window, cx)
+                    Some(self.start_local_tab(*shell, window, cx))
                 }
                 SavedTab::Local { .. } => continue,
                 SavedTab::Ssh {
+                    profile_id,
+                    password_override,
+                }
+                | SavedTab::Vnc {
                     profile_id,
                     password_override,
                 } => {
@@ -135,7 +156,7 @@ impl Workbench {
                     };
                     self.restore_profile_tab(profile, *password_override, window, cx)
                 }
-                SavedTab::QuickSsh { profile } => {
+                SavedTab::QuickSsh { profile } | SavedTab::QuickVnc { profile } => {
                     self.restore_profile_tab((**profile).clone(), false, window, cx)
                 }
                 SavedTab::Telnet { profile_id } => {
@@ -155,7 +176,7 @@ impl Workbench {
                 }
             };
             if Some(index) == snapshot.active {
-                active = Some(id);
+                active = id;
             }
         }
         if let Some(id) = active.or_else(|| self.tabs.first().map(|tab| tab.id)) {
@@ -169,13 +190,31 @@ impl Workbench {
         password_override: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> u64 {
+    ) -> Option<u64> {
         if profile.protocol == Protocol::Telnet {
-            return self.start_telnet_tab(profile, window, cx);
+            return Some(self.start_telnet_tab(profile, window, cx));
+        }
+        if profile.protocol == Protocol::Rdp {
+            return None;
         }
         let requires_password = password_override || profile.auth == AuthMethod::Password;
+        if profile.protocol == Protocol::Vnc {
+            let password = requires_password.then(|| self.stored_password(&profile));
+            let id = self.add_tab(Session::Vnc(profile), requires_password, window, cx);
+            match password {
+                None => {
+                    self.start_vnc(id, None, cx);
+                }
+                Some(Ok(Some(password))) => {
+                    self.start_vnc(id, Some(password), cx);
+                }
+                Some(Ok(None)) => {}
+                Some(Err(error)) => self.announce(format!("无法恢复 VNC 连接 · {error:#}"), cx),
+            }
+            return Some(id);
+        }
         let result = if requires_password {
-            match self.stored_ssh_password(&profile) {
+            match self.stored_password(&profile) {
                 Ok(Some(password)) => {
                     self.start_ssh_tab(profile.clone(), Some(password), window, cx)
                 }
@@ -185,17 +224,17 @@ impl Workbench {
         } else {
             self.start_ssh_tab(profile.clone(), None, window, cx)
         };
-        match result {
+        Some(match result {
             Ok(id) => id,
             Err(error) => {
                 let id = self.add_tab(Session::Ssh(profile), requires_password, window, cx);
-                if let Some(tab) = self.tab(id) {
-                    tab.terminal.update(cx, |terminal, cx| {
+                if let Some(terminal) = self.tab(id).and_then(super::Tab::terminal) {
+                    terminal.update(cx, |terminal, cx| {
                         terminal.system_message(format!("会话标签已恢复 · {error:#}"), cx);
                     });
                 }
                 id
             }
-        }
+        })
     }
 }

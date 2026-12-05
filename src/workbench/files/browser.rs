@@ -14,10 +14,12 @@ use super::*;
 use crate::platform;
 use crate::terminal::TerminalCommand;
 use crate::workbench::ui::Split;
-use crate::workbench::ui::{Palette, badge, button, col, icon_tool, input, menu_action, row};
+use crate::workbench::ui::{
+    Palette, badge, button, col, icon_tool, input, menu_action, row, ui_text,
+};
 
-const SIZE_WIDTH: Pixels = px(58.);
-const TIME_WIDTH: Pixels = px(39.);
+const SIZE_WIDTH: Rems = ui_text(58.);
+const TIME_WIDTH: Rems = ui_text(39.);
 
 enum NameAction {
     File(String),
@@ -188,7 +190,15 @@ impl Workbench {
         }
         let tab = self.active_tab();
         let local = tab.is_some_and(Tab::is_local);
-        let telnet = tab.is_some_and(Tab::is_telnet);
+        let unsupported = tab
+            .and_then(Tab::profile)
+            .map(|profile| profile.protocol)
+            .filter(|protocol| {
+                matches!(
+                    protocol,
+                    crate::config::Protocol::Telnet | crate::config::Protocol::Vnc
+                )
+            });
         let active = tab.filter(|tab| tab.has_file_browser()).map(|tab| tab.id);
         let refresh = file_tool("file-refresh", IconName::RefreshCw, "刷新文件", palette)
             .disabled(active.is_none())
@@ -225,7 +235,7 @@ impl Workbench {
             .border_b_1()
             .border_color(palette.line)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("文件"))
-            .when(!telnet, |row| {
+            .when(unsupported.is_none(), |row| {
                 row.child(badge(
                     if local { "本地" } else { "SFTP" },
                     palette,
@@ -238,14 +248,14 @@ impl Workbench {
                     .truncate()
                     .font_family(mono.clone())
                     .text_color(palette.muted)
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .child(tab.map_or_else(String::new, |tab| tab.name().to_owned())),
             )
-            .when(!telnet, |row| row.child(refresh).child(more))
-            .when(telnet, |row| {
+            .when(unsupported.is_none(), |row| row.child(refresh).child(more))
+            .when(unsupported.is_some(), |row| {
                 row.child(
                     file_tool(
-                        "collapse-telnet-files",
+                        "collapse-session-files",
                         IconName::PanelLeftClose,
                         "收起文件面板",
                         palette,
@@ -263,7 +273,8 @@ impl Workbench {
             .border_color(palette.line)
             .child(heading);
         let Some(tab) = tab.filter(|tab| tab.has_file_browser()) else {
-            let connecting = tab.filter(|tab| !telnet && tab.phase == Phase::Connecting);
+            let connecting =
+                tab.filter(|tab| unsupported.is_none() && tab.phase == Phase::Connecting);
             return pane
                 .child(
                     col()
@@ -284,8 +295,8 @@ impl Workbench {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(
                             connecting.map_or_else(
                                 || {
-                                    if telnet {
-                                        "Telnet 会话无文件浏览".into()
+                                    if let Some(protocol) = unsupported {
+                                        format!("{} 会话无文件浏览", protocol.label())
                                     } else {
                                         "还没有可浏览的文件".into()
                                     }
@@ -293,13 +304,16 @@ impl Workbench {
                                 |tab| format!("{} {}", tab.phase.label(tab.is_local()), tab.name()),
                             ),
                         ))
-                        .child(div().text_size(px(12.)).text_color(palette.muted).child(
-                            match connecting.map(Tab::is_local) {
-                                Some(true) => "终端启动后会自动打开初始目录。",
-                                Some(false) => "连接建立后会自动打开登录目录。",
-                                None => "连接 SSH 或打开本地终端后，这里显示会话文件。",
-                            },
-                        )),
+                        .child(
+                            div()
+                                .text_size(ui_text(12.))
+                                .text_color(palette.muted)
+                                .child(match connecting.map(Tab::is_local) {
+                                    Some(true) => "终端启动后会自动打开初始目录。",
+                                    Some(false) => "连接建立后会自动打开登录目录。",
+                                    None => "连接 SSH 或打开本地终端后，这里显示会话文件。",
+                                }),
+                        ),
                 )
                 .into_any_element();
         };
@@ -320,14 +334,14 @@ impl Workbench {
                         .id(("sftp-address", id))
                         .h(px(25.))
                         .font_family(mono.clone())
-                        .text_size(px(12.)),
+                        .text_size(ui_text(12.)),
                 )
                 .into_any_element()
         } else {
             row()
                 .flex_1()
                 .font_family(mono.clone())
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .gap(px(3.))
                 .overflow_hidden()
                 .text_color(palette.muted)
@@ -379,7 +393,7 @@ impl Workbench {
                     .tooltip("跟随终端当前目录（OSC 7、Shell 工作目录或提示符）")
                     .h(px(23.))
                     .px(px(5.))
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if !files.follow_disabled {
                         palette.accent
@@ -542,12 +556,13 @@ impl Workbench {
             );
         let columns = row()
             .h(px(24.))
+            .min_h(ui_text(21.))
             .flex_shrink_0()
             .px(px(10.))
             .gap(px(5.))
             .border_b_1()
             .border_color(palette.line)
-            .text_size(px(12.))
+            .text_size(ui_text(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.muted)
             .child(div().flex_1().child("名称"))
@@ -681,7 +696,7 @@ impl Workbench {
                         col()
                             .flex_1()
                             .gap(px(4.))
-                            .text_size(px(12.))
+                            .text_size(ui_text(12.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -899,10 +914,11 @@ impl Workbench {
             .id(SharedString::from(format!("remote-{}", entry.path)))
             .w_full()
             .h(px(26.))
+            .min_h(ui_text(23.))
             .gap(px(5.))
             .pr(px(10.))
             .pl(px(5. + depth.min(15) as f32 * 14.))
-            .text_size(px(13.))
+            .text_size(ui_text(13.))
             .cursor_pointer()
             .tab_stop(true)
             .hover(|style| style.bg(palette.hover))
@@ -974,7 +990,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .text_right()
                     .font_family(mono.clone())
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .text_color(palette.muted)
                     .truncate()
                     .child(
@@ -992,7 +1008,7 @@ impl Workbench {
                     .flex_shrink_0()
                     .text_right()
                     .font_family(mono.clone())
-                    .text_size(px(12.))
+                    .text_size(ui_text(12.))
                     .text_color(palette.muted)
                     .truncate()
                     .when_some(full_time, |cell, full_time| {
@@ -1149,8 +1165,8 @@ impl Workbench {
                         "在终端中 cd 到此处",
                         &view,
                         move |this, _, cx| {
-                            if let Some(tab) = this.tab(id) {
-                                tab.link.forward(TerminalCommand::Data(
+                            if let Some(shell) = this.tab(id).and_then(Tab::shell) {
+                                shell.link.forward(TerminalCommand::Data(
                                     format!("cd -- {}\r", shell_quote(&cd)).into_bytes(),
                                 ));
                             }
@@ -1529,7 +1545,7 @@ impl Workbench {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("传输"))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(ui_text(12.))
                             .text_color(palette.muted)
                             .truncate()
                             .child(summary),
@@ -1537,7 +1553,7 @@ impl Workbench {
                     .when(waiting > 0, |header| {
                         header.child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(ui_text(12.))
                                 .text_color(palette.warn)
                                 .child(format!("{waiting} 个待处理")),
                         )
@@ -1708,7 +1724,7 @@ impl Workbench {
                             button((label, id), label, palette)
                                 .h(px(23.))
                                 .px(px(6.))
-                                .text_size(px(12.))
+                                .text_size(ui_text(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .disabled(conflict.directory && choice == TransferChoice::Overwrite)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1820,10 +1836,10 @@ impl Workbench {
             .gap(px(4.))
             .border_b_1()
             .border_color(palette.line)
-            .text_size(px(13.))
+            .text_size(ui_text(13.))
             .when(conflict, |item| item.bg(palette.warn.opacity(0.12)))
             .child(header)
-            .child(div().pl(px(20.)).text_size(px(12.)).child(details))
+            .child(div().pl(px(20.)).text_size(ui_text(12.)).child(details))
             .into_any_element()
     }
 }
@@ -1839,7 +1855,7 @@ impl Render for FileDragPreview {
             .bg(self.1.raised)
             .rounded(px(6.))
             .shadow_md()
-            .text_size(px(12.))
+            .text_size(ui_text(12.))
             .child(small_icon(IconName::File, self.1.accent))
             .child(self.0.clone())
     }
@@ -1988,7 +2004,7 @@ fn file_message(text: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .px(px(10.))
         .py(px(8.))
-        .text_size(px(12.))
+        .text_size(ui_text(12.))
         .text_color(color)
         .child(text.into())
 }

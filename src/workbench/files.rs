@@ -413,7 +413,10 @@ impl Workbench {
         let Some(tab) = self.tab_mut(id).filter(|tab| tab.has_file_browser()) else {
             return;
         };
-        if !tab.terminal.read(cx).allows_directory_follow() {
+        if !tab
+            .terminal()
+            .is_some_and(|terminal| terminal.read(cx).allows_directory_follow())
+        {
             return;
         }
         let path = match tab.session {
@@ -429,7 +432,7 @@ impl Workbench {
             Session::Ssh(_) => {
                 (directory.starts_with('/') && !directory.contains('\0')).then_some(directory)
             }
-            Session::Telnet(_) => None,
+            Session::Telnet(_) | Session::Vnc(_) => None,
         };
         let Some(directory) = path else { return };
         tab.files.osc_directory = true;
@@ -455,14 +458,17 @@ impl Workbench {
         let Some(tab) = self.tab_mut(id).filter(|tab| tab.has_file_browser()) else {
             return;
         };
-        if !tab.terminal.read(cx).allows_directory_follow() {
+        let Some(terminal) = tab.terminal().map(|terminal| terminal.read(cx)) else {
+            return;
+        };
+        if !terminal.allows_directory_follow() {
             return;
         }
         if let Session::Local(shell) = tab.session {
             if tab.files.osc_directory {
                 return;
             }
-            let prompt = tab.terminal.read(cx).prompt_text();
+            let prompt = terminal.prompt_text();
             let directory = prompt.and_then(|line| match shell {
                 LocalShell::Wsl => {
                     let wsl = tab.files.wsl.as_ref()?;
@@ -489,7 +495,10 @@ impl Workbench {
         if tab.files.directory_probe_active || !tab.files.directory_probe_pending {
             return;
         }
-        if !tab.terminal.read(cx).allows_directory_follow() {
+        let Some(terminal) = tab.terminal().cloned() else {
+            return;
+        };
+        if !terminal.read(cx).allows_directory_follow() {
             tab.files.directory_probe_pending = false;
             return;
         }
@@ -498,7 +507,7 @@ impl Workbench {
         };
         tab.files.directory_probe_active = true;
         tab.files.directory_probe_pending = false;
-        let terminal = tab.terminal.read(cx);
+        let terminal = terminal.read(cx);
         let prompt = terminal.prompt_serial();
         let osc = terminal.cwd_serial();
         let operation_id = tab.operation_id;
@@ -658,9 +667,10 @@ impl Workbench {
         let argument = terminal_path_argument(path, &tab.session, tab.files.wsl.as_ref());
         match argument {
             Ok(argument) => {
-                tab.terminal
-                    .update(cx, |terminal, cx| terminal.type_text(&argument, cx));
-                self.select_tab(id, window, cx);
+                if let Some(terminal) = tab.terminal() {
+                    terminal.update(cx, |terminal, cx| terminal.type_text(&argument, cx));
+                    self.select_tab(id, window, cx);
+                }
             }
             Err(message) => self.announce(message, cx),
         }
@@ -1172,9 +1182,8 @@ impl Workbench {
                 }
                 TransferSource::Clipboard(local) => {
                     self.remove_local_preview(id, &local);
-                    if let Some(tab) = self.tab(id) {
-                        tab.terminal
-                            .update(cx, |terminal, cx| terminal.send_draft(&path, false, cx));
+                    if let Some(terminal) = self.tab(id).and_then(Tab::terminal) {
+                        terminal.update(cx, |terminal, cx| terminal.send_draft(&path, false, cx));
                     }
                     self.announce("已上传剪贴板图片并插入远端路径", cx);
                 }
@@ -1236,8 +1245,10 @@ impl Workbench {
     }
 
     fn append_file_path(&self, id: u64, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab(id) else { return };
-        tab.draft.update(cx, |draft, cx| {
+        let Some(draft) = self.tab(id).and_then(Tab::draft) else {
+            return;
+        };
+        draft.update(cx, |draft, cx| {
             let value = draft.value();
             let separator = if value.is_empty() || value.ends_with(char::is_whitespace) {
                 ""
@@ -1321,7 +1332,9 @@ impl Workbench {
             }
             FileEvent::Directory { prompt, osc, path } => {
                 tab.files.directory_probe_active = false;
-                let terminal = tab.terminal.read(cx);
+                let Some(terminal) = tab.terminal().map(|terminal| terminal.read(cx)) else {
+                    return;
+                };
                 if terminal.allows_directory_follow()
                     && prompt == terminal.prompt_serial()
                     && osc == terminal.cwd_serial()
@@ -1514,6 +1527,7 @@ fn terminal_path_argument(
     match session {
         Session::Ssh(_) | Session::Local(LocalShell::Default) => Ok(linux_path_argument(path)),
         Session::Telnet(_) => Err("Telnet 会话没有关联的文件目录"),
+        Session::Vnc(_) => Err("VNC 会话没有关联的文件目录"),
         Session::Local(LocalShell::Wsl) => wsl
             .and_then(|wsl| wsl.linux_path(path))
             .filter(|path| !path.chars().any(char::is_control))

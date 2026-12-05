@@ -14,8 +14,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::Workbench;
-use super::ui::{Palette, button, chrome_icon_tool, col, icon, input, primary, row, target, tool};
-use crate::config::{AuthMethod, ConnectionProfile};
+use super::ui::{
+    Palette, button, chrome_icon_tool, col, icon, input, primary, row, target, tool, ui_text,
+};
+use crate::config::{AuthMethod, ConnectionProfile, Protocol};
 use crate::credentials;
 use crate::ssh::{ProxyCommandRequest, TrustDecision, TrustRequest};
 
@@ -53,7 +55,7 @@ impl FormStatus {
     fn error(&self, palette: Palette) -> Option<Div> {
         self.message.borrow().as_ref().map(|(message, ok)| {
             div()
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .text_color(if *ok { palette.green } else { palette.warn })
                 .child(message.clone())
         })
@@ -78,7 +80,7 @@ fn styled_dialog(dialog: Dialog, width: f32, palette: Palette) -> Dialog {
         .overlay_closable(false)
         .entrance(DialogEntrance::None)
         .text_color(palette.ink)
-        .text_size(px(13.))
+        .text_size(ui_text(13.))
 }
 
 fn dialog_head(title: impl Into<SharedString>, palette: Palette, busy: bool) -> Div {
@@ -105,7 +107,7 @@ fn detailed_head(
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(17.))
+                        .text_size(ui_text(17.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
@@ -147,8 +149,8 @@ fn field(label: &'static str, control: impl IntoElement, palette: Palette) -> Di
 fn description_text(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .text_color(palette.muted)
-        .text_size(px(12.))
-        .line_height(px(19.))
+        .text_size(ui_text(12.))
+        .line_height(ui_text(19.))
         .child(text.into())
 }
 
@@ -162,7 +164,7 @@ fn section(title: &'static str, description: &'static str, palette: Palette) -> 
         .border_color(palette.line)
         .child(
             div()
-                .text_size(px(14.))
+                .text_size(ui_text(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -249,7 +251,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        match self.stored_ssh_password(profile) {
+        match self.stored_password(profile) {
             Ok(Some(password)) => Some(password),
             result => {
                 let error = result.err().map(|error| format!("{error:#}"));
@@ -259,7 +261,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn stored_ssh_password(
+    pub(super) fn stored_password(
         &self,
         profile: &ConnectionProfile,
     ) -> anyhow::Result<Option<String>> {
@@ -288,10 +290,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let palette = Palette::new(self.settings.light);
+        let password_label = if profile.protocol == Protocol::Vnc {
+            "VNC 密码"
+        } else {
+            "SSH 密码"
+        };
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("SSH 密码")
+                .placeholder(password_label)
         });
         let view = cx.weak_entity();
         let status = Rc::new(FormStatus::default());
@@ -323,13 +330,14 @@ impl Workbench {
                 )
                 .child(field(
                     "密码",
-                    input(&password, "SSH 密码", palette).content_type(InputContentType::Password),
+                    input(&password, password_label, palette)
+                        .content_type(InputContentType::Password),
                     palette,
                 ))
                 .when(can_remember, |body| {
                     let remember = remember.clone();
                     body.child(
-                        Checkbox::new("remember-ssh-password")
+                        Checkbox::new("remember-session-password")
                             .label("记住密码")
                             .checked(remember.get())
                             .on_click(move |checked, window, _| {
@@ -349,7 +357,10 @@ impl Workbench {
             let submit = move |window: &mut Window, cx: &mut App| {
                 let credential = password.read(cx).value().to_string();
                 if credential.is_empty() {
-                    status.fail("请输入 SSH 密码。", window);
+                    status.fail(
+                        format!("请输入 {} 密码。", profile.protocol.label()),
+                        window,
+                    );
                     return;
                 }
                 let _ = view.update(cx, |this, cx| {
@@ -374,7 +385,11 @@ impl Workbench {
                             this.request_test(profile.clone(), credential, form.clone(), window, cx)
                         }
                         CredentialTarget::Reconnect(id) => {
-                            this.reconnect_ssh(*id, credential, window, cx)
+                            if profile.protocol == Protocol::Vnc {
+                                this.reconnect_vnc(*id, credential, window, cx)
+                            } else {
+                                this.reconnect_ssh(*id, credential, window, cx)
+                            }
                         }
                     }
                 });
@@ -619,7 +634,7 @@ impl Workbench {
                         .child(row().size(px(42.)).justify_center().flex_shrink_0().rounded(px(8.)).bg(color.opacity(0.16))
                             .child(icon(if changed { IconName::ShieldAlert } else { IconName::Shield }, 23., color)))
                         .child(col().gap(px(3.)).flex_1()
-                            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                            .child(div().text_size(ui_text(17.)).font_weight(FontWeight::SEMIBOLD).child(title.clone()))
                             .child(description_text(text, palette))))
                     .child(body)
                     .child(dialog_actions(palette).child(reject).child(div().flex_1())

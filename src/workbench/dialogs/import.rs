@@ -430,7 +430,7 @@ fn cell(text: impl Into<SharedString>, width: f32) -> Div {
 
 fn status_tag(text: &'static str, color: Hsla) -> Div {
     div()
-        .text_size(px(11.))
+        .text_size(ui_text(11.))
         .px(px(6.))
         .py(px(1.))
         .rounded(px(4.))
@@ -461,7 +461,7 @@ fn import_table(
         .bg(palette.panel)
         .border_b_1()
         .border_color(palette.line)
-        .text_size(px(11.))
+        .text_size(ui_text(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.muted)
         .child(
@@ -520,7 +520,7 @@ fn import_table(
             row()
                 .h(px(36.))
                 .flex_shrink_0()
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .border_b_1()
                 .border_color(palette.line)
                 .text_color(if checked { palette.ink } else { palette.muted })
@@ -575,7 +575,7 @@ fn import_table(
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(palette.line)
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .text_color(palette.dim)
                 .child(div().w(px(37.)).px(px(9.)).child("—"))
                 .child(cell(alias.clone(), 95.).font_family(mono.clone()))

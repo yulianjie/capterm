@@ -8,19 +8,24 @@ pub(super) fn completion_shell(session: &Session) -> Shell {
     match session {
         Session::Local(LocalShell::PowerShell) => Shell::PowerShell,
         Session::Local(LocalShell::CommandPrompt) => Shell::Cmd,
-        Session::Telnet(_) => Shell::Other,
+        Session::Telnet(_) | Session::Vnc(_) => Shell::Other,
         Session::Ssh(_) | Session::Local(LocalShell::Wsl | LocalShell::Default) => Shell::Unix,
     }
 }
 
 impl Tab {
     pub(super) fn sender_expanded(&self, cx: &App) -> bool {
-        self.sender_override
-            .unwrap_or_else(|| !self.terminal.read(cx).raw())
+        self.terminal().is_some_and(|terminal| {
+            self.sender_override
+                .unwrap_or_else(|| !terminal.read(cx).raw())
+        })
     }
 
     pub(super) fn sender_completions(&self, snippets: &[String], cx: &App) -> Vec<String> {
-        let terminal = self.terminal.read(cx);
+        let Some(shell) = self.shell() else {
+            return Vec::new();
+        };
+        let terminal = shell.terminal.read(cx);
         if self.phase != Phase::Connected
             || self.completion_dismissed
             || self
@@ -29,7 +34,7 @@ impl Tab {
         {
             return Vec::new();
         }
-        let draft = self.draft.read(cx);
+        let draft = shell.draft.read(cx);
         let selection = draft.selected_range();
         let value = draft.value();
         if !selection.is_empty() || selection.end != value.len() || value.contains(['\r', '\n']) {
@@ -64,7 +69,9 @@ impl Workbench {
         else {
             return false;
         };
-        let draft = tab.draft.clone();
+        let Some(draft) = tab.draft().cloned() else {
+            return false;
+        };
         let accepted = draft.update(cx, |draft, cx| {
             if draft.marked_text_range(window, cx).is_some() {
                 return false;
@@ -92,10 +99,13 @@ impl Workbench {
         else {
             return false;
         };
+        let Some(draft) = tab.draft() else {
+            return false;
+        };
         if tab
             .sender_completions(&self.settings.snippets, cx)
             .is_empty()
-            || tab.draft.update(cx, |draft, cx| {
+            || draft.update(cx, |draft, cx| {
                 draft.marked_text_range(window, cx).is_some()
             })
         {

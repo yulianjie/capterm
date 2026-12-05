@@ -153,6 +153,8 @@ pub fn local_home() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_pty::system_directory;
+#[cfg(windows)]
 pub use windows_pty::{open, wsl_paths};
 #[cfg(windows)]
 mod windows_console;
@@ -380,7 +382,7 @@ mod windows_pty {
         Ok(paths)
     }
 
-    fn system_directory() -> Result<PathBuf> {
+    pub(crate) fn system_directory() -> Result<PathBuf> {
         let mut system = [0; 260];
         // The buffer stays valid for the call and contains UTF-16 on success.
         let length = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;

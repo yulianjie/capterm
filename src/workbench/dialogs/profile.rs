@@ -113,14 +113,14 @@ impl ProfileForm {
                 .placeholder("LocalForward 127.0.0.1:8080 localhost:80")
                 .default_value(forwards)
         });
-        let password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("SSH 密码")
-        });
+        let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("密码"));
         let remembered_password = profile
-            .filter(|profile| profile.protocol == Protocol::Ssh)
-            .and_then(|profile| saved.iter().find(|saved| saved.id == profile.id))
+            .filter(|profile| matches!(profile.protocol, Protocol::Ssh | Protocol::Vnc))
+            .and_then(|profile| {
+                saved
+                    .iter()
+                    .find(|saved| credentials::same_target(saved, profile))
+            })
             .map_or(Ok(None), |profile| {
                 credentials::load(profile).map(|secret| secret.map(|_| profile.clone()))
             });
@@ -253,8 +253,8 @@ impl ProfileForm {
             .filter(|port| *port > 0)
             .ok_or_else(|| anyhow!("端口必须在 1–65535 之间。"))?;
         let name = value(&self.name, cx);
-        if protocol == Protocol::Telnet {
-            let (host, host_port) = config::parse_telnet_address(&host)?;
+        if protocol != Protocol::Ssh {
+            let (host, host_port) = config::parse_remote_address(protocol, &host)?;
             return Ok(ConnectionProfile {
                 id: self.id.clone(),
                 name: if name.is_empty() {
@@ -266,7 +266,11 @@ impl ProfileForm {
                 host: host.to_owned(),
                 user: String::new(),
                 port: host_port.unwrap_or(port),
-                auth: AuthMethod::default(),
+                auth: if protocol == Protocol::Vnc {
+                    self.auth.get()
+                } else {
+                    AuthMethod::default()
+                },
                 identity_files: Vec::new(),
                 jumps: Vec::new(),
                 source: None,
@@ -390,7 +394,7 @@ impl ProfileForm {
     }
 
     fn password(&self, cx: &App) -> Option<String> {
-        if self.protocol.get() != Protocol::Ssh
+        if !matches!(self.protocol.get(), Protocol::Ssh | Protocol::Vnc)
             || self.auth.get() != AuthMethod::Password
             || self.clear_password.get()
         {
@@ -403,8 +407,8 @@ impl ProfileForm {
     fn save_password(&self, profile: &ConnectionProfile, cx: &App) -> anyhow::Result<()> {
         let mut remembered_password = self.remembered_password.borrow_mut();
         if let Some(previous) = remembered_password.as_ref().filter(|previous| {
-            profile.protocol != Protocol::Ssh
-                || self.clear_password.get()
+            self.clear_password.get()
+                || (profile.protocol == Protocol::Vnc && profile.auth != AuthMethod::Password)
                 || !credentials::same_target(previous, profile)
         }) {
             credentials::remove(previous)?;
@@ -517,6 +521,46 @@ impl HopForm {
             _subscriptions: subscriptions,
         }
     }
+}
+
+fn profile_password(form: Rc<ProfileForm>, label: &'static str, palette: Palette) -> Div {
+    let has_password = form
+        .remembered_password
+        .borrow()
+        .as_ref()
+        .is_some_and(|profile| profile.protocol == form.protocol.get());
+    let description = if has_password {
+        "此会话已保存密码。输入新密码并保存即可更新。更改连接地址后需重新设置。"
+    } else {
+        "密码保存在系统凭据库中。留空时在连接时输入。"
+    };
+    col()
+        .gap(px(6.))
+        .child(field(
+            label,
+            input(&form.password, label, palette)
+                .content_type(InputContentType::Password)
+                .disabled(form.clear_password.get()),
+            palette,
+        ))
+        .child(description_text(description, palette))
+        .when(form.protocol.get() == Protocol::Vnc, |section| {
+            section.child(description_text("经典 VNC 密码使用前 8 个字节。", palette))
+        })
+        .when(form.password_lookup_failed, |section| {
+            section.child(description_text("暂时无法读取已保存的密码。", palette))
+        })
+        .when(has_password, |section| {
+            section.child(
+                Checkbox::new("clear-profile-password")
+                    .label("保存时清除已保存的密码")
+                    .checked(form.clear_password.get())
+                    .on_change(move |checked, window, _| {
+                        form.clear_password.set(*checked);
+                        window.refresh();
+                    }),
+            )
+        })
 }
 
 fn text_input(
@@ -696,7 +740,7 @@ fn route_body(
         Some(
             row()
                 .gap(px(4.))
-                .text_size(px(12.))
+                .text_size(ui_text(12.))
                 .text_color(color)
                 .child(icon(
                     if result.stage == HopStage::Connected {
@@ -789,7 +833,7 @@ fn route_body(
                                 .when(hop.reference.is_some(), |heading| {
                                     heading.child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(ui_text(11.))
                                             .px(px(5.))
                                             .border_1()
                                             .border_color(palette.line)
@@ -1299,27 +1343,32 @@ impl Workbench {
                 },
             ));
             let mono = Theme::global(cx).mono_font_family.clone();
-            let protocols = [("SSH", Protocol::Ssh), ("Telnet", Protocol::Telnet)];
-            let selected = protocols.iter().position(|(_, item)| *item == protocol);
+            let protocols = [Protocol::Ssh, Protocol::Telnet, Protocol::Vnc, Protocol::Rdp];
+            let selected = protocols.iter().position(|item| *item == protocol);
             let options = form.clone();
             let body = match form.nav.get() {
                 0 => section(
                     "基本信息",
-                    if ssh {
-                        "可以输入主机名、IP 地址或已导入的 SSH 别名。"
-                    } else {
-                        "Telnet 以明文传输数据。登录信息在连接后的终端内输入。"
+                    match protocol {
+                        Protocol::Ssh => "可以输入主机名、IP 地址或已导入的 SSH 别名。",
+                        Protocol::Telnet => "Telnet 以明文传输数据。登录信息在连接后的终端内输入。",
+                        Protocol::Vnc => "经典 VNC 会话不加密，请通过可信网络、VPN 或 SSH 转发连接。",
+                        Protocol::Rdp => "在系统上的远程桌面客户端中连接并登录。",
                     },
                     palette,
                 )
                 .child(field(
                     "协议",
                     RadioGroup::horizontal("profile-protocol")
-                        .children(protocols.map(|(label, _)| label))
+                        .children(protocols.map(Protocol::label))
                         .selected_index(selected)
                         .on_change(move |index, window, cx| {
-                            let next = protocols[*index].1;
+                            let next = protocols[*index];
                             let previous = options.protocol.replace(next);
+                            if next != previous {
+                                options.clear_password.set(false);
+                                options.password.update(cx, |password, cx| password.clean(window, cx));
+                            }
                             if value(&options.port, cx) == previous.default_port().to_string() {
                                 options.port.update(cx, |port, cx| {
                                     port.set_value(next.default_port().to_string(), window, cx)
@@ -1364,7 +1413,25 @@ impl Workbench {
                             )
                             .w(px(105.)),
                         ),
-                ),
+                )
+                .when(protocol == Protocol::Vnc, |section| {
+                    let options = form.clone();
+                    let methods = [("VNC 密码", AuthMethod::Password), ("无密码", AuthMethod::Key)];
+                    section.child(field(
+                        "认证方式",
+                        RadioGroup::horizontal("profile-vnc-auth")
+                            .children(methods.map(|(label, _)| label))
+                            .selected_index(methods.iter().position(|(_, method)| *method == form.auth.get()))
+                            .on_change(move |index, window, _| {
+                                options.auth.set(methods[*index].1);
+                                window.refresh();
+                            }),
+                        palette,
+                    ))
+                    .when(form.auth.get() == AuthMethod::Password, |section| {
+                        section.child(profile_password(form.clone(), "VNC 密码", palette))
+                    })
+                }),
                 1 => {
                     let options = form.clone();
                     let methods = [
@@ -1386,39 +1453,7 @@ impl Workbench {
                             palette,
                         ));
                     if auth == AuthMethod::Password {
-                        let has_password = form.remembered_password.borrow().is_some();
-                        let options = form.clone();
-                        let description = if has_password {
-                            "此会话已保存密码。输入新密码并保存即可更新。更改主机、用户或端口后需重新设置。"
-                        } else {
-                            "输入密码后点击保存，密码将存入系统凭据库。留空时在连接时输入。"
-                        };
-                        section
-                            .child(field(
-                                "SSH 密码",
-                                input(&form.password, "SSH 密码", palette)
-                                    .content_type(InputContentType::Password)
-                                    .disabled(form.clear_password.get()),
-                                palette,
-                            ))
-                            .child(description_text(description, palette))
-                            .when(form.password_lookup_failed, |section| {
-                                section.child(description_text(
-                                    "暂时无法读取已保存的密码。",
-                                    palette,
-                                ))
-                            })
-                            .when(has_password, |section| {
-                                section.child(
-                                    Checkbox::new("clear-profile-password")
-                                        .label("保存时清除已保存的密码")
-                                        .checked(form.clear_password.get())
-                                        .on_change(move |checked, window, _| {
-                                            options.clear_password.set(*checked);
-                                            window.refresh();
-                                        }),
-                                )
-                            })
+                        section.child(profile_password(form.clone(), "SSH 密码", palette))
                     } else {
                         let options = form.clone();
                         let forwarding = form.clone();

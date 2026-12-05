@@ -1,4 +1,4 @@
-use super::{Palette, Settings, View, button, col, row, setting_line, settings_section};
+use super::{Palette, Settings, View, button, col, row, setting_line, settings_section, ui_text};
 use crate::shortcuts::{ShortcutAction, ShortcutBindings};
 use crate::workbench::Workbench;
 use gpui_kit::component::Disableable;
@@ -88,7 +88,7 @@ impl ShortcutRecorder {
         Some(
             div()
                 .mb(px(6.))
-                .text_size(px(11.5))
+                .text_size(ui_text(11.5))
                 .text_color(palette.warn)
                 .child(message.clone()),
         )
