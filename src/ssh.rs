@@ -30,6 +30,7 @@ use tokio::{
 use crate::config::{AuthMethod, ConnectionProfile, Hop, SshOptions};
 
 mod agent_forward;
+mod commands;
 mod files;
 mod forward;
 mod jumps;
@@ -38,6 +39,7 @@ mod terminal_directory;
 pub(crate) use terminal_directory::TerminalDirectory;
 
 use agent_forward::{AgentForwarding, AgentLease};
+pub(crate) use commands::{TaskExit, TaskOutput};
 pub(crate) use files::{
     RemoteMutation, TransferChoice, TransferConflict, TransferOptions, TransferOutcome,
     TransferSignal,
@@ -806,7 +808,10 @@ impl Connection {
                 )
                 .await?;
             wait_for_success(&mut channel, &mut initial, "PTY").await?;
-            let environment = shell_environment(&self.ssh);
+            let mut environment = channel_environment(&self.ssh);
+            environment
+                .entry("COLORTERM".into())
+                .or_insert_with(|| "truecolor".into());
             for (name, value) in environment {
                 channel.set_env(false, name, value).await?;
             }
@@ -853,9 +858,7 @@ impl Connection {
     }
 
     async fn channel(&self) -> Result<Channel<client::Msg>> {
-        Ok(timeout(NETWORK_TIMEOUT, self.target.channel_open_session())
-            .await
-            .context("Opening SSH channel timed out")??)
+        open_channel(&self.target).await
     }
 
     async fn sftp_channel(&self) -> Result<Channel<client::Msg>> {
@@ -962,6 +965,12 @@ impl Connection {
     }
 }
 
+async fn open_channel(target: &client::Handle<HostVerifier>) -> Result<Channel<client::Msg>> {
+    Ok(timeout(NETWORK_TIMEOUT, target.channel_open_session())
+        .await
+        .context("Opening SSH channel timed out")??)
+}
+
 async fn ping_roundtrip(
     session: &client::Handle<HostVerifier>,
     wait: Duration,
@@ -1017,7 +1026,7 @@ async fn connect_transport(
     }
 }
 
-fn shell_environment(options: &SshOptions) -> std::collections::BTreeMap<String, String> {
+fn channel_environment(options: &SshOptions) -> std::collections::BTreeMap<String, String> {
     let mut patterns: Vec<(String, glob::Pattern)> = Vec::new();
     for pattern in &options.send_env {
         if let Some(pattern) = pattern.strip_prefix('-') {
@@ -1028,8 +1037,7 @@ fn shell_environment(options: &SshOptions) -> std::collections::BTreeMap<String,
             patterns.push((pattern.clone(), glob));
         }
     }
-    let mut environment =
-        std::collections::BTreeMap::from([("COLORTERM".into(), "truecolor".into())]);
+    let mut environment = std::collections::BTreeMap::new();
     if !patterns.is_empty() {
         for (name, value) in std::env::vars_os() {
             if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string())
@@ -1931,7 +1939,10 @@ mod tests {
             name: "fixture".into(),
             protocol: crate::config::Protocol::Ssh,
             group: String::new(),
-            ssh: SshOptions::default(),
+            ssh: SshOptions {
+                set_env: [("CAPTERM_FIXTURE_TEAM".into(), "Blue Team".into())].into(),
+                ..Default::default()
+            },
             host: "127.0.0.1".into(),
             user: "fixture".into(),
             port: target,
@@ -2007,6 +2018,7 @@ mod tests {
             }
         }
         let (commands, mut output) = connection.shell(80, 24).await?;
+        assert_bot_channels(&connection).await?;
         let error = connection
             .list(".")
             .await
@@ -2584,6 +2596,53 @@ mod tests {
         Ok(PrivateKey::new(KeypairData::Ed25519(key), "capterm-test")?)
     }
 
+    async fn assert_bot_channels(connection: &Connection) -> Result<()> {
+        let (_cancel, cancellation) = oneshot::channel();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let prompt = "第一行\n'second line'\n".repeat(5000);
+        let run = connection.run_task(
+            "fixture-bot-echo",
+            prompt.as_bytes(),
+            cancellation,
+            |output| {
+                match output {
+                    TaskOutput::Stdout(bytes) => stdout.extend(bytes),
+                    TaskOutput::Stderr(bytes) => stderr.extend(bytes),
+                }
+                std::future::ready(())
+            },
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), run).await??,
+            TaskExit::Exited(7)
+        );
+        assert_eq!(stdout, prompt.as_bytes());
+        assert_eq!(stderr, b"running\n");
+
+        let (cancel, cancellation) = oneshot::channel();
+        let mut cancel = Some(cancel);
+        let run = connection.run_task("fixture-bot-cancel", b"", cancellation, |output| {
+            assert_eq!(output, TaskOutput::Stdout(b"started".to_vec()));
+            let _ = cancel.take().expect("single message").send(());
+            std::future::pending()
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(5), run).await??,
+            TaskExit::Cancelled
+        );
+
+        let (_cancel, cancellation) = oneshot::channel();
+        let error = connection
+            .run_task("fixture-bot-reject", &[], cancellation, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect_err("fixture rejected exec");
+        assert!(error.to_string().contains("rejected the bot command"));
+        Ok(())
+    }
+
     async fn start_fixture(
         seed: u8,
         client_key: PublicKey,
@@ -2611,6 +2670,8 @@ mod tests {
                     client_key: client_key.clone(),
                     shell: None,
                     channels: HashMap::new(),
+                    bot_channels: HashSet::new(),
+                    team_channels: HashSet::new(),
                     sftp_rejected: false,
                     sftp_files: Arc::new(std::sync::Mutex::new(HashMap::from([
                         (
@@ -2647,6 +2708,8 @@ mod tests {
         client_key: PublicKey,
         shell: Option<ChannelId>,
         channels: HashMap<ChannelId, Channel<Msg>>,
+        bot_channels: HashSet<ChannelId>,
+        team_channels: HashSet<ChannelId>,
         sftp_rejected: bool,
         sftp_files: FixtureFileStore,
         forwards: HashMap<(String, u32), JoinHandle<()>>,
@@ -2783,8 +2846,23 @@ mod tests {
 
         async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<()> {
             self.channels.remove(&channel);
+            self.team_channels.remove(&channel);
             self.shell = Some(channel);
             session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn env_request(
+            &mut self,
+            channel: ChannelId,
+            variable_name: &str,
+            variable_value: &str,
+            _session: &mut Session,
+        ) -> Result<()> {
+            if variable_name == "CAPTERM_FIXTURE_TEAM" {
+                assert_eq!(variable_value, "Blue Team");
+                self.team_channels.insert(channel);
+            }
             Ok(())
         }
 
@@ -2855,8 +2933,37 @@ mod tests {
             command: &[u8],
             session: &mut Session,
         ) -> Result<()> {
-            self.channels.remove(&channel);
+            let stream = self.channels.remove(&channel);
+            let has_team = self.team_channels.remove(&channel);
+            if command == b"fixture-bot-reject" {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
             session.channel_success(channel)?;
+            if command == b"fixture-bot-echo" {
+                assert!(
+                    has_team,
+                    "configured environment must reach the bot channel"
+                );
+                let mut stream = stream.context("missing bot channel")?.into_stream();
+                session.extended_data(channel, 1, b"running\n".to_vec())?;
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let mut input = Vec::new();
+                    if stream.read_to_end(&mut input).await.is_ok() {
+                        let _ = handle.data(channel, input).await;
+                        let _ = handle.exit_status_request(channel, 7).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
+                    }
+                });
+                return Ok(());
+            }
+            if command == b"fixture-bot-cancel" {
+                self.bot_channels.insert(channel);
+                session.data(channel, b"started".to_vec())?;
+                return Ok(());
+            }
             if command == b"fixture-agent" {
                 let handle = session.handle();
                 tokio::spawn(async move {
@@ -2875,6 +2982,26 @@ mod tests {
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
+            Ok(())
+        }
+
+        async fn signal(
+            &mut self,
+            channel: ChannelId,
+            signal: russh::Sig,
+            session: &mut Session,
+        ) -> Result<()> {
+            assert!(self.bot_channels.contains(&channel));
+            match signal {
+                russh::Sig::TERM => {} // Simulate a process that ignores graceful shutdown.
+                russh::Sig::KILL => {
+                    self.bot_channels.remove(&channel);
+                    session.exit_status_request(channel, 137)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                _ => panic!("unexpected bot cancellation signal {signal:?}"),
+            }
             Ok(())
         }
     }

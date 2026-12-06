@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.1.14"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -911,6 +911,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",

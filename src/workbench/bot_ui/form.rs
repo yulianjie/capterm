@@ -1,0 +1,985 @@
+use crate::bot::LOCAL_PROFILE;
+
+use super::super::bot_discovery::{Catalog, FolderListing};
+use super::*;
+
+struct BotHostOption {
+    id: String,
+    label: String,
+    suggested_directory: String,
+    online: bool,
+}
+
+struct BotForm {
+    editing: Option<String>,
+    hosts: Vec<BotHostOption>,
+    host: Cell<usize>,
+    cli: Cell<BotCli>,
+    name: Entity<InputState>,
+    description: Entity<TextareaState>,
+    default_model: Entity<InputState>,
+    directory: RefCell<Option<String>>,
+    executable: Entity<InputState>,
+    error: RefCell<Option<String>>,
+}
+
+impl BotForm {
+    fn host(&self) -> &BotHostOption {
+        &self.hosts[self.host.get()]
+    }
+}
+
+struct Lookup<T> {
+    ticket: Cell<usize>,
+    closed: Cell<bool>,
+    pending: Cell<bool>,
+    value: RefCell<Option<T>>,
+    error: RefCell<Option<String>>,
+}
+
+impl<T> Default for Lookup<T> {
+    fn default() -> Self {
+        Self {
+            ticket: Cell::new(0),
+            closed: Cell::new(false),
+            pending: Cell::new(false),
+            value: RefCell::new(None),
+            error: RefCell::new(None),
+        }
+    }
+}
+
+impl<T> Lookup<T> {
+    fn start(&self) -> usize {
+        let ticket = self.ticket.get().wrapping_add(1);
+        self.ticket.set(ticket);
+        self.pending.set(true);
+        self.error.replace(None);
+        ticket
+    }
+
+    fn is_current(&self, ticket: usize) -> bool {
+        !self.closed.get() && self.ticket.get() == ticket
+    }
+
+    fn apply(&self, result: anyhow::Result<T>, window: &mut Window) {
+        self.pending.set(false);
+        match result {
+            Ok(value) => {
+                self.value.replace(Some(value));
+            }
+            Err(error) => {
+                self.error.replace(Some(format!("{error:#}")));
+            }
+        }
+        window.refresh();
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        self.closed.set(true);
+        window.close_dialog(cx);
+    }
+}
+
+struct DirectoryPicker {
+    profile: String,
+    path: Entity<InputState>,
+    folders: Lookup<FolderListing>,
+    page_offsets: RefCell<Vec<usize>>,
+}
+
+#[derive(Clone)]
+struct ModelTarget {
+    profile: String,
+    cli: BotCli,
+    executable: String,
+    cwd: String,
+}
+
+struct ModelPicker {
+    target: ModelTarget,
+    search: Entity<InputState>,
+    catalog: Lookup<Catalog>,
+    page: Rc<Cell<usize>>,
+    _search_change: Subscription,
+}
+
+impl Workbench {
+    pub(super) fn open_bot_form(
+        &mut self,
+        id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let definition = id.and_then(|id| self.bot_store.bots.iter().find(|bot| bot.id == id));
+        let mut hosts = vec![BotHostOption {
+            id: LOCAL_PROFILE.to_owned(),
+            label: "本机".to_owned(),
+            suggested_directory: self.bot_directory(LOCAL_PROFILE, cx),
+            online: true,
+        }];
+        hosts.extend(self.bot_hosts().iter().map(|host| BotHostOption {
+            id: host.id.clone(),
+            label: format!("{} · {}", host.name, target(host)),
+            suggested_directory: self.bot_directory(&host.id, cx),
+            online: self.bot_online(&host.id),
+        }));
+        if let Some(bot) =
+            definition.filter(|bot| !hosts.iter().any(|host| host.id == bot.profile_id))
+        {
+            hosts.push(BotHostOption {
+                id: bot.profile_id.clone(),
+                label: "原 SSH 主机不可用".to_owned(),
+                suggested_directory: bot.working_dir.clone(),
+                online: false,
+            });
+        }
+        let default_host = self
+            .active_tab()
+            .and_then(|tab| tab.ssh_profile())
+            .and_then(|profile| {
+                hosts
+                    .iter()
+                    .position(|host| host.id == profile.id && host.online)
+            })
+            .unwrap_or(0);
+        let host = definition
+            .and_then(|bot| hosts.iter().position(|host| host.id == bot.profile_id))
+            .unwrap_or(default_host);
+        let form = Rc::new(BotForm {
+            editing: definition.map(|bot| bot.id.clone()),
+            hosts,
+            host: Cell::new(host),
+            cli: Cell::new(definition.map_or(BotCli::Codex, |bot| bot.cli)),
+            name: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 部署助手")
+                    .default_value(definition.map_or("", |bot| &bot.name).to_owned())
+            }),
+            description: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 4)
+                    .placeholder("这个助手负责什么？")
+                    .default_value(definition.map_or("", |bot| &bot.description).to_owned())
+            }),
+            default_model: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("留空沿用 CLI 默认模型")
+                    .default_value(definition.map_or("", |bot| &bot.default_model).to_owned())
+            }),
+            directory: RefCell::new(definition.map(|bot| bot.working_dir.clone())),
+            executable: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("程序或脚本路径")
+                    .default_value(definition.map_or("", |bot| &bot.executable).to_owned())
+            }),
+            error: RefCell::new(None),
+        });
+        let p = Palette::new(self.settings.light);
+        let view = cx.weak_entity();
+        let focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus.replace(false) {
+                form.name.focus_handle(cx).focus(window, cx);
+            }
+            let editing = form.editing.is_some();
+            let cli = form.cli.get();
+            let mono = Theme::global(cx).mono_font_family.clone();
+            let host_menu = form.clone();
+            let cli_menu = form.clone();
+            let browse_form = form.clone();
+            let browse_view = view.clone();
+            let model_form = form.clone();
+            let model_view = view.clone();
+            let cwd = form.directory.borrow().clone();
+            let fields = col()
+                .id("bot-form-fields")
+                .min_h_0()
+                .gap(px(9.))
+                .p(px(14.))
+                .max_h((window.viewport_size().height - px(145.)).max(px(170.)))
+                .overflow_y_scroll()
+                .child(form_field("助手名称", p, input(&form.name, "助手名称", p)))
+                .child(form_field(
+                    "运行位置",
+                    p,
+                    button("bot-form-host", form.host().label.clone(), p)
+                        .w_full()
+                        .min_w_0()
+                        .dropdown_caret(true)
+                        .icon(icon(
+                            if form.host().id == LOCAL_PROFILE {
+                                IconName::Monitor
+                            } else {
+                                IconName::Server
+                            },
+                            13.,
+                            p.accent,
+                        ))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (index, host) in host_menu.hosts.iter().enumerate() {
+                                let form = host_menu.clone();
+                                let label = if host.id == LOCAL_PROFILE {
+                                    host.label.clone()
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        host.label,
+                                        if host.online {
+                                            "已连接"
+                                        } else {
+                                            "未连接"
+                                        }
+                                    )
+                                };
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(form.host.get() == index)
+                                        .on_click(move |_, window, _| {
+                                            if form.host.replace(index) != index {
+                                                form.directory.replace(None);
+                                                form.error.replace(None);
+                                                window.refresh();
+                                            }
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ))
+                .child(form_field(
+                    "工作目录",
+                    p,
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            row()
+                                .id("bot-form-directory")
+                                .h(px(28.))
+                                .flex_1()
+                                .gap(px(5.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.input)
+                                .child(icon(IconName::Folder, 13., p.dim))
+                                .child(
+                                    muted(cwd.as_deref().unwrap_or("选择并确认目录"), p)
+                                        .truncate()
+                                        .font_family(mono.clone()),
+                                )
+                                .tooltip({
+                                    let path = cwd.clone().unwrap_or_else(|| "尚未选择目录".into());
+                                    move |window, cx| Tooltip::new(path.clone()).build(window, cx)
+                                }),
+                        )
+                        .child(
+                            button("bot-form-browse-directory", "浏览…", p)
+                                .h(px(28.))
+                                .on_click(move |_, window, cx| {
+                                    let form = browse_form.clone();
+                                    let _ = browse_view.update(cx, |view, cx| {
+                                        view.open_bot_folder_picker(form, window, cx)
+                                    });
+                                }),
+                        ),
+                ))
+                .child(form_field(
+                    "CLI",
+                    p,
+                    button("bot-form-cli", cli.label(), p)
+                        .w_full()
+                        .dropdown_caret(true)
+                        .icon(icon(IconName::SquareTerminal, 13., p.accent))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for option in [
+                                BotCli::Codex,
+                                BotCli::Claude,
+                                BotCli::OpenCode,
+                                BotCli::Pi,
+                                BotCli::Dsh,
+                                BotCli::Custom,
+                            ] {
+                                let form = cli_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.label())
+                                        .checked(cli == option)
+                                        .on_click(move |_, window, _| {
+                                            form.cli.set(option);
+                                            form.error.replace(None);
+                                            window.refresh();
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ))
+                .child(form_field(
+                    if cli == BotCli::Custom {
+                        "CLI 可执行文件"
+                    } else {
+                        "CLI 可执行文件（可选）"
+                    },
+                    p,
+                    input(&form.executable, "CLI 可执行文件", p).font_family(mono.clone()),
+                ))
+                .when(cli == BotCli::Custom, |el| {
+                    el.child(muted("指定模型可通过 CAPTERM_BOT_MODEL 读取。", p))
+                })
+                .child(form_field(
+                    "默认模型（可选）",
+                    p,
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            input(&form.default_model, "默认模型", p)
+                                .font_family(mono)
+                                .flex_1(),
+                        )
+                        .child(
+                            button("bot-form-discover-models", "选择模型…", p)
+                                .h(px(28.))
+                                .disabled(cwd.is_none())
+                                .on_click(move |_, window, cx| {
+                                    let Some(cwd) = model_form.directory.borrow().clone() else {
+                                        return;
+                                    };
+                                    let target = ModelTarget {
+                                        profile: model_form.host().id.clone(),
+                                        cli: model_form.cli.get(),
+                                        executable: model_form
+                                            .executable
+                                            .read(cx)
+                                            .value()
+                                            .to_string(),
+                                        cwd,
+                                    };
+                                    let field = model_form.default_model.clone();
+                                    let _ = model_view.update(cx, |view, cx| {
+                                        view.open_bot_model_picker(target, field, window, cx)
+                                    });
+                                }),
+                        ),
+                ))
+                .when(cli == BotCli::Dsh, |el| {
+                    el.child(muted("DeepSeek Harness 使用 provider/model 格式。", p))
+                })
+                .child(form_field(
+                    "助手介绍（可选）",
+                    p,
+                    Textarea::new(&form.description)
+                        .aria_label("助手介绍")
+                        .w_full()
+                        .bg(p.input)
+                        .border_color(p.line)
+                        .rounded(px(6.)),
+                ))
+                .when(!editing, |el| {
+                    el.child(muted("留空后会尝试根据工作目录里的 agent.md 生成介绍。", p))
+                })
+                .children(
+                    form.error
+                        .borrow()
+                        .as_ref()
+                        .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                );
+            let submit_form = form.clone();
+            let submit_view = view.clone();
+            let submit = primary(
+                "bot-form-create",
+                if editing { "保存" } else { "创建助手" },
+                p,
+            )
+            .disabled(cwd.is_none())
+            .on_click(move |_, window, cx| {
+                let Some(working_dir) = submit_form.directory.borrow().clone() else {
+                    return;
+                };
+                let name = submit_form.name.read(cx).value().trim().to_owned();
+                if name.is_empty() {
+                    submit_form.error.replace(Some("请输入助手名称。".into()));
+                    submit_form.name.focus_handle(cx).focus(window, cx);
+                    window.refresh();
+                    return;
+                }
+                let definition = BotDefinition {
+                    id: submit_form.editing.clone().unwrap_or_default(),
+                    name,
+                    profile_id: submit_form.host().id.clone(),
+                    working_dir,
+                    cli: submit_form.cli.get(),
+                    description: submit_form.description.read(cx).value().trim().to_owned(),
+                    executable: submit_form.executable.read(cx).value().to_string(),
+                    default_model: submit_form.default_model.read(cx).value().trim().to_owned(),
+                };
+                let _ = submit_view.update(cx, |view, cx| {
+                    match view.save_bot_definition(definition, window, cx) {
+                        Ok(_) => {
+                            window.close_dialog(cx);
+                            if !view.bot_ui.roster_open {
+                                view.focus_bot_composer(window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            submit_form.error.replace(Some(format!("{error:#}")));
+                            window.refresh();
+                        }
+                    }
+                });
+            });
+            bot_dialog(
+                dialog,
+                if editing {
+                    "编辑助手"
+                } else {
+                    "新建助手"
+                },
+                window,
+                p,
+            )
+            .child(fields)
+            .child(dialog_buttons(p).child(cancel_button(p)).child(submit))
+        });
+    }
+
+    fn open_bot_folder_picker(
+        &mut self,
+        form: Rc<BotForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = form.host();
+        let initial = form
+            .directory
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| host.suggested_directory.clone());
+        let picker = Rc::new(DirectoryPicker {
+            profile: host.id.clone(),
+            path: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("输入目录路径")
+                    .default_value(initial.clone())
+            }),
+            folders: Lookup::default(),
+            page_offsets: RefCell::new(vec![0]),
+        });
+        let dialog_picker = picker.clone();
+        let p = Palette::new(self.settings.light);
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let picker = dialog_picker.clone();
+            let close = picker.clone();
+            let header = picker.clone();
+            let cancel = picker.clone();
+            let confirm = picker.clone();
+            let confirm_form = form.clone();
+            let listing = picker.folders.value.borrow();
+            let path = listing
+                .as_ref()
+                .filter(|listing| {
+                    listing.selectable && picker.path.read(cx).value().as_ref() == listing.path
+                })
+                .map(|listing| listing.path.clone());
+            let mono = Theme::global(cx).mono_font_family.clone();
+            let helper = folder_navigation(&picker, &weak, listing.as_ref(), p, &mono);
+            bot_dialog_with_close(
+                dialog,
+                "选择工作目录",
+                window,
+                p,
+                move |window, cx| header.folders.close(window, cx),
+            )
+            .w(px(540.).min(window.viewport_size().width - px(28.)))
+            .on_close(move |_, _, _| close.folders.closed.set(true))
+            .child(
+                col().gap(px(7.)).p(px(12.)).child(helper).child(
+                    col()
+                        .id("bot-folder-list")
+                        .min_h_0()
+                        .gap(px(3.))
+                        .overflow_y_scroll()
+                        .max_h((window.viewport_size().height - px(240.)).max(px(120.)))
+                        .when(picker.folders.pending.get(), |el| {
+                            el.child(muted("正在读取目录…", p))
+                        })
+                        .children(
+                            picker
+                                .folders
+                                .error
+                                .borrow()
+                                .as_ref()
+                                .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                        )
+                        .children(
+                            listing
+                                .as_ref()
+                                .into_iter()
+                                .flat_map(|listing| listing.folders.iter())
+                                .enumerate()
+                                .map(|(index, (label, directory))| {
+                                    frame_folder_button(index, label, directory, &picker, &weak, p)
+                                }),
+                        )
+                        .when(
+                            listing
+                                .as_ref()
+                                .is_some_and(|listing| listing.folders.is_empty())
+                                && !picker.folders.pending.get(),
+                            |el| el.child(muted("此目录没有子目录。", p)),
+                        ),
+                ),
+            )
+            .child(
+                dialog_buttons(p)
+                    .child(
+                        button("bot-folder-cancel", "取消", p)
+                            .on_click(move |_, window, cx| cancel.folders.close(window, cx)),
+                    )
+                    .child(
+                        primary("bot-folder-confirm", "选择此目录", p)
+                            .disabled(
+                                path.is_none()
+                                    || picker.folders.pending.get()
+                                    || picker.folders.error.borrow().is_some(),
+                            )
+                            .on_click(move |_, window, cx| {
+                                if let Some(path) = path.as_ref().filter(|path| {
+                                    confirm_form.host().id == confirm.profile
+                                        && confirm.path.read(cx).value().as_ref() == path.as_str()
+                                }) {
+                                    confirm_form.directory.replace(Some(path.clone()));
+                                    confirm_form.error.replace(None);
+                                    confirm.folders.close(window, cx);
+                                }
+                            }),
+                    ),
+            )
+        });
+        self.load_bot_folder(picker, initial, 0, window, cx);
+    }
+
+    fn load_bot_folder(
+        &mut self,
+        picker: Rc<DirectoryPicker>,
+        path: String,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = picker.folders.start();
+        let profile = picker.profile.clone();
+        let expected_path = picker.path.read(cx).value();
+        let callback =
+            move |result: anyhow::Result<FolderListing>, window: &mut Window, cx: &mut App| {
+                if !picker.folders.is_current(ticket) {
+                    return;
+                }
+                if picker.path.read(cx).value() != expected_path {
+                    picker.folders.pending.set(false);
+                    window.refresh();
+                    return;
+                }
+                if let Ok(listing) = &result {
+                    let path = listing.path.clone();
+                    picker
+                        .path
+                        .update(cx, |input, cx| input.set_value(path, window, cx));
+                    let mut offsets = picker.page_offsets.borrow_mut();
+                    if offset == 0 {
+                        *offsets = vec![0];
+                    } else if let Some(index) = offsets.iter().position(|value| *value == offset) {
+                        offsets.truncate(index + 1);
+                    } else {
+                        offsets.push(offset);
+                    }
+                }
+                picker.folders.apply(result, window);
+            };
+        if offset == 0 {
+            self.browse_bot_folders(&profile, &path, window, cx, callback);
+        } else {
+            self.browse_bot_folders_page(&profile, &path, offset, window, cx, callback);
+        }
+    }
+
+    pub(super) fn open_composer_model_picker(
+        &mut self,
+        bot: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.bot_store.bots.iter().find(|item| item.id == bot) else {
+            return;
+        };
+        let target = ModelTarget {
+            profile: bot.profile_id.clone(),
+            cli: bot.cli,
+            executable: bot.executable.clone(),
+            cwd: bot.working_dir.clone(),
+        };
+        let field = self.bot_ui.model.clone();
+        self.open_bot_model_picker(target, field, window, cx);
+    }
+
+    fn open_bot_model_picker(
+        &mut self,
+        target: ModelTarget,
+        field: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型名称"));
+        let page = Rc::new(Cell::new(0));
+        let reset_page = page.clone();
+        let picker = Rc::new(ModelPicker {
+            target,
+            search: search.clone(),
+            catalog: Lookup::default(),
+            page,
+            _search_change: window.subscribe(
+                &search,
+                cx,
+                move |_, event: &InputEvent, window, _| {
+                    if matches!(event, InputEvent::Change) {
+                        reset_page.set(0);
+                        window.refresh();
+                    }
+                },
+            ),
+        });
+        let dialog_picker = picker.clone();
+        let p = Palette::new(self.settings.light);
+        let weak = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let picker = dialog_picker.clone();
+            let close = picker.clone();
+            let header = picker.clone();
+            let cancel = picker.clone();
+            let manual = picker.clone();
+            let inherit = picker.clone();
+            let manual_field = field.clone();
+            let inherit_field = field.clone();
+            let refresh = picker.clone();
+            let refresh_view = weak.clone();
+            let available = picker.catalog.value.borrow();
+            let query = picker.search.read(cx).value().trim().to_lowercase();
+            let filtered = available
+                .iter()
+                .flat_map(|catalog| catalog.models.iter())
+                .filter(|model| query.is_empty() || model.to_lowercase().contains(&query));
+            let pages = filtered.clone().count().div_ceil(15).max(1);
+            let page = picker.page.get().min(pages - 1);
+            let label = available.as_ref().map(|catalog| catalog.source.clone());
+            let existing = field.read(cx).value();
+            bot_dialog_with_close(dialog, "选择模型", window, p, move |window, cx| {
+                header.catalog.close(window, cx)
+            })
+            .w(px(530.).min(window.viewport_size().width - px(28.)))
+            .on_close(move |_, _, _| close.catalog.closed.set(true))
+            .child(
+                col()
+                    .gap(px(7.))
+                    .p(px(12.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(input(&picker.search, "搜索模型", p).flex_1())
+                            .child(
+                                button("bot-model-catalog-refresh", "刷新", p)
+                                    .h(px(28.))
+                                    .disabled(picker.catalog.pending.get())
+                                    .on_click(move |_, window, cx| {
+                                        let picker = refresh.clone();
+                                        let _ = refresh_view.update(cx, |view, cx| {
+                                            view.load_bot_catalog(picker, true, window, cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                    .children(label.map(|label| muted(label, p).truncate()))
+                    .when(picker.catalog.pending.get(), |el| {
+                        el.child(muted("正在读取机器上的模型列表…", p))
+                    })
+                    .children(
+                        picker
+                            .catalog
+                            .error
+                            .borrow()
+                            .as_ref()
+                            .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                    )
+                    .when(
+                        available
+                            .as_ref()
+                            .is_some_and(|catalog| catalog.models.is_empty()),
+                        |el| el.child(muted("该 CLI 未返回可用模型。可以手动输入模型。", p)),
+                    )
+                    .child(
+                        col()
+                            .id("bot-model-catalog-list")
+                            .min_h_0()
+                            .gap(px(3.))
+                            .overflow_y_scroll()
+                            .max_h((window.viewport_size().height - px(260.)).max(px(105.)))
+                            .children(filtered.skip(page * 15).take(15).enumerate().map(
+                                |(index, model)| {
+                                    let model = model.clone();
+                                    let field = field.clone();
+                                    let picker = picker.clone();
+                                    button(("bot-catalog-model", index), model.clone(), p)
+                                        .h(px(28.))
+                                        .w_full()
+                                        .justify_start()
+                                        .when(model.as_str() == existing.as_ref(), |el| {
+                                            el.bg(p.tint).text_color(p.accent)
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            field.update(cx, |input, cx| {
+                                                input.set_value(model.clone(), window, cx)
+                                            });
+                                            picker.catalog.close(window, cx);
+                                        })
+                                },
+                            )),
+                    )
+                    .when(pages > 1, |el| {
+                        el.child(model_page_controls(&picker, page, pages, p))
+                    }),
+            )
+            .child(
+                dialog_buttons(p)
+                    .child(
+                        button("bot-catalog-cancel", "取消", p)
+                            .on_click(move |_, window, cx| cancel.catalog.close(window, cx)),
+                    )
+                    .child(button("bot-catalog-default", "使用默认", p).on_click(
+                        move |_, window, cx| {
+                            inherit_field.update(cx, |input, cx| input.clean(window, cx));
+                            inherit.catalog.close(window, cx);
+                        },
+                    ))
+                    .child(primary("bot-catalog-manual", "手动输入", p).on_click(
+                        move |_, window, cx| {
+                            manual.catalog.close(window, cx);
+                            manual_field.focus_handle(cx).focus(window, cx);
+                        },
+                    )),
+            )
+        });
+        self.load_bot_catalog(picker, false, window, cx);
+    }
+
+    fn load_bot_catalog(
+        &mut self,
+        picker: Rc<ModelPicker>,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = picker.catalog.start();
+        let target = picker.target.clone();
+        self.discover_bot_models(
+            &target.profile,
+            target.cli,
+            &target.executable,
+            &target.cwd,
+            refresh,
+            window,
+            cx,
+            move |result, window, _| {
+                if picker.catalog.is_current(ticket) {
+                    picker.page.set(0);
+                    picker.catalog.apply(result, window);
+                }
+            },
+        );
+    }
+}
+
+fn folder_navigation(
+    picker: &Rc<DirectoryPicker>,
+    weak: &WeakEntity<Workbench>,
+    listing: Option<&FolderListing>,
+    p: Palette,
+    mono: &SharedString,
+) -> Div {
+    let direct = picker.clone();
+    let direct_view = weak.clone();
+    let parent = listing.and_then(|listing| listing.parent.clone());
+    let up = picker.clone();
+    let up_view = weak.clone();
+    let pending = picker.folders.pending.get();
+    col()
+        .gap(px(5.))
+        .child(
+            row()
+                .gap(px(5.))
+                .child(
+                    icon_tool("bot-folder-parent", IconName::ArrowUp, "上一级", p)
+                        .disabled(parent.is_none() || pending)
+                        .on_click(move |_, window, cx| {
+                            if let Some(parent) = parent.clone() {
+                                request_folder(&up, &up_view, parent, 0, window, cx);
+                            }
+                        }),
+                )
+                .child(
+                    input(&picker.path, "目录路径", p)
+                        .font_family(mono.clone())
+                        .flex_1(),
+                )
+                .child(button("bot-folder-go", "转到", p).h(px(28.)).on_click(
+                    move |_, window, cx| {
+                        let path = direct.path.read(cx).value().trim().to_owned();
+                        request_folder(&direct, &direct_view, path, 0, window, cx);
+                    },
+                )),
+        )
+        .children(listing.map(|listing| {
+            let prior = picker
+                .page_offsets
+                .borrow()
+                .iter()
+                .rev()
+                .nth(1)
+                .copied()
+                .unwrap_or(0);
+            let next = listing.offset + listing.folders.len();
+            let previous_path = listing.path.clone();
+            let next_path = listing.path.clone();
+            let prev_picker = picker.clone();
+            let next_picker = picker.clone();
+            let prev_view = weak.clone();
+            let next_view = weak.clone();
+            row()
+                .gap(px(6.))
+                .justify_between()
+                .child(
+                    muted(
+                        if listing.path.is_empty() {
+                            "可用磁盘".to_owned()
+                        } else {
+                            listing.path.clone()
+                        },
+                        p,
+                    )
+                    .truncate()
+                    .flex_1(),
+                )
+                .when(listing.offset > 0 || listing.truncated, |row| {
+                    row.child(
+                        icon_tool(
+                            "bot-folder-prev-page",
+                            IconName::ChevronLeft,
+                            "上一页目录",
+                            p,
+                        )
+                        .disabled(listing.offset == 0 || pending)
+                        .on_click(move |_, window, cx| {
+                            request_folder(
+                                &prev_picker,
+                                &prev_view,
+                                previous_path.clone(),
+                                prior,
+                                window,
+                                cx,
+                            )
+                        }),
+                    )
+                    .child(
+                        icon_tool(
+                            "bot-folder-next-page",
+                            IconName::ChevronRight,
+                            "下一页目录",
+                            p,
+                        )
+                        .disabled(!listing.truncated || pending)
+                        .on_click(move |_, window, cx| {
+                            request_folder(
+                                &next_picker,
+                                &next_view,
+                                next_path.clone(),
+                                next,
+                                window,
+                                cx,
+                            )
+                        }),
+                    )
+                })
+        }))
+}
+
+fn frame_folder_button(
+    index: usize,
+    label: &str,
+    directory: &str,
+    picker: &Rc<DirectoryPicker>,
+    weak: &WeakEntity<Workbench>,
+    p: Palette,
+) -> Button {
+    let picker = picker.clone();
+    let weak = weak.clone();
+    let directory = directory.to_owned();
+    button(("bot-folder-entry", index), label.to_owned(), p)
+        .h(px(27.))
+        .w_full()
+        .justify_start()
+        .icon(icon(IconName::Folder, 13., p.accent))
+        .disabled(picker.folders.pending.get())
+        .tooltip(directory.clone())
+        .on_click(move |_, window, cx| {
+            request_folder(&picker, &weak, directory.clone(), 0, window, cx)
+        })
+}
+
+fn request_folder(
+    picker: &Rc<DirectoryPicker>,
+    weak: &WeakEntity<Workbench>,
+    path: String,
+    offset: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let picker = picker.clone();
+    let _ = weak.update(cx, |view, cx| {
+        view.load_bot_folder(picker, path, offset, window, cx)
+    });
+    window.refresh();
+}
+
+fn model_page_controls(picker: &Rc<ModelPicker>, page: usize, pages: usize, p: Palette) -> Div {
+    let previous = picker.clone();
+    let next = picker.clone();
+    row()
+        .justify_end()
+        .gap(px(5.))
+        .child(
+            icon_tool(
+                "bot-model-prev-page",
+                IconName::ChevronLeft,
+                "上一页模型",
+                p,
+            )
+            .disabled(page == 0)
+            .on_click(move |_, window, _| {
+                previous.page.set(page - 1);
+                window.refresh();
+            }),
+        )
+        .child(muted(format!("{} / {}", page + 1, pages), p))
+        .child(
+            icon_tool(
+                "bot-model-next-page",
+                IconName::ChevronRight,
+                "下一页模型",
+                p,
+            )
+            .disabled(page + 1 >= pages)
+            .on_click(move |_, window, _| {
+                next.page.set(page + 1);
+                window.refresh();
+            }),
+        )
+}

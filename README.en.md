@@ -10,6 +10,7 @@ CapTerm is a native SSH workbench built with Rust and [GPUI Kit](https://github.
 
 ## Features
 
+- **Bot workspace.** Coordinate local and SSH assistants in one conversation. Bind each assistant to its own directory, CLI and model. Follow assignments in the shared task table, call graph, or an individual assistant’s transcript.
 - **SSH, Telnet, and sessions.** Save, group, and search sessions, choose a distinct icon for each one, and drag tabs to reorder them. CapTerm restores the tab order on startup. SSH supports jump hosts, connection tests, network proxies, and TCP forwarding. Telnet sessions have their own terminals.
 - **VNC and RDP.** VNC displays the remote desktop in a CapTerm tab with keyboard and mouse control. It supports no authentication and classic VNC passwords. Classic VNC traffic is unencrypted. Use a trusted network, VPN, or SSH local forward. RDP opens in an external client for login. Windows uses Remote Desktop Connection, macOS uses Windows App with `rdp://` support, and Linux uses Remmina with its RDP plugin.
 - **Interface text size.** Change the interface text size immediately in Settings → Appearance → Interface Text Size. Terminal text size has its own setting under Terminal.
@@ -45,6 +46,17 @@ The macOS app uses an ad hoc signature and has no Apple notarization. On first l
 3. Run commands in the terminal or open a remote text file from the SFTP pane on the left. After SSH disconnects, press `Enter` in the terminal or click the reconnect prompt to reconnect in the current tab. Press `Ctrl+Shift+F` to search terminal output and `Ctrl+Shift+Enter` to toggle focus mode.
 
 Password authentication is available for the target host. Jump hosts use a private key or SSH agent. Load encrypted private keys into your local SSH agent.
+
+### Work with local and remote assistants
+
+1. Install and sign in to a supported CLI on your computer. CapTerm looks for Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, and DeepSeek Harness in that order. Switch to Bot to chat with the local assistant.
+2. Choose New Assistant (新建助手). Select this computer or an SSH host, name the assistant and choose its CLI. Open a project in the directory browser and confirm the folder. Leave the description blank to generate one from the folder’s `agent.md`.
+3. Use Choose Model (选择模型) to query the CLI on that machine, or keep its default. A model specified in a message takes precedence over the assistant default, for example `@Proofreader use model lab/reviewer to check the release notes`.
+4. Describe work in the main conversation or address an assistant with `@`. An assistant can report progress and delegate follow-up work to a registered peer, who receives the shared task board. Expand the task table for global task IDs and statuses, or the call graph for parent and child assignments. Open a node or an assistant’s history to inspect requests, replies and diagnostics.
+
+Local Codex uses its configured provider and model. If OpenAI explicitly rejects that model, the local assistant retries once with the same account's default model and labels the result in the timeline. Local DeepSeek Harness needs a working version with a global tool guard and authentication through `DEEPSEEK_API_KEY`.
+
+The remote SSH login shell must support POSIX syntax. Remote assistants use the credentials and permissions configured for each CLI on its host. A custom executable reads a task from stdin, writes its reply to stdout, and can read the requested model from `CAPTERM_BOT_MODEL`. Supply an absolute path if the noninteractive SSH session cannot find the executable. [Design and implementation notes](docs/design/bot-mode.md)
 
 On macOS and Linux, choose Local Terminal (本地终端) from the tab bar's plus menu or the command palette to open your default shell in CapTerm.
 

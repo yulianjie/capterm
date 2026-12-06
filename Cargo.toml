@@ -1,9 +1,9 @@
 [package]
 name = "capterm"
-version = "0.1.14"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Native SSH and local terminal workbench with SFTP and host monitoring"
+description = "Native terminal and agent workbench with SSH, SFTP and host monitoring"
 license = "Apache-2.0"
 
 [dependencies]
@@ -37,12 +37,13 @@ reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features
 russh = { version = "=0.65.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "=3.0.1"
 semver = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.11"
 similar = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+toml = "1.2"
 uuid = { version = "1", features = ["v4"] }
 
 [build-dependencies]
@@ -61,11 +62,14 @@ windows-native-keyring-store = { version = "1", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_Marshal",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

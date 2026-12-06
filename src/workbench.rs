@@ -1,3 +1,8 @@
+mod bot_chat;
+mod bot_discovery;
+mod bot_profiles;
+mod bot_ui;
+mod bots;
 mod commands;
 mod dialogs;
 mod files;
@@ -318,6 +323,9 @@ impl Drop for Tab {
 }
 
 enum Event {
+    MainChat(bot_chat::ChatEvent),
+    BotProfile(bot_profiles::ProfileEvent),
+    Bot(bots::RunEvent),
     Trust(u64, ConnectionPrompt),
     Connected(u64, Arc<Connection>, mpsc::UnboundedSender<ShellCommand>),
     TelnetStarted(u64, mpsc::UnboundedSender<ShellCommand>),
@@ -340,6 +348,18 @@ enum Event {
 }
 
 struct Workbench {
+    bot_mode: bool,
+    bot_store: crate::bot::BotStore,
+    bot_store_lock: Option<std::fs::File>,
+    bot_unsaved: bool,
+    bot_checkpoint: Option<Task<()>>,
+    bot_ui: bot_ui::BotWorkspaceUi,
+    bot_problem: Option<String>,
+    bot_runs: HashMap<String, bots::ActiveRun>,
+    main_turns: HashMap<String, bot_chat::LiveTurn>,
+    bot_summaries: HashMap<String, bot_profiles::SummaryJob>,
+    bot_discovery: bot_discovery::DiscoveryState,
+    recent_ssh: VecDeque<ConnectionProfile>,
     settings: Settings,
     linux_highlights: Rc<LinuxHighlights>,
     load_error: Option<String>,
@@ -434,6 +454,18 @@ impl Workbench {
                 ),
             };
         let mut this = Self {
+            bot_mode: false,
+            bot_store: Default::default(),
+            bot_store_lock: None,
+            bot_unsaved: false,
+            bot_checkpoint: None,
+            bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
+            bot_problem: None,
+            bot_runs: HashMap::new(),
+            main_turns: HashMap::new(),
+            bot_summaries: HashMap::new(),
+            bot_discovery: Default::default(),
+            recent_ssh: VecDeque::new(),
             notice: load_error.clone().or(highlight_error).unwrap_or_default(),
             left_width: px(settings.left_sidebar_width)
                 .clamp(ui::MIN_LEFT_WIDTH, ui::MAX_LEFT_WIDTH),
@@ -483,6 +515,14 @@ impl Workbench {
             runtime,
         };
         this.start_linked_config_sync(window, cx);
+        this._subscriptions.push(cx.on_release(|view, _| {
+            if view.bot_store_lock.is_some()
+                && (view.bot_unsaved || !view.bot_runs.is_empty() || !view.main_turns.is_empty())
+                && let Err(error) = view.bot_store.save()
+            {
+                eprintln!("无法保存进行中的 Bot 任务：{error:#}");
+            }
+        }));
         this.restore_on_open(window, cx);
         this.trim_schedule(cx);
         this
@@ -673,11 +713,18 @@ impl Workbench {
     }
 
     fn select_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bot_mode && self.active.is_some() {
+            // Connecting a bot host must preserve the selected terminal/editor and its draft.
+            cx.notify();
+            return;
+        }
         if let Some(tab) = self.tab(id) {
             if self.active != Some(id) {
                 self.release_active_vnc_input(cx);
             }
-            self.focus_tab(tab, window, cx);
+            if !self.bot_mode {
+                self.focus_tab(tab, window, cx);
+            }
             self.active = Some(id);
             self.active_file_editor = None;
             self.file_editor_to_activate = None;
@@ -714,7 +761,8 @@ impl Workbench {
         let monitored = id
             .and_then(|id| self.tab(id))
             .filter(|tab| {
-                (self.window_active || !self.settings.monitor_pause_in_background)
+                !self.bot_mode
+                    && (self.window_active || !self.settings.monitor_pause_in_background)
                     && tab.ssh_profile().is_some()
                     && !tab.monitor_state.paused
             })
@@ -1564,6 +1612,18 @@ impl Workbench {
 
     fn apply_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Bot(event) => {
+                self.apply_bot_event(event, window, cx);
+                self.release_idle_bot_store();
+            }
+            Event::MainChat(event) => {
+                self.apply_chat_event(event, window, cx);
+                self.release_idle_bot_store();
+            }
+            Event::BotProfile(event) => {
+                self.apply_summary_event(event, cx);
+                self.release_idle_bot_store();
+            }
             Event::Trust(id, request) => {
                 if self.tab_for_operation(id).is_some() || self.tests.contains_key(&id) {
                     match request {
@@ -1584,12 +1644,18 @@ impl Workbench {
                 let id = tab.id;
                 tab.connection = Some(connection.clone());
                 tab.bind_shell(ShellInput::Remote(commands));
+                let profile = tab.ssh_profile().cloned();
                 if let Some(terminal) = tab.terminal() {
                     for rule in connection.forwardings() {
                         terminal.update(cx, |terminal, cx| {
                             terminal.system_message(format!("已启用端口转发 · {rule}"), cx);
                         });
                     }
+                }
+                if let Some(profile) = profile {
+                    self.recent_ssh.retain(|past| past.id != profile.id);
+                    self.recent_ssh.push_front(profile);
+                    self.recent_ssh.truncate(64);
                 }
                 let monitor = self.runtime.spawn(monitor::sample_host(
                     operation_id,
@@ -1602,6 +1668,9 @@ impl Workbench {
                     tab.monitor = Some(monitor.abort_handle());
                 }
                 self.list(id, ".".into(), cx);
+                self.resume_chat_assignments(cx);
+                self.wake_bot_discovery();
+                self.resume_bot_summaries(cx);
                 cx.notify();
             }
             Event::TelnetStarted(operation_id, commands) => {
@@ -1789,6 +1858,16 @@ impl Workbench {
             });
         }
         let notice = format!("{} · {reason}", tab.name());
+        if let Some(profile_id) = tab.ssh_profile().map(|p| p.id.clone()) {
+            if self.bot_mode {
+                self.bot_problem = Some(notice.clone());
+            }
+            if !self.bot_online(&profile_id) && !self.bot_connecting(&profile_id) {
+                self.fail_waiting_chat(&profile_id, &notice, cx);
+                self.fail_waiting_summaries(&profile_id, &notice, cx);
+                self.fail_bot_discovery(&profile_id, &notice);
+            }
+        }
         self.announce(notice, cx);
     }
 }

@@ -409,6 +409,16 @@ impl Render for Workbench {
         let p = Palette::new(self.settings.light);
         let mono = Theme::global(cx).mono_font_family.clone();
         let font = Theme::global(cx).font_family.clone();
+        if self.bot_mode {
+            return col()
+                .size_full()
+                .font_family(font)
+                .text_base()
+                .text_color(p.ink)
+                .bg(p.app)
+                .child(self.top(p, mono, size.width, cx))
+                .child(self.render_bot_workspace(p, window, cx));
+        }
         let full_left = !self.focus_mode && !compact && self.left_visible;
         let full_right = !self.focus_mode && !narrow_right && self.right_visible;
         let rail = !self.focus_mode && narrow_right && self.right_visible;
@@ -648,65 +658,74 @@ impl Workbench {
                     .gap(px(8.))
                     .flex_1()
                     .child(logo)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(ui_text(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("CapTerm"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(ui_text(11.))
-                            .text_color(p.muted)
-                            .child(crate::updates::VERSION),
-                    ),
-            )
-            .child(
-                row()
-                    .id("command-palette-trigger")
-                    // Keep the title bar's native caption hitbox behind app controls.
-                    .occlude()
-                    .h(px(29.))
-                    .flex_1()
-                    .max_w(px(462.))
-                    .mx(px(8.))
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(p.line)
-                    .bg(p.input)
-                    .cursor_pointer()
-                    .tab_stop(true)
-                    .hover(|s| s.bg(p.hover))
-                    .child(icon(IconName::Search, 14., p.dim))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(p.muted)
-                            .text_size(ui_text(13.))
-                            .child("搜索会话、命令，或输入 user@host / telnet://host"),
-                    )
-                    .when(width >= px(800.), |el| {
-                        el.child(
+                    .when(width >= px(620.), |brand| {
+                        brand.child(
                             div()
-                                .font_family(mono)
-                                .text_size(ui_text(10.))
-                                .px(px(4.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(p.line)
-                                .bg(p.raised)
-                                .text_color(p.muted)
-                                .child(self.settings.shortcuts.label(ShortcutAction::Palette)),
+                                .flex_shrink_0()
+                                .text_size(ui_text(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("CapTerm"),
                         )
                     })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| this.command_palette(window, cx))),
+                    .when(width >= px(1050.), |brand| {
+                        brand.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(ui_text(11.))
+                                .text_color(p.muted)
+                                .child(crate::updates::VERSION),
+                        )
+                    })
+                    .child(self.mode_switch(p, cx)),
             )
+            .when(!self.bot_mode && width >= px(700.), |bar| {
+                bar.child(
+                    row()
+                        .id("command-palette-trigger")
+                        // Keep the title bar's native caption hitbox behind app controls.
+                        .occlude()
+                        .h(px(29.))
+                        .flex_1()
+                        .max_w(px(462.))
+                        .mx(px(8.))
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.input)
+                        .cursor_pointer()
+                        .tab_stop(true)
+                        .hover(|s| s.bg(p.hover))
+                        .child(icon(IconName::Search, 14., p.dim))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(p.muted)
+                                .text_size(ui_text(13.))
+                                .child("搜索会话、命令，或输入 user@host / telnet://host"),
+                        )
+                        .when(width >= px(800.), |el| {
+                            el.child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(ui_text(10.))
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .bg(p.raised)
+                                    .text_color(p.muted)
+                                    .child(self.settings.shortcuts.label(ShortcutAction::Palette)),
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.command_palette(window, cx)),
+                        ),
+                )
+            })
             .child(
                 row()
                     .flex_1()
@@ -719,40 +738,60 @@ impl Workbench {
                             .occlude()
                             .flex_shrink_0()
                             .gap(px(4.))
-                            .child(
-                                chrome_icon_tool(
-                                    "toggle-files",
-                                    if files_open {
-                                        IconName::PanelLeftClose
-                                    } else {
-                                        IconName::PanelLeftOpen
-                                    },
-                                    self.settings.shortcuts.with_label(
-                                        ShortcutAction::ToggleFiles,
+                            .when(!self.bot_mode && width < px(700.), |actions| {
+                                actions.child(
+                                    chrome_icon_tool(
+                                        "compact-palette",
+                                        IconName::Search,
+                                        "搜索会话与命令",
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.command_palette(window, cx),
+                                    )),
+                                )
+                            })
+                            .when(!self.bot_mode, |actions| {
+                                actions.child(
+                                    chrome_icon_tool(
+                                        "toggle-files",
                                         if files_open {
-                                            "收起文件面板"
+                                            IconName::PanelLeftClose
                                         } else {
-                                            "展开文件面板"
+                                            IconName::PanelLeftOpen
                                         },
-                                    ),
-                                    p,
+                                        self.settings.shortcuts.with_label(
+                                            ShortcutAction::ToggleFiles,
+                                            if files_open {
+                                                "收起文件面板"
+                                            } else {
+                                                "展开文件面板"
+                                            },
+                                        ),
+                                        p,
+                                    )
+                                    .when(files_open, |el| el.text_color(p.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_left(cx))),
                                 )
-                                .when(files_open, |el| el.text_color(p.accent))
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_left(cx))),
-                            )
-                            .child(
-                                chrome_icon_tool(
-                                    "toggle-sessions",
-                                    IconName::PanelRight,
-                                    self.settings
-                                        .shortcuts
-                                        .with_label(ShortcutAction::ToggleSessions, "会话与监控"),
-                                    p,
+                            })
+                            .when(!self.bot_mode, |actions| {
+                                actions.child(
+                                    chrome_icon_tool(
+                                        "toggle-sessions",
+                                        IconName::PanelRight,
+                                        self.settings.shortcuts.with_label(
+                                            ShortcutAction::ToggleSessions,
+                                            "会话与监控",
+                                        ),
+                                        p,
+                                    )
+                                    .when(self.right_visible, |el| el.text_color(p.accent))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_right(cx))),
                                 )
-                                .when(self.right_visible, |el| el.text_color(p.accent))
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_right(cx))),
-                            )
-                            .child(div().h(px(16.)).w(px(1.)).bg(p.line))
+                            })
+                            .when(!self.bot_mode, |actions| {
+                                actions.child(div().h(px(16.)).w(px(1.)).bg(p.line))
+                            })
                             .child(
                                 chrome_icon_tool(
                                     "theme-toggle",
@@ -772,35 +811,38 @@ impl Workbench {
                                     }),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(
-                                        chrome_icon_tool(
-                                            "open-notifications",
-                                            IconName::Bell,
-                                            "通知",
-                                            p,
+                            .when(!self.bot_mode, |actions| {
+                                actions.child(
+                                    div()
+                                        .relative()
+                                        .child(
+                                            chrome_icon_tool(
+                                                "open-notifications",
+                                                IconName::Bell,
+                                                "通知",
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.notifications_open =
+                                                        !this.notifications_open;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.notifications_open = !this.notifications_open;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .when(self.notifications.iter().any(|n| !n.read), |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .top(px(3.))
-                                                .right(px(4.))
-                                                .size(px(5.))
-                                                .rounded_full()
-                                                .bg(p.accent),
-                                        )
-                                    }),
-                            )
+                                        .when(self.notifications.iter().any(|n| !n.read), |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(3.))
+                                                    .right(px(4.))
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(p.accent),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 chrome_icon_tool(
                                     "open-settings",
@@ -815,6 +857,37 @@ impl Workbench {
                                 )),
                             ),
                     ),
+            )
+    }
+
+    fn mode_switch(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        row()
+            .id("workbench-mode")
+            .occlude()
+            .flex_shrink_0()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.base)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(
+                [(false, "终端"), (true, "Bot")]
+                    .into_iter()
+                    .map(|(bot, label)| {
+                        let selected = self.bot_mode == bot;
+                        button(if bot { "mode-bot" } else { "mode-terminal" }, label, p)
+                            .accessibility_label(if bot { "Bot 模式" } else { "终端模式" })
+                            .h(px(24.))
+                            .px(px(11.))
+                            .border_0()
+                            .rounded(px(4.))
+                            .when(selected, |button| button.bg(p.tint).text_color(p.accent))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.set_bot_mode(bot, window, cx);
+                            }))
+                    }),
             )
     }
 

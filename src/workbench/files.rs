@@ -153,6 +153,11 @@ enum PathTarget {
 }
 
 impl FilePane {
+    pub(super) fn bot_directory(&self) -> Option<&str> {
+        self.insertion_path(PathTarget::Folder)
+            .or(self.terminal_directory.as_deref())
+    }
+
     fn insertion_path(&self, target: PathTarget) -> Option<&str> {
         if self.directory.is_empty() {
             return None;

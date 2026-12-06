@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bot;
 mod config;
 mod credentials;
 mod file_text;
+mod folder_picker;
 mod local;
 #[cfg(feature = "memstat")]
 mod memstat;

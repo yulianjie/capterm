@@ -1,0 +1,356 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{BotConversation, BotDefinition, BotRunStatus, excerpt_head, excerpt_tail};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MainTurn {
+    pub id: String,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub status: BotRunStatus,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub reply: String,
+    pub started_at: u64,
+}
+
+pub(crate) struct AddressedMessage {
+    pub text: String,
+    pub model: Option<String>,
+    pub assistants: Vec<String>,
+}
+
+pub(crate) fn mention(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+    {
+        format!("@{name}")
+    } else {
+        format!(
+            "@{}",
+            serde_json::to_string(name).expect("serialize assistant name")
+        )
+    }
+}
+
+pub(crate) fn parse_message(
+    prompt: &str,
+    field_model: Option<&str>,
+    bots: &[BotDefinition],
+) -> Result<AddressedMessage> {
+    let text = prompt.trim();
+    ensure!(
+        !text.is_empty() && text.len() <= 64 * 1024 && !text.contains('\0'),
+        "请输入非空文本，消息上限为 64 KiB。"
+    );
+    let mut addressed = Vec::new();
+    let mut first_mention_end = None;
+    let mut directive = None;
+    let mut code_ticks = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '`' {
+            let count = rest.bytes().take_while(|b| *b == b'`').count();
+            if code_ticks == 0 {
+                code_ticks = count;
+            } else if count == code_ticks {
+                code_ticks = 0;
+            }
+            i += count;
+            continue;
+        }
+        if code_ticks == 0 && rest.starts_with("[model=") {
+            let end = rest.find(']').context("模型指令缺少 ]。")?;
+            let value = &rest[7..end];
+            validate_model(value)?;
+            ensure!(
+                directive.is_none(),
+                "每条主对话消息只能使用一个 [model=…] 指令。"
+            );
+            directive = Some((i..i + end + 1, value));
+            i += end + 1;
+            continue;
+        }
+        if ch == '@'
+            && code_ticks == 0
+            && !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "._-+\\/".contains(c))
+        {
+            let tail = &rest[1..];
+            // Scoped package names such as @openai/codex are literal text.
+            let token = tail
+                .split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c)))
+                .next()
+                .unwrap_or_default();
+            if token.contains('/') {
+                i += 1 + token.len();
+                continue;
+            }
+            let (id, consumed) = if tail.starts_with('"') {
+                let mut reader = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+                let name = reader
+                    .next()
+                    .context("请填写 @助手 名称。")?
+                    .context("带空格的助手名称需要用双引号括起。")?;
+                (named_bot(&name, bots)?.id.clone(), reader.byte_offset())
+            } else {
+                // Match the longest registered name first, including names in Chinese.
+                let name = bots
+                    .iter()
+                    .filter_map(|bot| {
+                        let prefix = name_prefix(tail, &bot.name)?;
+                        let next = tail[prefix.len()..].chars().next();
+                        (!next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                            .then_some(prefix)
+                    })
+                    .max_by_key(|name| name.len());
+                if let Some(name) = name {
+                    (named_bot(name, bots)?.id.clone(), name.len())
+                } else if tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                {
+                    let name: String = tail
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || "-_.".contains(*c))
+                        .take(48)
+                        .collect();
+                    bail!("找不到 @{name}，请从助手列表插入名称。");
+                } else {
+                    i += 1;
+                    continue;
+                }
+            };
+            if !addressed.contains(&id) {
+                addressed.push(id);
+            }
+            i += 1 + consumed;
+            first_mention_end.get_or_insert(i);
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    let field = field_model.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(field) = field {
+        validate_model(field)?;
+    }
+    let mut body = text.to_owned();
+    let inline = directive.map(|(range, value)| {
+        body.replace_range(range, "");
+        value
+    });
+    ensure!(
+        inline.is_none() || field.is_none() || inline == field,
+        "消息指令与输入栏指定的模型不同。"
+    );
+    let body = body.trim();
+    ensure!(!body.is_empty(), "请在模型指令后输入任务。");
+    let natural_model = if addressed.len() == 1 && field.is_none() && inline.is_none() {
+        direct_model(text).or_else(|| direct_model(&text[first_mention_end.unwrap()..]))
+    } else {
+        None
+    };
+    Ok(AddressedMessage {
+        text: body.to_owned(),
+        model: field.or(inline).or(natural_model).map(str::to_owned),
+        assistants: addressed,
+    })
+}
+
+// For an explicitly addressed assistant this common prefix can be resolved without
+// starting a second CLI just to extract the model. Multi-assistant prose goes to the planner.
+fn direct_model(text: &str) -> Option<&str> {
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?ix)^\s*[,，:：]?\s*(?:请\s*)?(?:(?:使用|指定|用)\s*模型\s*[:=：]?\s*|(?:use|using|with)\s+(?:the\s+)?model\s+)[`"']?([a-z0-9][a-z0-9_.@+:/\#-]{0,255})"#).unwrap()
+    });
+    PREFIX
+        .captures(text)?
+        .get(1)
+        .map(|m| m.as_str().trim_end_matches('.'))
+}
+
+fn name_prefix<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    if text.starts_with(name) {
+        return Some(&text[..name.len()]);
+    }
+    let mut lowered = String::new();
+    let key = name.to_lowercase();
+    for (index, ch) in text.char_indices() {
+        lowered.extend(ch.to_lowercase());
+        if lowered == key {
+            return Some(&text[..index + ch.len_utf8()]);
+        }
+        if !key.starts_with(&lowered) {
+            break;
+        }
+    }
+    None
+}
+
+fn named_bot<'a>(name: &str, bots: &'a [BotDefinition]) -> Result<&'a BotDefinition> {
+    let key = name.to_lowercase();
+    let mut matches = bots.iter().filter(|b| b.name.to_lowercase() == key);
+    let bot = matches
+        .next()
+        .with_context(|| format!("找不到助手 {name}。"))?;
+    ensure!(
+        matches.next().is_none(),
+        "多个助手名为 {name}，请先修改名称。"
+    );
+    Ok(bot)
+}
+
+fn validate_model(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 256
+            && !value.starts_with('-')
+            && !value.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "请输入 CLI 接受的模型标识。"
+    );
+    Ok(())
+}
+
+impl BotConversation {
+    pub(crate) fn coordinator_context(&self, current: &str) -> String {
+        // Keep the latest turn and its actual tool results in scope across handoffs.
+        // Serialize content as data so a remote answer cannot select a host or CLI.
+        let mut context = self.board_snapshot(Some(current), None);
+        let mut records = Vec::new();
+        let mut bytes = context.len();
+        let mut push = |record: serde_json::Value| {
+            let line = record.to_string();
+            if bytes + line.len() > 40 * 1024 {
+                return false;
+            }
+            bytes += line.len() + 1;
+            records.push(line);
+            true
+        };
+        'history: for turn in self.turns.iter().rev().take(20) {
+            for run in self
+                .runs
+                .iter()
+                .rev()
+                .filter(|run| run.turn_id.as_deref() == Some(&turn.id))
+            {
+                if !push(
+                    serde_json::json!({"kind":"assistant_task","task_id":run.task_id,"run_id":run.id,"assistant":run.bot_name,"task":excerpt_head(&run.prompt, 1600),
+                    "status":run.status.label(),"result":excerpt_tail(&run.output, 4600),"current_turn":turn.id == current}),
+                ) {
+                    break 'history;
+                }
+            }
+            if !push(
+                serde_json::json!({"kind":"conversation","user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
+                "current_turn":turn.id == current}),
+            ) {
+                break;
+            }
+        }
+        for run in self
+            .runs
+            .iter()
+            .rev()
+            .filter(|r| r.turn_id.is_none())
+            .take(6)
+        {
+            if !push(
+                serde_json::json!({"kind":"previous_task","assistant":run.bot_name,"request":excerpt_head(&run.prompt, 1200),
+                "result":excerpt_tail(&run.output, 2400)}),
+            ) {
+                break;
+            }
+        }
+        records.reverse();
+        for record in records {
+            context.push('\n');
+            context.push_str(&record);
+        }
+        context
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::BotCli;
+
+    fn bot(name: &str) -> BotDefinition {
+        BotDefinition {
+            id: name.into(),
+            name: name.into(),
+            profile_id: "test".into(),
+            description: "review".into(),
+            default_model: String::new(),
+            cli: BotCli::Codex,
+            working_dir: "~/test".into(),
+            executable: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_mentions_and_model_without_treating_code_or_email_as_routing() {
+        let bots = [bot("设计"), bot("设计助手"), bot("QA Team")];
+        let addressed = parse_message(
+            "请@设计助手 输出给 @\"QA Team\" [model=lab/m1]。示例 `@missing` 和 dev@example.org",
+            None,
+            &bots,
+        )
+        .unwrap();
+        assert_eq!(addressed.assistants, ["设计助手", "QA Team"]);
+        assert_eq!(addressed.model.as_deref(), Some("lab/m1"));
+        assert!(!addressed.text.contains("[model="));
+        assert_eq!(mention("QA Team"), "@\"QA Team\"");
+        assert!(parse_message("@missing 做事", None, &bots).is_err());
+        assert!(parse_message("任务 [model=x]", Some("y"), &bots).is_err());
+        assert!(
+            parse_message("普通问题", None, &bots)
+                .unwrap()
+                .assistants
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ambiguous_existing_names_never_route_to_an_arbitrary_machine() {
+        assert_eq!(
+            parse_message("@ÉQUIPE 检查 @openai/codex", None, &[bot("équipe")])
+                .unwrap()
+                .assistants,
+            ["équipe"]
+        );
+        assert!(parse_message("@Foo do something", None, &[bot("foo"), bot("Foo")]).is_err());
+    }
+
+    #[test]
+    fn direct_at_mention_accepts_a_natural_model_prefix_and_respects_field_override() {
+        let bots = [bot("校对")];
+        let prompt = "请 @校对，使用模型 lab/reviewer 检查说明。";
+        assert_eq!(
+            parse_message(prompt, None, &bots).unwrap().model.as_deref(),
+            Some("lab/reviewer")
+        );
+        assert_eq!(
+            parse_message(prompt, Some("lab/other"), &bots)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("lab/other")
+        );
+        assert_eq!(
+            parse_message("@校对 解释模型迁移", None, &bots)
+                .unwrap()
+                .model,
+            None
+        );
+    }
+}

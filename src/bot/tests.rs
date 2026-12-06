@@ -1,0 +1,962 @@
+use super::board::{ReportedStatus, TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect};
+use super::*;
+
+fn profile() -> ConnectionProfile {
+    ConnectionProfile {
+        id: "remote".into(),
+        name: "Remote".into(),
+        protocol: Protocol::Ssh,
+        host: "dev.example.test".into(),
+        user: "user".into(),
+        port: 22,
+        auth: Default::default(),
+        identity_files: Vec::new(),
+        jumps: Vec::new(),
+        source: None,
+        group: String::new(),
+        ssh: Default::default(),
+    }
+}
+
+fn definition(cli: BotCli) -> BotDefinition {
+    BotDefinition {
+        id: String::new(),
+        name: cli.label().into(),
+        description: String::new(),
+        default_model: String::new(),
+        profile_id: profile().id,
+        working_dir: "~/dev box's $HOME".into(),
+        cli,
+        executable: String::new(),
+    }
+}
+
+#[test]
+fn quotes_remote_paths_and_sends_user_input_only_to_stdin() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let mut bot = definition(BotCli::Codex);
+    bot.executable = "/opt/CLI's/$(printf fake)".into();
+    let id = store.save_definition(bot)?;
+    let prompt = "--resume\n$(printf 'prompt is data')";
+    let invocation = store.begin_run_on_profile(&room, &id, prompt, &profile())?;
+
+    assert_eq!(invocation.input, prompt.as_bytes());
+    assert_eq!(
+        invocation.command,
+        "CDPATH= cd \"${HOME:?}\"/'dev box'\\''s $HOME' && PATH='/opt/CLI'\\''s':\"${PATH:-/usr/bin:/bin}\" && export PATH && exec '/opt/CLI'\\''s/$(printf fake)' 'exec' '--json' '--color' 'never' '--skip-git-repo-check' '-'"
+    );
+    assert_eq!(shell_path("-", true), "'./-'");
+    assert_eq!(store.conversations[0].title, "--resume");
+    let run = &store.conversations[0].runs[0];
+    assert_eq!(run.target, "user@dev.example.test:22");
+    assert_eq!(run.working_dir, "~/dev box's $HOME");
+    Ok(())
+}
+
+#[test]
+fn keeps_separate_native_sessions_and_passes_history_between_bots() -> Result<()> {
+    const CODEX_SESSION: &str = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+    const CLAUDE_SESSION: &str = "3199a213-81c0-4800-8aa1-bbab2a035a55";
+
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Shared")?;
+    let codex = store.save_definition(definition(BotCli::Codex))?;
+    let claude = store.save_definition(definition(BotCli::Claude))?;
+    let profile = profile();
+
+    let first = store.begin_run_on_profile(&room, &codex, "First task", &profile)?;
+    assert!(
+        store
+            .begin_run_on_profile(&room, &codex, "another", &profile)
+            .is_err()
+    );
+    let run = store.run_mut(&room, &first.run_id).unwrap();
+    let mut parser = BotOutputParser::new(first.cli);
+    parser.stdout(
+        run,
+        format!("{{\"type\":\"thread.started\",\"thread_id\":\"{CODEX_SESSION}\"}}\n").as_bytes(),
+    );
+    let reply =
+        br#"{"type":"item.completed","item":{"type":"agent_message","text":"First reply"}}"#;
+    parser.stdout(run, &reply[..13]);
+    parser.stdout(run, &reply[13..]);
+    parser.stdout(run, b"\n");
+    assert_eq!(run.output, "First reply");
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+
+    let second = store.begin_run_on_profile(&room, &claude, "Second task", &profile)?;
+    assert!(!second.command.contains("--resume"));
+    let input = String::from_utf8(second.input)?;
+    assert!(input.contains("First task") && input.contains("First reply"));
+    assert!(input.ends_with("Second task"));
+
+    let run = store.run_mut(&room, &second.run_id).unwrap();
+    let mut parser = BotOutputParser::new(second.cli);
+    parser.stdout(
+        run,
+        format!(
+            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{CLAUDE_SESSION}\"}}\n"
+        )
+        .as_bytes(),
+    );
+    parser.stdout(run, b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Second reply\"}]}}\n");
+    parser.stdout(
+        run,
+        br#"{"type":"result","is_error":false,"result":"Second reply"}"#,
+    );
+    parser.finish(run);
+    assert_eq!(run.output, "Second reply");
+    assert!(store.finish_run(&room, &second.run_id, BotRunStatus::Succeeded, None));
+
+    let codex_followup = store.begin_run_on_profile(&room, &codex, "Codex follow-up", &profile)?;
+    assert!(
+        codex_followup
+            .command
+            .ends_with(&format!("'resume' '{CODEX_SESSION}' '-'"))
+    );
+    let input = String::from_utf8(codex_followup.input)?;
+    assert!(input.contains("Second reply") && !input.contains("First reply"));
+
+    // Another bot can work concurrently in the same room, with its own session.
+    let claude_followup =
+        store.begin_run_on_profile(&room, &claude, "Claude follow-up", &profile)?;
+    assert!(
+        claude_followup
+            .command
+            .ends_with(&format!("'--resume' '{CLAUDE_SESSION}'"))
+    );
+
+    // Editing a saved profile in place must not reuse a native session on the wrong host.
+    assert!(store.finish_run(&room, &codex_followup.run_id, BotRunStatus::Succeeded, None));
+    store
+        .run_mut(&room, &codex_followup.run_id)
+        .unwrap()
+        .session_id = Some(CODEX_SESSION.into());
+    let mut changed = profile;
+    changed.host = "other.example.test".into();
+    let reopened = store.begin_run_on_profile(&room, &codex, "Changed machine", &changed)?;
+    assert!(!reopened.command.contains("resume"));
+    assert!(String::from_utf8(reopened.input)?.contains("Second reply"));
+    Ok(())
+}
+
+#[test]
+fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("persisted")?;
+    let id = store.save_definition(definition(BotCli::Codex))?;
+    let active = store.begin_run_on_profile(&room, &id, "still running", &profile())?;
+    store.run_mut(&room, &active.run_id).unwrap().output = "partial answer".into();
+    store.conversations[0]
+        .turns
+        .push(Arc::new(conversation::MainTurn {
+            id: "main-running".to_owned(),
+            prompt: "still running".to_owned(),
+            model: None,
+            status: BotRunStatus::Running,
+            detail: String::new(),
+            reply: String::new(),
+            started_at: config::sync_time(),
+        }));
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(STATE_FILE);
+    serde_json::to_writer(File::create(&path)?, &store)?;
+    let (mut loaded, _lease) = BotStore::open_in(dir.path())?;
+    let run = loaded.run_mut(&room, &active.run_id).unwrap();
+    assert_eq!(run.status, BotRunStatus::Interrupted);
+    assert!(run.detail.is_some());
+    assert_eq!(run.output, "partial answer");
+    assert_eq!(
+        loaded.conversations[0].turns[0].status,
+        BotRunStatus::Interrupted
+    );
+    assert!(!loaded.conversations[0].turns[0].detail.is_empty());
+
+    let next = loaded.begin_run_on_profile(&room, &id, "continue", &profile())?;
+    assert!(!next.command.contains("resume"));
+    assert!(String::from_utf8(next.input)?.contains("partial answer"));
+    Ok(())
+}
+
+#[test]
+fn locks_store_until_the_current_writer_drops_its_lease() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, lease) = BotStore::open_in(dir.path())?;
+    assert!(store.conversations.is_empty());
+    assert!(
+        BotStore::open_in(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("重试")
+    );
+
+    let data_path = dir.path().join(STATE_FILE);
+    fs::write(&data_path, b"corrupt record")?;
+    assert!(
+        BotStore::open_in(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("重试")
+    );
+    drop(lease);
+    assert!(
+        BotStore::open_in(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("读取")
+    );
+
+    fs::write(
+        data_path,
+        br#"{"conversations":[{"id":"saved","title":"Saved"}]}"#,
+    )?;
+    let (store, _lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(store.conversations[0].id, "saved");
+    Ok(())
+}
+
+#[test]
+fn custom_agent_streams_split_utf8_and_keeps_bounded_history() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("custom")?;
+    let mut bot = definition(BotCli::Custom);
+    assert!(store.save_definition(bot.clone()).is_err());
+    bot.executable = "~/tools/custom script".to_owned();
+    let id = store.save_definition(bot)?;
+    let first = store.begin_run_on_profile(&room, &id, "Explain", &profile())?;
+    assert!(
+        first
+            .command
+            .ends_with("exec \"${HOME:?}\"/'tools/custom script'")
+    );
+    let run = store.run_mut(&room, &first.run_id).unwrap();
+    let mut parser = BotOutputParser::new(first.cli);
+    let text = "Partial 己".as_bytes();
+    parser.stdout(run, &text[..text.len() - 2]);
+    assert_eq!(run.output, "Partial ");
+    parser.stderr(run, &"警".as_bytes()[..2]);
+    parser.stdout(run, &text[text.len() - 2..]);
+    parser.stderr(run, &"警".as_bytes()[2..]);
+    assert_eq!(run.output, "Partial 己");
+    assert_eq!(run.diagnostics, "警");
+    parser.stdout(run, "更".repeat(MAX_OUTPUT_BYTES).as_bytes());
+    parser.stdout(run, b" result");
+    parser.finish(run);
+    assert!(run.output.len() <= MAX_OUTPUT_BYTES);
+    assert!(run.output.starts_with('…') && run.output.ends_with(" result"));
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+
+    let second = store.begin_run_on_profile(&room, &id, "Clarify", &profile())?;
+    let input = String::from_utf8(second.input)?;
+    assert!(input.contains(" result") && input.ends_with("Clarify"));
+    assert!(input.len() <= MAX_CONTEXT_BYTES + 200);
+    assert_eq!(first.command, second.command);
+    Ok(())
+}
+
+#[test]
+fn surfaces_cli_failure_and_recovers_from_oversized_events() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("diagnostics")?;
+    let id = store.save_definition(definition(BotCli::Claude))?;
+    let invocation = store.begin_run_on_profile(&room, &id, "test", &profile())?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    let mut parser = BotOutputParser::new(invocation.cli);
+    parser.stdout(run, &vec![b'x'; 2 * 1024 * 1024 + 1]);
+    parser.stdout(run, b"\n");
+    parser.stderr(run, b"remote stderr\n");
+    parser.stdout(
+        run,
+        br#"{"type":"result","is_error":true,"errors":["authentication missing"]}"#,
+    );
+    parser.finish(run);
+    assert_eq!(parser.failure(), Some("authentication missing"));
+    assert!(run.diagnostics.contains("2 MiB"));
+    assert!(run.diagnostics.contains("remote stderr"));
+    assert!(run.diagnostics.contains("authentication missing"));
+    Ok(())
+}
+
+#[test]
+fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()> {
+    let legacy = r#"{"id":"legacy","name":"Original","profile_id":"remote","working_dir":"~","cli":"codex"}"#;
+    let legacy: BotDefinition = serde_json::from_str(legacy)?;
+    assert!(legacy.description.is_empty() && legacy.default_model.is_empty());
+
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Models")?;
+    let mut bot = definition(BotCli::OpenCode);
+    bot.name = "Builder".into();
+    bot.description = "Review patches and explain the result.".into();
+    bot.default_model = "provider/model-a".into();
+    let id = store.save_definition(bot.clone())?;
+    bot.name = "builder".into();
+    assert!(store.save_definition(bot).is_err());
+
+    let profile = profile();
+    let first = store.begin_run_for_turn(&room, &id, "First", &profile, Some("t1"), None)?;
+    let run = store.run_mut(&room, &first.run_id).unwrap();
+    assert_eq!(run.model.as_deref(), Some("provider/model-a"));
+    assert_eq!(run.turn_id.as_deref(), Some("t1"));
+    assert!(String::from_utf8(first.input)?.contains("Review patches"));
+    assert!(first.command.contains("'--model' 'provider/model-a'"));
+    let mut parser = BotOutputParser::new(first.cli);
+    parser.stdout(
+        run,
+        b"{\"type\":\"text\",\"sessionID\":\"ses_alpha\",\"part\":{\"text\":\"First result\"}}\n",
+    );
+    parser.finish(run);
+    assert!(parser.failure().is_none());
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+
+    store.conversations[0].turns.extend(
+        [
+            conversation::MainTurn {
+                id: "t1".to_owned(),
+                prompt: "First".to_owned(),
+                model: None,
+                status: BotRunStatus::Succeeded,
+                detail: String::new(),
+                reply: String::new(),
+                started_at: 1,
+            },
+            conversation::MainTurn {
+                id: "local".to_owned(),
+                prompt: "Earlier local-only question".to_owned(),
+                model: None,
+                status: BotRunStatus::Succeeded,
+                detail: String::new(),
+                reply: "Earlier local-only answer".to_owned(),
+                started_at: 2,
+            },
+            conversation::MainTurn {
+                id: "t2".to_owned(),
+                prompt: "Current main-turn context".to_owned(),
+                model: None,
+                status: BotRunStatus::Succeeded,
+                detail: String::new(),
+                reply: "Current redundant answer".to_owned(),
+                started_at: 3,
+            },
+        ]
+        .map(Arc::new),
+    );
+
+    let second = store.begin_run_for_turn(
+        &room,
+        &id,
+        "Second",
+        &profile,
+        Some("t2"),
+        Some("provider/model-b"),
+    )?;
+    let run = store.run_mut(&room, &second.run_id).unwrap();
+    assert_eq!(run.model.as_deref(), Some("provider/model-b"));
+    assert!(second.command.contains("'--model' 'provider/model-b'"));
+    assert!(!second.command.contains("ses_alpha"));
+    let input = String::from_utf8(second.input)?;
+    assert!(input.contains("First result"));
+    assert!(
+        input.contains("Earlier local-only question")
+            && input.contains("Earlier local-only answer")
+    );
+    assert!(!input.contains("Current main-turn context"));
+    run.output = "Second result".into();
+    assert!(store.finish_run(&room, &second.run_id, BotRunStatus::Succeeded, None));
+
+    let back = store.begin_run_for_turn(&room, &id, "Third", &profile, Some("t3"), None)?;
+    assert!(back.command.contains("'--session' 'ses_alpha'"));
+    let input = String::from_utf8(back.input)?;
+    assert!(input.contains("Second result") && !input.contains("First result"));
+    assert!(
+        input.find("Earlier local-only answer").unwrap() < input.find("Second result").unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn native_adapters_compose_validated_model_and_session_arguments() -> Result<()> {
+    let uuid = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+    let cases = [
+        (BotCli::Codex, uuid.to_owned(), "resume"),
+        (BotCli::Claude, uuid.to_owned(), "--resume"),
+        (BotCli::OpenCode, "ses_opencodeA1".into(), "--session"),
+        (BotCli::Pi, uuid.to_owned(), "--session"),
+        (BotCli::Dsh, format!("session-{uuid}"), "--session-id"),
+    ];
+    let input = b"--model fake\n$(printf blocked)".to_vec();
+    for (cli, id, resume_flag) in cases {
+        let native = cli.invocation("", Some(&id), Some("provider/model"), input.clone())?;
+        assert_eq!(native.input, input);
+        assert!(
+            native
+                .args
+                .windows(2)
+                .any(|args| args[0] == resume_flag && args[1] == id)
+        );
+        assert!(
+            cli.invocation("", Some("--last"), None, input.clone())
+                .is_err()
+        );
+        assert!(
+            cli.invocation("", None, Some("--model"), input.clone())
+                .is_err()
+        );
+        if cli == BotCli::Dsh {
+            let patch: serde_json::Value =
+                serde_json::from_str(native.dsh_model_patch.as_deref().unwrap())?;
+            assert_eq!(patch[0]["id"], "agent-default-model");
+            assert_eq!(patch[0]["config"]["provider"], "provider");
+            assert_eq!(patch[0]["config"]["model"], "model");
+            let shell = native.remote_command(".");
+            assert!(shell.contains("--profile headless --patch"));
+            assert!(shell.contains("wait \"$child\""));
+        } else {
+            assert!(
+                native
+                    .args
+                    .windows(2)
+                    .any(|args| args == ["--model", "provider/model"])
+            );
+            assert!(native.dsh_model_patch.is_none());
+        }
+    }
+    let default = BotCli::Dsh.invocation("", None, None, input.clone())?;
+    assert!(default.dsh_model_patch.is_none());
+    assert!(
+        BotCli::Dsh
+            .invocation("", None, Some("unqualified"), input.clone())
+            .is_err()
+    );
+    assert!(!default.remote_command(".").contains("export PATH"));
+    let from_home = BotCli::Pi.invocation("~/node bin/pi", None, None, input.clone())?;
+    assert!(from_home.remote_command(".").contains(
+        "PATH=\"${HOME:?}\"/'node bin':\"${PATH:-/usr/bin:/bin}\" && export PATH && exec"
+    ));
+    let custom =
+        BotCli::Custom.invocation("agent", None, Some("org/it's-a-model"), input.clone())?;
+    assert!(custom.args.is_empty());
+    assert!(custom.remote_command(".").contains(
+        "CAPTERM_BOT_MODEL='org/it'\\''s-a-model' && export CAPTERM_BOT_MODEL && exec 'agent'"
+    ));
+    assert!(
+        !BotCli::Custom
+            .invocation("agent", None, None, input)?
+            .remote_command(".")
+            .contains("CAPTERM_BOT_MODEL")
+    );
+    Ok(())
+}
+
+#[test]
+fn native_output_distinguishes_protocol_success_and_failure() {
+    let cases: [(BotCli, &[u8], Option<&str>); 5] = [
+        (BotCli::OpenCode, br#"{"type":"error","sessionID":"ses_error","error":{"data":{"message":"bad model"}}}"#, Some("bad model")),
+        (BotCli::Pi, b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"bad model\"}}\n{\"type\":\"agent_end\",\"willRetry\":false}", Some("bad model")),
+        (BotCli::Dsh, br#"{"type":"final","text":"partial","reason":{"kind":"error","error":{"message":"bad model"}}}"#, Some("bad model")),
+        (BotCli::Dsh, b"{\"type\":\"status\",\"phase\":\"turn_end\",\"reason\":{\"kind\":\"completed\"}}\n{\"type\":\"final\",\"text\":\"OK\"}", None),
+        (BotCli::Dsh, br#"{"type":"final","text":"OK","reason":{"kind":"completed"}}"#, None),
+    ];
+    for (cli, bytes, error) in cases {
+        let mut output = AgentOutput::default();
+        let mut parser = BotOutputParser::new(cli);
+        parser.stdout_to(&mut output, bytes);
+        parser.finish_to(&mut output);
+        assert_eq!(parser.failure(), error);
+    }
+}
+
+fn main_turn(store: &mut BotStore, room: &str) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    store
+        .conversations
+        .iter_mut()
+        .find(|thread| thread.id == room)
+        .context("missing room")?
+        .turns
+        .push(Arc::new(conversation::MainTurn {
+            id: id.clone(),
+            prompt: "User's task".into(),
+            model: None,
+            status: BotRunStatus::Running,
+            detail: String::new(),
+            reply: String::new(),
+            started_at: config::sync_time(),
+        }));
+    Ok(id)
+}
+
+fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
+    let mut bot = definition(BotCli::Codex);
+    bot.profile_id = LOCAL_PROFILE.to_owned();
+    bot.name = name.to_owned();
+    store.save_definition(bot)
+}
+
+fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
+    WorkerAction::Delegate {
+        task_id: task_id.to_owned(),
+        assistant: assistant.to_owned(),
+        request: request.to_owned(),
+        model: None,
+    }
+}
+
+fn delegated_id(effect: WorkerActionEffect) -> String {
+    let WorkerActionEffect::Delegated(id) = effect else {
+        panic!("expected delegation, got {effect:?}")
+    };
+    id
+}
+
+#[test]
+fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Scope")?;
+    let other_room = store.create_conversation("Other scope")?;
+    let turn = main_turn(&mut store, &room)?;
+    let other_turn = main_turn(&mut store, &other_room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta Bot")?;
+    let root = store.enqueue_task(
+        &room,
+        &turn,
+        &alpha,
+        "Review project",
+        None,
+        TaskCaller::User,
+    )?;
+    let other_task = store.enqueue_task(
+        &other_room,
+        &other_turn,
+        &beta,
+        "Unrelated request",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    assert_ne!(Uuid::parse_str(&root)?, Uuid::parse_str(&other_task)?);
+    let alpha_invocation = store.begin_task(&room, &root, None)?;
+    let native = alpha_invocation.native.unwrap();
+    let snapshot = String::from_utf8(native.input)?;
+    assert!(snapshot.contains(&root) && snapshot.contains(&alpha_invocation.run_id));
+    assert!(snapshot.contains("@Beta Bot"));
+    assert!(!snapshot.contains(&other_task));
+
+    let action = delegate_action(&root, "@Beta Bot", "Check edge cases");
+    assert!(
+        store
+            .apply_worker_action(&other_room, &alpha_invocation.run_id, &action)
+            .is_err()
+    );
+    let spoof = delegate_action(&other_task, "@Beta Bot", "Check edge cases");
+    assert!(
+        store
+            .apply_worker_action(&room, &alpha_invocation.run_id, &spoof)
+            .is_err()
+    );
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &alpha_invocation.run_id,
+                &delegate_action(&root, "@Alpha", "Self")
+            )
+            .is_err()
+    );
+
+    let child =
+        delegated_id(store.apply_worker_action(&room, &alpha_invocation.run_id, &action)?);
+    assert_eq!(
+        store.apply_worker_action(&room, &alpha_invocation.run_id, &action)?,
+        WorkerActionEffect::Ignored
+    );
+    let child_task = store.conversations[0].task(&child).unwrap();
+    assert_eq!(
+        child_task.caller,
+        TaskCaller::Assistant {
+            task_id: root.clone(),
+            run_id: alpha_invocation.run_id.clone(),
+            bot_id: alpha.clone(),
+            bot_name: "Alpha".into(),
+        }
+    );
+    assert_eq!(child_task.status, TaskStatus::Queued);
+    for request in ["Second follow-up", "Third follow-up"] {
+        assert!(matches!(
+            store.apply_worker_action(
+                &room,
+                &alpha_invocation.run_id,
+                &delegate_action(&root, "@Beta Bot", request)
+            )?,
+            WorkerActionEffect::Delegated(_)
+        ));
+    }
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &alpha_invocation.run_id,
+                &delegate_action(&root, "@Beta Bot", "Fourth follow-up")
+            )
+            .is_err()
+    );
+
+    let progress = WorkerAction::Progress {
+        task_id: root.clone(),
+        status: ReportedStatus::Completed,
+        message: "Found the issue".into(),
+    };
+    assert_eq!(
+        store.apply_worker_action(&room, &alpha_invocation.run_id, &progress)?,
+        WorkerActionEffect::Updated
+    );
+    assert_eq!(
+        store.conversations[0].task(&root).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(store.finish_run(
+        &room,
+        &alpha_invocation.run_id,
+        BotRunStatus::Succeeded,
+        None
+    ));
+    assert!(
+        store
+            .apply_worker_action(&room, &alpha_invocation.run_id, &progress)
+            .is_err()
+    );
+
+    let beta_invocation = store.begin_task(&room, &child, None)?;
+    let snapshot = String::from_utf8(beta_invocation.native.unwrap().input)?;
+    assert!(
+        snapshot.contains(&root)
+            && snapshot.contains(&child)
+            && snapshot.contains("Found the issue")
+    );
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &beta_invocation.run_id,
+                &delegate_action(&child, "@Alpha", "Review project")
+            )
+            .is_err()
+    );
+    let return_id = delegated_id(store.apply_worker_action(
+        &room,
+        &beta_invocation.run_id,
+        &delegate_action(&child, "@alpha", "Summarize observations"),
+    )?);
+    assert_eq!(
+        store.conversations[0].task(&return_id).unwrap().bot_id,
+        alpha
+    );
+    assert_eq!(
+        store.conversations[0]
+            .task(&return_id)
+            .unwrap()
+            .parent_task_id(),
+        Some(child.as_str())
+    );
+    assert!(store.finish_task(
+        &room,
+        &return_id,
+        TaskStatus::Failed,
+        Some("Launch rejected".into())
+    ));
+    assert!(!store.finish_task(&room, &return_id, TaskStatus::Cancelled, None));
+    Ok(())
+}
+
+#[test]
+fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Refresh")?;
+    let turn = main_turn(&mut store, &room)?;
+    let assistant = local_bot(&mut store, "Reader")?;
+    let root = store.enqueue_task(
+        &room,
+        &turn,
+        &assistant,
+        "Read task board",
+        Some("model-a"),
+        TaskCaller::Coordinator,
+    )?;
+    let first = store.begin_task(&room, &root, None)?;
+    let action = WorkerAction::ReadBoard {
+        task_id: root.clone(),
+    };
+    let WorkerActionEffect::Refresh(child) =
+        store.apply_worker_action(&room, &first.run_id, &action)?
+    else {
+        panic!("expected a queued refresh task");
+    };
+    assert_eq!(
+        store.apply_worker_action(&room, &first.run_id, &action)?,
+        WorkerActionEffect::Ignored
+    );
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+    let next = store.begin_task(&room, &child, None)?;
+    let next_input = String::from_utf8(next.native.unwrap().input)?;
+    assert!(next_input.contains(&root) && next_input.contains(&child));
+    assert!(next_input.contains("Continue after reading"));
+    let WorkerActionEffect::Refresh(second_refresh) = store.apply_worker_action(
+        &room,
+        &next.run_id,
+        &WorkerAction::ReadBoard {
+            task_id: child.clone(),
+        },
+    )?
+    else {
+        panic!("expected the second queued refresh task");
+    };
+    assert!(store.finish_run(&room, &next.run_id, BotRunStatus::Succeeded, None));
+    let third = store.begin_task(&room, &second_refresh, None)?;
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &third.run_id,
+                &WorkerAction::ReadBoard {
+                    task_id: second_refresh.clone()
+                }
+            )
+            .is_err()
+    );
+    let queued =
+        store.enqueue_task(&room, &turn, &assistant, "Recovery", None, TaskCaller::User)?;
+
+    let snapshot = store.clone();
+    let run = snapshot.conversations[0]
+        .runs
+        .iter()
+        .find(|run| run.id == third.run_id)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        run,
+        store.conversations[0]
+            .runs
+            .iter()
+            .find(|run| run.id == third.run_id)
+            .unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &run.prompt,
+        &store.conversations[0]
+            .task(&second_refresh)
+            .unwrap()
+            .request
+    ));
+
+    let tmp = tempfile::tempdir()?;
+    serde_json::to_writer(File::create(tmp.path().join(STATE_FILE))?, &store)?;
+    let (reloaded, _guard) = BotStore::open_in(tmp.path())?;
+    let conversation = &reloaded.conversations[0];
+    let restored = conversation.task(&second_refresh).unwrap();
+    assert_eq!(restored.status, TaskStatus::Interrupted);
+    assert_eq!(
+        conversation.task(&queued).unwrap().status,
+        TaskStatus::Interrupted
+    );
+    assert_eq!(restored.parent_task_id(), Some(child.as_str()));
+    let run = conversation
+        .runs
+        .iter()
+        .find(|run| run.id == third.run_id)
+        .unwrap();
+    assert!(Arc::ptr_eq(&run.prompt, &restored.request));
+    Ok(())
+}
+
+#[test]
+fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Bounded snapshots")?;
+    let old = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let long_request = "older task ".repeat(1024);
+    for _ in 0..16 {
+        store.enqueue_task(&room, &old, &alpha, &long_request, None, TaskCaller::User)?;
+    }
+    assert!(
+        store
+            .enqueue_task(&room, &old, &alpha, "Over quota", None, TaskCaller::User)
+            .is_err()
+    );
+    store.cancel_queued_tasks(&room, &old, TaskStatus::Cancelled);
+    let current = main_turn(&mut store, &room)?;
+    let parent = store.enqueue_task(
+        &room,
+        &current,
+        &alpha,
+        "Current parent",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let worker = store.begin_task(&room, &parent, None)?;
+    let child = delegated_id(store.apply_worker_action(
+        &room,
+        &worker.run_id,
+        &delegate_action(&parent, "@Beta", "Current child"),
+    )?);
+    let room = &store.conversations[0];
+    let board = room.board_snapshot(Some(&current), Some(&child));
+    assert!(board.len() <= 12 * 1024);
+    let mut lines = board.lines();
+    let header: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
+    let own: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
+    let caller: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
+    assert!(header["omitted_tasks"].as_u64().unwrap() > 0);
+    assert_eq!(own["task_id"], child);
+    assert_eq!(caller["task_id"], parent);
+    assert_eq!(own["assistant"], "Beta");
+    assert_eq!(room.task(&child).unwrap().bot_id, beta);
+    assert!(room.coordinator_context(&current).contains(&child));
+    Ok(())
+}
+
+#[test]
+fn peer_models_require_user_authorization_and_inherit_the_turn_choice() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Model authorization")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    store
+        .bots
+        .iter_mut()
+        .find(|bot| bot.id == beta)
+        .unwrap()
+        .default_model = "beta-default".into();
+    let default_turn = main_turn(&mut store, &room)?;
+    let default_task = store.enqueue_task(
+        &room,
+        &default_turn,
+        &alpha,
+        "Start work",
+        None,
+        TaskCaller::User,
+    )?;
+    let first = store.begin_task(&room, &default_task, None)?;
+    let unsupported = WorkerAction::Delegate {
+        task_id: default_task.clone(),
+        assistant: "@Beta".into(),
+        request: "Check".into(),
+        model: Some("unrequested-model".into()),
+    };
+    assert!(
+        store
+            .apply_worker_action(&room, &first.run_id, &unsupported)
+            .is_err()
+    );
+    let child = delegated_id(store.apply_worker_action(
+        &room,
+        &first.run_id,
+        &delegate_action(&default_task, "@Beta", "Check"),
+    )?);
+    assert_eq!(
+        store.conversations[0]
+            .task(&child)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("beta-default")
+    );
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+
+    let scoped_turn = main_turn(&mut store, &room)?;
+    let turn = store.conversations[0].turn_mut(&scoped_turn).unwrap();
+    turn.prompt = "Use alternate-model for a separate second check.".into();
+    turn.model = Some("turn-model".into());
+    let task = store.enqueue_task(
+        &room,
+        &scoped_turn,
+        &alpha,
+        "Check the first issue",
+        Some("turn-model"),
+        TaskCaller::User,
+    )?;
+    let invocation = store.begin_task(&room, &task, None)?;
+    let input = String::from_utf8(invocation.native.unwrap().input)?;
+    assert!(
+        input.contains("original user request")
+            && input.contains("Use alternate-model for a separate second check.")
+    );
+    let child = delegated_id(store.apply_worker_action(
+        &room,
+        &invocation.run_id,
+        &delegate_action(&task, "@Beta", "First check"),
+    )?);
+    assert_eq!(
+        store.conversations[0]
+            .task(&child)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("turn-model")
+    );
+
+    let explicit = WorkerAction::Delegate {
+        task_id: task.clone(),
+        assistant: "@Beta".into(),
+        request: "Separate second check".into(),
+        model: Some("alternate-model".into()),
+    };
+    let child = delegated_id(store.apply_worker_action(&room, &invocation.run_id, &explicit)?);
+    assert_eq!(
+        store.conversations[0]
+            .task(&child)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("alternate-model")
+    );
+    Ok(())
+}
+
+#[test]
+fn actions_are_only_extracted_from_native_assistant_reply_blocks() -> Result<()> {
+    let id = Uuid::new_v4().to_string();
+    let action = format!(
+        "CAPTERM_ACTION {{\"type\":\"progress\",\"task_id\":\"{id}\",\"status\":\"working\",\"message\":\"test progress\"}}"
+    );
+    let event = |message: serde_json::Value| message.to_string() + "\n";
+    let mut parser = BotOutputParser::new(BotCli::Pi);
+    let mut output = AgentOutput::default();
+    let tool = event(
+        serde_json::json!({"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":action}]}}),
+    );
+    let quoted = event(
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("```text\n{action}\n```")}]}}),
+    );
+    parser.stdout_to(&mut output, tool.as_bytes());
+    parser.stdout_to(&mut output, quoted.as_bytes());
+    parser.stderr_to(&mut output, action.as_bytes());
+    assert!(parser.take_actions().is_empty());
+
+    let assistant = event(
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("Visible reply\n{action}")}]}}),
+    );
+    let assistant = assistant.trim_end().as_bytes();
+    parser.stdout_to(&mut output, &assistant[..22]);
+    parser.stdout_to(&mut output, &assistant[22..]);
+    assert!(parser.take_actions().is_empty());
+    parser.finish_to(&mut output);
+    assert_eq!(
+        parser.take_actions(),
+        [WorkerAction::parse_line(&action)?.unwrap()]
+    );
+    assert_eq!(output.text.matches("CAPTERM_ACTION").count(), 1);
+    assert!(output.text.ends_with("Visible reply"));
+    assert!(WorkerAction::parse_line(&format!("{action} trailing data")).is_err());
+
+    let mut custom = BotOutputParser::new(BotCli::Custom);
+    let mut custom_output = AgentOutput::default();
+    custom.stdout_to(&mut custom_output, action.as_bytes());
+    custom.finish_to(&mut custom_output);
+    assert!(custom.take_actions().is_empty());
+    assert_eq!(custom_output.text, action);
+    Ok(())
+}

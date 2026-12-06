@@ -264,8 +264,89 @@ impl Connection {
         }))
     }
 
-    async fn atomic_rename_channel(&self) -> Result<AtomicRenameChannel> {
-        let channel = AtomicRenameChannel(RawSftpSession::new(
+    pub(crate) async fn bot_folder_page(
+        &self,
+        directory: &str,
+        offset: usize,
+    ) -> Result<crate::folder_picker::FolderListing> {
+        use crate::folder_picker::{FolderListing, PAGE_SIZE};
+        let channel = RawFileChannel(RawSftpSession::new(
+            self.sftp_channel().await?.into_stream(),
+        ));
+        let raw = &channel.0;
+        raw.init().await?;
+        let directory = match directory {
+            "" | "~" => ".",
+            other => other.strip_prefix("~/").unwrap_or(other),
+        };
+        let path = raw
+            .realpath(directory)
+            .await?
+            .files
+            .into_iter()
+            .next()
+            .context("SFTP 没有返回目录路径")?
+            .filename;
+        let handle = raw.opendir(&path).await?.handle;
+        let mut folders = Vec::new();
+        let mut found = 0;
+        let mut truncated = false;
+        'pages: loop {
+            let batch = match raw.readdir(&handle).await {
+                Ok(batch) => batch,
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => break,
+                Err(error) => return Err(error.into()),
+            };
+            if batch.files.is_empty() {
+                break;
+            }
+            for file in batch.files {
+                if !valid_remote_name(&file.filename) || file.filename.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                let child = join_remote(&path, &file.filename);
+                let kind = file.attrs.file_type();
+                if !(kind.is_dir()
+                    || kind.is_symlink()
+                        && raw
+                            .stat(&child)
+                            .await
+                            .is_ok_and(|attrs| attrs.attrs.file_type().is_dir()))
+                {
+                    continue;
+                }
+                if found >= offset {
+                    if folders.len() == PAGE_SIZE {
+                        truncated = true;
+                        break 'pages;
+                    }
+                    folders.push((file.filename, child));
+                }
+                found += 1;
+            }
+        }
+        raw.close(handle).await?;
+        folders.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let parent = path.trim_end_matches('/').rsplit_once('/').map(|(p, _)| {
+            if p.is_empty() {
+                "/".to_owned()
+            } else {
+                p.to_owned()
+            }
+        });
+        Ok(FolderListing {
+            path,
+            parent,
+            folders,
+            offset,
+            truncated,
+            selectable: true,
+        })
+    }
+
+    async fn atomic_rename_channel(&self) -> Result<RawFileChannel> {
+        let channel = RawFileChannel(RawSftpSession::new(
             self.sftp_channel().await?.into_stream(),
         ));
         let version = channel.0.init().await?;
@@ -505,9 +586,9 @@ impl Connection {
     }
 }
 
-struct AtomicRenameChannel(RawSftpSession);
+struct RawFileChannel(RawSftpSession);
 
-impl Drop for AtomicRenameChannel {
+impl Drop for RawFileChannel {
     fn drop(&mut self) {
         let _ = self.0.close_session();
     }

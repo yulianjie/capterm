@@ -281,6 +281,28 @@ impl Workbench {
     }
 
     fn shortcut(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.bot_mode {
+            match self.settings.shortcuts.action(key) {
+                Some(ShortcutAction::ToggleTheme) => self.toggle_theme(window, cx),
+                Some(ShortcutAction::OpenSettings) => self.settings_dialog(window, cx),
+                Some(ShortcutAction::FocusSender) => self.focus_bot_composer(window, cx),
+                Some(ShortcutAction::Palette) => self.picker(
+                    "Bot 命令",
+                    "搜索命令",
+                    vec![
+                        Choice::new("切换到终端", "", IconName::Terminal, |v, w, c| {
+                            v.set_bot_mode(false, w, c)
+                        }),
+                        Choice::new("设置", "", IconName::Settings, Workbench::settings_dialog),
+                    ],
+                    false,
+                    window,
+                    cx,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
         if let Some(action) = self.settings.shortcuts.action(key) {
             use ShortcutAction::*;
             match action {
@@ -402,6 +424,12 @@ impl Workbench {
             })
             .collect::<Vec<_>>();
         items.extend([
+            Choice::new(
+                "切换到 Bot 模式",
+                "远程 Agent 工作台",
+                IconName::Terminal,
+                |v, w, c| v.set_bot_mode(true, w, c),
+            ),
             Choice::new(
                 "新建会话",
                 self.settings.shortcuts.label(ShortcutAction::NewSession),

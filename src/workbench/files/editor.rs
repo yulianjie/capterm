@@ -147,9 +147,11 @@ impl Workbench {
         self.active_file_editor = Some(id);
         self.active = self.tab(editor.terminal).map(|tab| tab.id);
         self.set_monitored_tab(self.active);
-        editor
-            .visible_state()
-            .update(cx, |state, cx| state.focus(window, cx));
+        if !self.bot_mode {
+            editor
+                .visible_state()
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
     }
 
