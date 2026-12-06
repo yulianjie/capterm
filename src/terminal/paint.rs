@@ -254,6 +254,64 @@ struct RulerFrame {
     marks: Vec<(f32, u32, bool)>,
 }
 
+#[cfg(test)]
+impl Frame {
+    /// Everything the frame paints, as text, so that two frames can be compared.
+    pub(super) fn snapshot(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{:?} overflow {}",
+            self.line_map, self.timeline_overflow
+        );
+        let _ = writeln!(out, "cursor {:?} preedit {:?}", self.cursor, self.preedit);
+        for row in &self.rows {
+            let decoration = match &row.decoration {
+                Decoration::None => "none".to_owned(),
+                Decoration::System(text) => format!("system {text:?}"),
+                Decoration::Gap(text) => format!("gap {text:?}"),
+                Decoration::Live => "live".to_owned(),
+                Decoration::Command {
+                    collapsed,
+                    summary,
+                    color,
+                } => {
+                    format!("command {collapsed} {summary:?} {color:x}")
+                }
+                Decoration::Output { end } => format!("output {end}"),
+            };
+            let _ = write!(out, "{:?} {:?} {decoration}", row.number, row.stamp);
+            for run in &row.runs {
+                let _ = write!(
+                    out,
+                    " [{} {} {:?} {:x} {:x} {:?} {:x} {}]",
+                    run.column,
+                    run.columns,
+                    run.text,
+                    run.style.fg,
+                    run.style.bg,
+                    run.style.flags,
+                    run.style.underline,
+                    run.ascii
+                );
+            }
+            out.push('\n');
+        }
+        if let Some(ruler) = &self.ruler {
+            let _ = writeln!(
+                out,
+                "ruler {:?} {:?}",
+                ruler
+                    .scrollbar
+                    .map(|bar| (bar.top, bar.height, bar.travel, bar.max_offset)),
+                ruler.marks
+            );
+        }
+        out
+    }
+}
+
 struct LineInks {
     first: Line,
     last: Line,

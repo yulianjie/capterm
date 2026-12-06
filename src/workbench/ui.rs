@@ -104,12 +104,21 @@ pub(super) fn install_theme(cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.dark_theme = dark;
     theme.light_theme = light;
-    // DirectWrite copies fonts registered from memory. Reuse matching Windows
+    // Fonts registered from memory are referenced in place (see `add_fonts` in the DirectWrite
+    // text system), but registering still makes DirectWrite parse them. Reuse matching Windows
     // system fonts and register the bundled copies only as fallbacks.
     let installed_fonts = if cfg!(windows) {
         cx.text_system().all_font_names()
     } else {
         Vec::new()
+    };
+    // Diagnostics (memstat builds only): pretend the machine has neither bundled family installed so
+    // the register-from-memory path can be measured on a developer machine that has both.
+    #[cfg(feature = "memstat")]
+    let installed_fonts = if std::env::var_os("CAPTERM_FORCE_BUNDLED_FONTS").is_some() {
+        Vec::new()
+    } else {
+        installed_fonts
     };
     for (family, font) in [
         (

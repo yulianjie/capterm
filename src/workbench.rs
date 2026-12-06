@@ -4,6 +4,7 @@ mod files;
 mod monitor;
 mod sender;
 mod sessions;
+mod trim;
 mod ui;
 mod vnc_viewer;
 
@@ -365,6 +366,7 @@ struct Workbench {
     tests: HashMap<u64, ConnectionTest>,
     recent_tests: VecDeque<(String, Vec<HopProgress>)>,
     window_active: bool,
+    trim: trim::Trimmer,
     monitored_operation: watch::Sender<Option<u64>>,
     monitor_interval: Arc<AtomicU64>,
     file_editors: Vec<files::FileEditor>,
@@ -405,9 +407,13 @@ impl Workbench {
                 cx.notify();
             }
         });
-        let activation = cx.observe_window_activation(window, |this, window, _| {
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             this.set_monitored_tab(this.active);
+            this.trim_window_changed(window, cx);
+        });
+        let visibility = cx.observe_window_visibility(window, |this, _, window, cx| {
+            this.trim_window_changed(window, cx);
         });
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.theme == ThemePreference::System {
@@ -460,17 +466,25 @@ impl Workbench {
             tests: HashMap::new(),
             recent_tests: VecDeque::new(),
             window_active: window.is_window_active(),
+            trim: trim::Trimmer::new(window),
             monitored_operation: watch::Sender::new(None),
             monitor_interval,
             file_editors: Vec::new(),
             active_file_editor: None,
             file_editor_to_activate: None,
             _pump: pump,
-            _subscriptions: vec![filter_subscription, activation, appearance, keys],
+            _subscriptions: vec![
+                filter_subscription,
+                activation,
+                visibility,
+                appearance,
+                keys,
+            ],
             runtime,
         };
         this.start_linked_config_sync(window, cx);
         this.restore_on_open(window, cx);
+        this.trim_schedule(cx);
         this
     }
 
@@ -1696,6 +1710,7 @@ impl Workbench {
                 }
             }
             Event::ShellOutput(operation_id, bytes, _budget) => {
+                self.trim_terminal_output(cx);
                 if let Some(terminal) = self.tab_for_operation(operation_id).and_then(Tab::terminal)
                 {
                     terminal.update(cx, |terminal, cx| terminal.feed(&bytes, cx));

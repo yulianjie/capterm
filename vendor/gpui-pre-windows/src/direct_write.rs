@@ -1,3 +1,6 @@
+// CapTerm modification: fonts registered from memory are referenced instead of copied, and the
+// color-glyph (emoji) pipeline is created by the first color glyph.
+
 use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
@@ -61,9 +64,20 @@ impl Drop for DirectWriteComponents {
     }
 }
 
+/// Owns the bytes of a font registered through the in-memory loader, so that DirectWrite can
+/// reference them instead of copying them. The loader holds a COM reference to this object until
+/// the font file is gone.
+#[implement]
+struct FontDataOwner(#[allow(dead_code)] Cow<'static, [u8]>);
+
 struct GPUState {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
+    /// Created by the first color glyph; text without color glyphs never needs them.
+    emoji: std::sync::OnceLock<EmojiPipeline>,
+}
+
+struct EmojiPipeline {
     sampler: Option<ID3D11SamplerState>,
     blend_state: ID3D11BlendState,
     vertex_shader: ID3D11VertexShader,
@@ -84,9 +98,25 @@ struct DirectWriteState {
 
 impl GPUState {
     fn new(directx_devices: &DirectXDevices) -> Result<Self> {
-        let device = directx_devices.device.clone();
-        let device_context = directx_devices.device_context.clone();
+        Ok(Self {
+            device: directx_devices.device.clone(),
+            device_context: directx_devices.device_context.clone(),
+            emoji: std::sync::OnceLock::new(),
+        })
+    }
 
+    /// The color glyph pipeline, created on first use.
+    fn emoji(&self) -> Result<&EmojiPipeline> {
+        if let Some(pipeline) = self.emoji.get() {
+            return Ok(pipeline);
+        }
+        let pipeline = EmojiPipeline::new(&self.device)?;
+        Ok(self.emoji.get_or_init(|| pipeline))
+    }
+}
+
+impl EmojiPipeline {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let blend_state = {
             let mut blend_state = None;
             let desc = D3D11_BLEND_DESC {
@@ -155,8 +185,6 @@ impl GPUState {
         };
 
         Ok(Self {
-            device,
-            device_context,
             sampler,
             blend_state,
             vertex_shader,
@@ -364,29 +392,23 @@ impl DirectWriteState {
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
         for font_data in fonts {
-            match font_data {
-                Cow::Borrowed(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
-                        .CreateInMemoryFontFileReference(
-                            &components.factory,
-                            data.as_ptr().cast(),
-                            data.len() as _,
-                            None,
-                        )?;
-                    components.builder.AddFontFile(&font_file)?;
-                },
-                Cow::Owned(data) => unsafe {
-                    let font_file = components
-                        .in_memory_loader
-                        .CreateInMemoryFontFileReference(
-                            &components.factory,
-                            data.as_ptr().cast(),
-                            data.len() as _,
-                            None,
-                        )?;
-                    components.builder.AddFontFile(&font_file)?;
-                },
+            // CapTerm modification: DirectWrite copies the font data when no owner object is
+            // passed, which doubles every registered font in private memory (the two bundled CJK
+            // fonts are ~38 MB). With an owner it references the caller's memory and keeps the
+            // owner alive for as long as the font file exists. The pointer is taken before the
+            // data moves into the owner; moving a `Cow` does not move the bytes it points at.
+            let (data, length) = (font_data.as_ptr(), font_data.len());
+            let owner: IUnknown = FontDataOwner(font_data).into();
+            unsafe {
+                let font_file = components
+                    .in_memory_loader
+                    .CreateInMemoryFontFileReference(
+                        &components.factory,
+                        data.cast(),
+                        length as _,
+                        &owner,
+                    )?;
+                components.builder.AddFontFile(&font_file)?;
             }
         }
         let set = unsafe { components.builder.CreateFontSet()? };
@@ -1183,10 +1205,11 @@ impl DirectWriteState {
             texture.unwrap()
         };
 
+        let emoji = gpu_state.emoji()?;
         let device_context = &gpu_state.device_context;
         unsafe { device_context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) };
-        unsafe { device_context.VSSetShader(&gpu_state.vertex_shader, None) };
-        unsafe { device_context.PSSetShader(&gpu_state.pixel_shader, None) };
+        unsafe { device_context.VSSetShader(&emoji.vertex_shader, None) };
+        unsafe { device_context.PSSetShader(&emoji.pixel_shader, None) };
         unsafe {
             device_context.VSSetConstantBuffers(0, Some(std::slice::from_ref(&params_buffer)))
         };
@@ -1201,8 +1224,8 @@ impl DirectWriteState {
                 device_context.ClearRenderTargetView(render_target_view, &[0.0, 0.0, 0.0, 0.0]);
             }
         }
-        unsafe { device_context.PSSetSamplers(0, Some(std::slice::from_ref(&gpu_state.sampler))) };
-        unsafe { device_context.OMSetBlendState(&gpu_state.blend_state, None, 0xffffffff) };
+        unsafe { device_context.PSSetSamplers(0, Some(std::slice::from_ref(&emoji.sampler))) };
+        unsafe { device_context.OMSetBlendState(&emoji.blend_state, None, 0xffffffff) };
 
         let crate::FontInfo {
             gamma_ratios,
@@ -2042,7 +2065,7 @@ mod tests {
         DevicePixels, Font, FontWeight, PlatformTextSystem, RenderGlyphParams, Rgba, TextRun,
         TextSystem, WindowTextSystem, bounds, point, px, size,
     };
-    use std::{ffi::c_void, sync::Arc};
+    use std::{borrow::Cow, ffi::c_void, sync::Arc};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
         D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV,
@@ -2154,6 +2177,43 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fonts_registered_from_memory_stay_usable() -> Result<()> {
+        // DirectWrite references the registered bytes instead of copying them, so the owner
+        // object passed to the in-memory loader has to keep an owned buffer alive.
+        let windows_dir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let path = std::path::Path::new(&windows_dir)
+            .join("Fonts")
+            .join("consola.ttf");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(());
+        };
+
+        let text_system = DirectWriteTextSystem::new(None)?;
+        let count_consolas = |text_system: &DirectWriteTextSystem| {
+            text_system
+                .all_font_names()
+                .iter()
+                .filter(|name| name.as_str() == "Consolas")
+                .count()
+        };
+        let before = count_consolas(&text_system);
+        text_system.add_fonts(vec![Cow::Owned(bytes)])?;
+        assert_eq!(count_consolas(&text_system), before + 1);
+
+        let font = Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        };
+        let font_id = text_system.font_id(&font)?;
+        let glyph = text_system
+            .glyph_for_char(font_id, 'A')
+            .expect("Consolas has a glyph for 'A'");
+        let bounds = text_system.typographic_bounds(font_id, glyph)?;
+        assert!(bounds.size.width > 0.0 && bounds.size.height > 0.0);
         Ok(())
     }
 

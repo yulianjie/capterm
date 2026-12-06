@@ -52,3 +52,5 @@ where
 
 #[cfg(windows)]
 mod windows_drag;
+
+pub mod working_set;

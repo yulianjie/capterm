@@ -1,3 +1,5 @@
+// CapTerm modification: the first atlas page of each kind is 256 KiB instead of 1024x1024.
+
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
@@ -161,17 +163,14 @@ impl DirectXAtlasTextures {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> Option<&mut DirectXAtlasTexture> {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(1024),
-            height: DevicePixels(1024),
-        };
+        let default_atlas_size = default_page_size(kind);
         // Max texture size for DirectX. See:
         // https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-resources-limits
         const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = min_size.min(&MAX_ATLAS_SIZE).max(&default_atlas_size);
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -328,6 +327,28 @@ impl DirectXAtlasTexture {
     }
 }
 
+/// Size of the smallest texture created for `kind`.
+///
+/// CapTerm modification: upstream starts every kind at 1024x1024, which is 1 MiB of R8 or 4 MiB of
+/// 4-byte pixels per page. The GPU driver backs textures with CPU-visible write-combined memory
+/// that stays resident once a page has been written, so an almost empty window held 12.4 MiB in
+/// three pages (the title-bar logo alone forced a 4 MiB polychrome page). Every first page is
+/// 256 KiB instead: 512x512 for R8 and 256x256 for 4-byte pixels. Measured on an Intel Arc iGPU,
+/// pages of 64 KiB (256x256 R8) were worse: the driver grew its write-combined pool by another
+/// ~2.5 MiB for each, while 256 KiB pages were carved from the pool it already had. Content that
+/// does not fit adds more pages of the same size, and a tile larger than the page still gets a
+/// page of its own size.
+fn default_page_size(kind: AtlasTextureKind) -> Size<DevicePixels> {
+    let edge = match kind {
+        AtlasTextureKind::Monochrome => 512,
+        AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => 256,
+    };
+    Size {
+        width: DevicePixels(edge),
+        height: DevicePixels(edge),
+    }
+}
+
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
     etagere::Size::new(size.width.into(), size.height.into())
 }
@@ -342,7 +363,7 @@ fn etagere_point_to_device(value: etagere::Point) -> Point<DevicePixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ImageId, RenderImageParams};
+    use gpui::{FontId, GlyphId, ImageId, RenderGlyphParams, RenderImageParams, point, px};
     use std::borrow::Cow;
     use windows::Win32::{
         Foundation::HMODULE,
@@ -395,13 +416,14 @@ mod tests {
             return;
         };
 
+        // Both fit in the first (256x256) polychrome page.
         let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
+            width: DevicePixels(32),
+            height: DevicePixels(32),
         };
         let big = Size {
-            width: DevicePixels(700),
-            height: DevicePixels(700),
+            width: DevicePixels(160),
+            height: DevicePixels(160),
         };
 
         let keeper_key = make_image_key(1);
@@ -416,5 +438,73 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    fn make_glyph_key(glyph_id: u32, subpixel_rendering: bool, is_emoji: bool) -> AtlasKey {
+        AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(glyph_id),
+            font_size: px(14.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji,
+            subpixel_rendering,
+            dilation: 0,
+        })
+    }
+
+    fn texture_dimensions(atlas: &DirectXAtlas, tile: &AtlasTile) -> (u32, u32) {
+        let lock = atlas.0.lock();
+        let texture = lock
+            .backend
+            .texture(tile.texture_id)
+            .expect("the tile's texture exists");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.texture.GetDesc(&mut desc) };
+        (desc.Width, desc.Height)
+    }
+
+    fn square(edge: i32) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(edge),
+            height: DevicePixels(edge),
+        }
+    }
+
+    #[test]
+    fn first_page_of_each_kind_is_256_kib() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let mono = insert_tile(&atlas, make_glyph_key(1, false, false), square(12));
+        let subpixel = insert_tile(&atlas, make_glyph_key(2, true, false), square(12));
+        let polychrome = insert_tile(&atlas, make_image_key(1), square(12));
+        // R8 pages hold 1 byte per pixel, the others 4.
+        assert_eq!(texture_dimensions(&atlas, &mono), (512, 512));
+        assert_eq!(texture_dimensions(&atlas, &subpixel), (256, 256));
+        assert_eq!(texture_dimensions(&atlas, &polychrome), (256, 256));
+    }
+
+    #[test]
+    fn full_pages_add_more_pages_and_large_tiles_get_their_own() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let first = insert_tile(&atlas, make_image_key(1), square(200));
+        let second = insert_tile(&atlas, make_image_key(2), square(200));
+        assert_ne!(first.texture_id, second.texture_id);
+        assert_eq!(texture_dimensions(&atlas, &first), (256, 256));
+        assert_eq!(texture_dimensions(&atlas, &second), (256, 256));
+
+        // A tile larger than the default page is not squeezed into one.
+        let wide = insert_tile(
+            &atlas,
+            make_image_key(3),
+            Size {
+                width: DevicePixels(700),
+                height: DevicePixels(300),
+            },
+        );
+        assert_eq!(texture_dimensions(&atlas, &wide), (700, 300));
     }
 }

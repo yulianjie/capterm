@@ -106,6 +106,17 @@ impl CommandBlock {
 }
 
 impl Timeline {
+    /// (stamped rows, row capacity, numbered lines, line capacity), for memory accounting.
+    #[cfg(test)]
+    pub(super) fn sizes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.rows.len(),
+            self.rows.capacity(),
+            self.logical_times.len(),
+            self.logical_times.capacity(),
+        )
+    }
+
     pub(super) fn latest_prompt(&self) -> Option<u64> {
         self.commands.last_key_value().map(|(&number, _)| number)
     }
@@ -281,16 +292,21 @@ impl Timeline {
     pub(super) fn resized(&mut self, grid: &Grid<Cell>, logical: Vec<Option<Stamp>>) {
         let mut groups = Vec::new();
         let mut start = grid.topmost_line();
-        let mut last_used = grid.cursor.point.line;
         for line in (grid.topmost_line().0..grid.screen_lines() as i32).map(Line) {
-            if grid[line][..].iter().any(has_text) {
-                last_used = last_used.max(line);
-            }
             if !wraps(grid, line) {
                 groups.push((start, line));
                 start = line + 1;
             }
         }
+        // The last row with text is the one that counts, so look for it from the bottom instead
+        // of reading all of the history.
+        let last_text = (grid.topmost_line().0..grid.screen_lines() as i32)
+            .rev()
+            .map(Line)
+            .find(|&line| grid.with_row(line, |row| row[..].iter().any(has_text)));
+        let last_used = last_text.map_or(grid.cursor.point.line, |line| {
+            line.max(grid.cursor.point.line)
+        });
         // Preserve chronological metadata through terminal reflow. Empty screen
         // rows below the cursor are spare capacity and are never numbered.
         let meaningful = groups.partition_point(|(start, _)| *start <= last_used);
@@ -312,7 +328,16 @@ impl Timeline {
                 }
             }
         }
+        self.shrink_maps();
         self.update_history_anchor(grid);
+    }
+
+    /// The maps keep the capacity of their largest size, which would stay allocated for as long
+    /// as the history is large.
+    fn shrink_maps(&mut self) {
+        self.rows.shrink_to(self.rows.len() + self.rows.len() / 4);
+        self.logical_times
+            .shrink_to(self.logical_times.len() + self.logical_times.len() / 4);
     }
 
     pub(super) fn formatted_log(&self, grid: &Grid<Cell>, format: TimestampFormat) -> String {
@@ -615,6 +640,7 @@ impl Timeline {
         self.commands
             .retain(|number, block| block.last_line.unwrap_or(*number) >= oldest);
         self.systems.retain(|number, _| *number >= oldest);
+        self.shrink_maps();
     }
 }
 
@@ -673,8 +699,9 @@ pub(super) fn is_powershell_prompt(text: &str) -> bool {
 }
 
 pub(super) fn row_key(grid: &Grid<Cell>, line: Line) -> usize {
-    // Alacritty moves owned row buffers when scrolling. The address is only a key.
-    (&grid[line][Column(0)] as *const Cell).addr()
+    // Rows keep their identity while they scroll, are recycled or are stored compactly. Reading
+    // it does not unpack a compact row.
+    grid.row_id(line) as usize
 }
 
 pub(super) fn row_text(grid: &Grid<Cell>, line: Line) -> String {
@@ -685,26 +712,25 @@ pub(super) fn row_text(grid: &Grid<Cell>, line: Line) -> String {
 
 fn append_row_text(result: &mut String, grid: &Grid<Cell>, line: Line) {
     let start = result.len();
-    let row = &grid[line];
-    for cell in &row[..row.line_length()] {
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            continue;
+    grid.with_row(line, |row| {
+        for cell in &row[..row.line_length()] {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            result.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                result.extend(extra);
+            }
         }
-        result.push(cell.c);
-        if let Some(extra) = cell.zerowidth() {
-            result.extend(extra);
-        }
-    }
+    });
     result.truncate(start + result[start..].trim_end().len());
 }
 
 pub(super) fn wraps(grid: &Grid<Cell>, line: Line) -> bool {
-    grid[line][grid.last_column()]
-        .flags
-        .contains(Flags::WRAPLINE)
+    grid.row_wraps(line)
 }
 
 fn has_text(cell: &Cell) -> bool {
@@ -717,18 +743,20 @@ fn has_text(cell: &Cell) -> bool {
 fn row_text_hash(grid: &Grid<Cell>, line: Line) -> Option<NonZeroU64> {
     let mut hash = DefaultHasher::new();
     let mut has_content = false;
-    for (column, cell) in grid[line][..].iter().enumerate() {
-        if has_text(cell) {
-            let extra = cell.zerowidth();
-            hash.write_u64(
-                (column as u64) << 32 | u64::from(cell.c) << 1 | u64::from(extra.is_some()),
-            );
-            if let Some(chars) = extra {
-                chars.hash(&mut hash);
+    grid.with_row(line, |row| {
+        for (column, cell) in row[..].iter().enumerate() {
+            if has_text(cell) {
+                let extra = cell.zerowidth();
+                hash.write_u64(
+                    (column as u64) << 32 | u64::from(cell.c) << 1 | u64::from(extra.is_some()),
+                );
+                if let Some(chars) = extra {
+                    chars.hash(&mut hash);
+                }
+                has_content = true;
             }
-            has_content = true;
         }
-    }
+    });
     has_content.then(|| NonZeroU64::new(hash.finish().max(1)).unwrap())
 }
 

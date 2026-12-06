@@ -1,4 +1,5 @@
-// CapTerm modification: allocate and release path intermediates on demand.
+// CapTerm modification: allocate and release path intermediates on demand, and create each
+// render pipeline when the first batch needs it.
 
 use std::{
     slice,
@@ -176,15 +177,19 @@ fn unbind_path_texture(context: &ID3D11DeviceContext) {
     }
 }
 
+// Creating a shader hands it to the GPU driver, which keeps native memory (and, on a cold shader
+// cache, runs its compiler) for every shader whether or not the pipeline is ever drawn. Shadows,
+// paths and images are rare in a terminal window, so pipelines are created on first use.
+#[derive(Default)]
 struct DirectXRenderPipelines {
-    shadow_pipeline: PipelineState<Shadow>,
-    quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
-    path_sprite_pipeline: PipelineState<PathSprite>,
-    underline_pipeline: PipelineState<Underline>,
-    mono_sprites: PipelineState<MonochromeSprite>,
-    subpixel_sprites: PipelineState<SubpixelSprite>,
-    poly_sprites: PipelineState<PolychromeSprite>,
+    shadow_pipeline: Option<PipelineState<Shadow>>,
+    quad_pipeline: Option<PipelineState<Quad>>,
+    path_rasterization_pipeline: Option<PipelineState<PathRasterizationSprite>>,
+    path_sprite_pipeline: Option<PipelineState<PathSprite>>,
+    underline_pipeline: Option<PipelineState<Underline>>,
+    mono_sprites: Option<PipelineState<MonochromeSprite>>,
+    subpixel_sprites: Option<PipelineState<SubpixelSprite>>,
+    poly_sprites: Option<PipelineState<PolychromeSprite>>,
 }
 
 struct DirectXGlobalElements {
@@ -651,7 +656,7 @@ impl DirectXRenderer {
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {
-            self.pipelines.shadow_pipeline.update_buffer(
+            self.pipelines.shadow(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.shadows,
@@ -659,7 +664,7 @@ impl DirectXRenderer {
         }
 
         if !scene.quads.is_empty() {
-            self.pipelines.quad_pipeline.update_buffer(
+            self.pipelines.quad(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.quads,
@@ -667,7 +672,7 @@ impl DirectXRenderer {
         }
 
         if !scene.underlines.is_empty() {
-            self.pipelines.underline_pipeline.update_buffer(
+            self.pipelines.underline(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.underlines,
@@ -675,7 +680,7 @@ impl DirectXRenderer {
         }
 
         if !scene.monochrome_sprites.is_empty() {
-            self.pipelines.mono_sprites.update_buffer(
+            self.pipelines.mono(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.monochrome_sprites,
@@ -683,7 +688,7 @@ impl DirectXRenderer {
         }
 
         if !scene.subpixel_sprites.is_empty() {
-            self.pipelines.subpixel_sprites.update_buffer(
+            self.pipelines.subpixel(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.subpixel_sprites,
@@ -691,7 +696,7 @@ impl DirectXRenderer {
         }
 
         if !scene.polychrome_sprites.is_empty() {
-            self.pipelines.poly_sprites.update_buffer(
+            self.pipelines.poly(&devices.device)?.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &scene.polychrome_sprites,
@@ -706,7 +711,7 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.shadow_pipeline.draw_range(
+        self.pipelines.shadow(&devices.device)?.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -722,7 +727,7 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.quad_pipeline.draw_range(
+        self.pipelines.quad(&devices.device)?.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -781,11 +786,8 @@ impl DirectXRenderer {
             }));
         }
 
-        self.pipelines.path_rasterization_pipeline.update_buffer(
-            &devices.device,
-            &devices.device_context,
-            &vertices,
-        )?;
+        let path_rasterization = self.pipelines.path_rasterization(&devices.device)?;
+        path_rasterization.update_buffer(&devices.device, &devices.device_context, &vertices)?;
 
         // Clear intermediate MSAA texture
         unsafe {
@@ -814,7 +816,7 @@ impl DirectXRenderer {
                 .OMSetRenderTargets(Some(slice::from_ref(&path.msaa_view)), None);
         }
 
-        let draw_result = self.pipelines.path_rasterization_pipeline.draw(
+        let draw_result = path_rasterization.draw(
             &devices.device_context,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             vertices.len() as u32,
@@ -875,14 +877,11 @@ impl DirectXRenderer {
             .path_intermediates
             .as_ref()
             .context("path intermediates missing")?;
-        self.pipelines.path_sprite_pipeline.update_buffer(
-            &devices.device,
-            &devices.device_context,
-            &sprites,
-        )?;
+        let path_sprite = self.pipelines.path_sprite(&devices.device)?;
+        path_sprite.update_buffer(&devices.device, &devices.device_context, &sprites)?;
 
         // Draw the sprites with the path texture
-        let draw_result = self.pipelines.path_sprite_pipeline.draw_with_texture(
+        let draw_result = path_sprite.draw_with_texture(
             &devices.device_context,
             slice::from_ref(&path.srv),
             slice::from_ref(&self.globals.sampler),
@@ -897,7 +896,7 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.underline_pipeline.draw_range(
+        self.pipelines.underline(&devices.device)?.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -921,17 +920,19 @@ impl DirectXRenderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .mono(&devices.device)?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_subpixel_sprites(
@@ -947,17 +948,19 @@ impl DirectXRenderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .subpixel(&devices.device)?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_polychrome_sprites(
@@ -973,17 +976,19 @@ impl DirectXRenderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
+        self.pipelines
+            .poly(&devices.device)?
+            .draw_range_with_texture(
+                &devices.device_context,
+                &texture_view,
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                start as u32,
+                len as u32,
+            )
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
@@ -1092,75 +1097,118 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let shadow_pipeline = PipelineState::new(
-            device,
-            "shadow_pipeline",
-            ShaderModule::Shadow,
-            4,
-            create_blend_state(device)?,
-        )?;
-        let quad_pipeline = PipelineState::new(
-            device,
-            "quad_pipeline",
-            ShaderModule::Quad,
-            64,
-            create_blend_state(device)?,
-        )?;
-        let path_rasterization_pipeline = PipelineState::new(
-            device,
-            "path_rasterization_pipeline",
-            ShaderModule::PathRasterization,
-            32,
-            create_blend_state_for_path_rasterization(device)?,
-        )?;
-        let path_sprite_pipeline = PipelineState::new(
-            device,
-            "path_sprite_pipeline",
-            ShaderModule::PathSprite,
-            4,
-            create_blend_state_for_path_sprite(device)?,
-        )?;
-        let underline_pipeline = PipelineState::new(
-            device,
-            "underline_pipeline",
-            ShaderModule::Underline,
-            4,
-            create_blend_state(device)?,
-        )?;
-        let mono_sprites = PipelineState::new(
-            device,
-            "monochrome_sprite_pipeline",
-            ShaderModule::MonochromeSprite,
-            512,
-            create_blend_state(device)?,
-        )?;
-        let subpixel_sprites = PipelineState::new(
-            device,
-            "subpixel_sprite_pipeline",
-            ShaderModule::SubpixelSprite,
-            512,
-            create_blend_state_for_subpixel_rendering(device)?,
-        )?;
-        let poly_sprites = PipelineState::new(
-            device,
-            "polychrome_sprite_pipeline",
-            ShaderModule::PolychromeSprite,
-            16,
-            create_blend_state(device)?,
-        )?;
+    pub fn new(_device: &ID3D11Device) -> Result<Self> {
+        Ok(Self::default())
+    }
 
-        Ok(Self {
-            shadow_pipeline,
-            quad_pipeline,
-            path_rasterization_pipeline,
-            path_sprite_pipeline,
-            underline_pipeline,
-            mono_sprites,
-            subpixel_sprites,
-            poly_sprites,
+    fn shadow(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<Shadow>> {
+        get_or_create(&mut self.shadow_pipeline, || {
+            PipelineState::new(
+                device,
+                "shadow_pipeline",
+                ShaderModule::Shadow,
+                4,
+                create_blend_state(device)?,
+            )
         })
     }
+
+    fn quad(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<Quad>> {
+        get_or_create(&mut self.quad_pipeline, || {
+            PipelineState::new(
+                device,
+                "quad_pipeline",
+                ShaderModule::Quad,
+                64,
+                create_blend_state(device)?,
+            )
+        })
+    }
+
+    fn path_rasterization(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<&mut PipelineState<PathRasterizationSprite>> {
+        get_or_create(&mut self.path_rasterization_pipeline, || {
+            PipelineState::new(
+                device,
+                "path_rasterization_pipeline",
+                ShaderModule::PathRasterization,
+                32,
+                create_blend_state_for_path_rasterization(device)?,
+            )
+        })
+    }
+
+    fn path_sprite(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<PathSprite>> {
+        get_or_create(&mut self.path_sprite_pipeline, || {
+            PipelineState::new(
+                device,
+                "path_sprite_pipeline",
+                ShaderModule::PathSprite,
+                4,
+                create_blend_state_for_path_sprite(device)?,
+            )
+        })
+    }
+
+    fn underline(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<Underline>> {
+        get_or_create(&mut self.underline_pipeline, || {
+            PipelineState::new(
+                device,
+                "underline_pipeline",
+                ShaderModule::Underline,
+                4,
+                create_blend_state(device)?,
+            )
+        })
+    }
+
+    fn mono(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<MonochromeSprite>> {
+        get_or_create(&mut self.mono_sprites, || {
+            PipelineState::new(
+                device,
+                "monochrome_sprite_pipeline",
+                ShaderModule::MonochromeSprite,
+                512,
+                create_blend_state(device)?,
+            )
+        })
+    }
+
+    fn subpixel(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<SubpixelSprite>> {
+        get_or_create(&mut self.subpixel_sprites, || {
+            PipelineState::new(
+                device,
+                "subpixel_sprite_pipeline",
+                ShaderModule::SubpixelSprite,
+                512,
+                create_blend_state_for_subpixel_rendering(device)?,
+            )
+        })
+    }
+
+    fn poly(&mut self, device: &ID3D11Device) -> Result<&mut PipelineState<PolychromeSprite>> {
+        get_or_create(&mut self.poly_sprites, || {
+            PipelineState::new(
+                device,
+                "polychrome_sprite_pipeline",
+                ShaderModule::PolychromeSprite,
+                16,
+                create_blend_state(device)?,
+            )
+        })
+    }
+}
+
+fn get_or_create<T>(
+    slot: &mut Option<PipelineState<T>>,
+    create: impl FnOnce() -> Result<PipelineState<T>>,
+) -> Result<&mut PipelineState<T>> {
+    if slot.is_none() {
+        *slot = Some(create()?);
+    }
+    Ok(slot.as_mut().expect("pipeline was just created"))
 }
 
 impl DirectComposition {
@@ -2219,8 +2267,8 @@ mod dxgi {
 #[cfg(test)]
 mod path_intermediate_tests {
     use super::{
-        PATH_MULTISAMPLE_COUNT, PathIntermediates, PathRegion, path_region_for_bounds,
-        unbind_path_texture,
+        DirectXRenderPipelines, PATH_MULTISAMPLE_COUNT, PathIntermediates, PathRegion,
+        path_region_for_bounds, unbind_path_texture,
     };
     use gpui::{Bounds, Point, ScaledPixels, Size};
     use std::slice;
@@ -2351,6 +2399,34 @@ mod path_intermediate_tests {
         );
         assert!(path.srv.is_some());
         assert!(path.msaa_view.is_some());
+    }
+
+    #[test]
+    fn pipelines_are_created_on_first_use() {
+        let (device, _) = create_device();
+        let mut pipelines = DirectXRenderPipelines::new(&device).unwrap();
+        assert!(pipelines.quad_pipeline.is_none());
+        assert!(pipelines.shadow_pipeline.is_none());
+        assert!(pipelines.mono_sprites.is_none());
+
+        let quad_buffer = pipelines.quad(&device).unwrap().buffer.clone();
+        assert!(pipelines.quad_pipeline.is_some());
+        assert!(pipelines.shadow_pipeline.is_none());
+        assert!(pipelines.mono_sprites.is_none());
+        assert_eq!(
+            pipelines.quad(&device).unwrap().buffer,
+            quad_buffer,
+            "a second request must reuse the pipeline"
+        );
+
+        // Every pipeline can be created on demand.
+        pipelines.shadow(&device).unwrap();
+        pipelines.path_rasterization(&device).unwrap();
+        pipelines.path_sprite(&device).unwrap();
+        pipelines.underline(&device).unwrap();
+        pipelines.mono(&device).unwrap();
+        pipelines.subpixel(&device).unwrap();
+        pipelines.poly(&device).unwrap();
     }
 
     #[test]

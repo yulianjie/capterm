@@ -3,6 +3,8 @@
 mod cell_graphics;
 pub(crate) mod completion;
 pub(crate) mod highlight;
+#[cfg(test)]
+mod history_tests;
 mod input;
 mod nested_telnet;
 mod osc;
@@ -60,6 +62,20 @@ pub use timeline::TimestampFormat;
 gpui_kit::actions!(terminal, [TerminalTab, TerminalBackTab]);
 
 const KEY_CONTEXT: &str = "CapTermTerminal";
+
+/// Scrollback rows (counted from the newest) that stay expanded as plain terminal cells. Older
+/// rows are stored compactly, which takes about a tenth of the memory for ordinary text.
+const HOT_HISTORY_ROWS: usize = 128;
+/// A pass over the history only starts after this many rows scrolled in.
+const COMPACT_BATCH_ROWS: u64 = 64;
+/// Output that keeps scrolling rows into the history is packed at most this often. Rows that are
+/// recycled before the pass would have packed them never cost anything, so a flood of output
+/// runs at full speed, while an idle terminal is compact within a fraction of a second.
+const COMPACT_DELAY: Duration = Duration::from_millis(100);
+/// One pass packs at most this many rows (about a millisecond or two), then yields to the UI.
+const COMPACT_PASS_ROWS: usize = 2048;
+/// Pause between the passes of one large backlog.
+const COMPACT_RETRY: Duration = Duration::from_millis(20);
 
 pub(crate) fn init(cx: &mut App) {
     // GPUI dispatches the root's focus traversal bindings before raw key-down listeners.
@@ -283,6 +299,8 @@ pub struct TerminalView {
     primary_log: Option<Box<str>>,
     redraw: Option<usize>,
     resize_pending: Option<Task<()>>,
+    compact_pending: Option<Task<()>>,
+    compacted_at: u64,
     scanner: Scanner,
     sync_markers: Vec<Marker>,
     search: Search,
@@ -339,8 +357,10 @@ impl TerminalView {
         };
         let size = TerminalSize::default();
         let events = TerminalEvents::default();
+        let mut term = Term::new(config, &size, events.clone());
+        term.set_history_compaction(Some(HOT_HISTORY_ROWS));
         Self {
-            term: Term::new(config, &size, events.clone()),
+            term,
             parser: Processor::new(),
             keyboard: KeyboardProtocol::default(),
             powershell_padding: None,
@@ -359,6 +379,8 @@ impl TerminalView {
             primary_log: None,
             redraw: None,
             resize_pending: None,
+            compact_pending: None,
+            compacted_at: 0,
             scanner: Scanner::default(),
             sync_markers: Vec::new(),
             search: Search::default(),
@@ -610,7 +632,9 @@ impl TerminalView {
         self.output_changed(now, cx);
         // Alacritty allocates scrollback rows in large batches. Once the
         // session has ended, the unused rows will not be needed for output.
-        // This keeps every active history row, including its buffer address.
+        // This keeps every active history row and its identity.
+        self.compact_pending = None;
+        self.compact_history();
         self.term.grid_mut().truncate();
         self.launched_agent = None;
         self.title_agent = None;
@@ -809,7 +833,51 @@ impl TerminalView {
             self.update_prompt(false);
         }
         self.schedule_search(false, cx);
+        self.schedule_compaction(cx);
+        self.term.release_expanded();
         cx.notify();
+    }
+
+    /// Store all the scrollback beyond the hot rows compactly, now.
+    fn compact_history(&mut self) {
+        self.term.compact_history();
+        self.term.release_expanded();
+        self.compacted_at = self.term.history_pushed();
+    }
+
+    /// Pack a bounded batch of rows. Returns whether more rows may be left.
+    fn compact_history_step(&mut self) -> bool {
+        let packed = self.term.compact_history_step(COMPACT_PASS_ROWS);
+        self.term.release_expanded();
+        if packed < COMPACT_PASS_ROWS {
+            self.compacted_at = self.term.history_pushed();
+        }
+        packed >= COMPACT_PASS_ROWS
+    }
+
+    /// Pack the scrollback soon, once enough rows have scrolled into it. See `COMPACT_DELAY`.
+    fn schedule_compaction(&mut self, cx: &mut Context<Self>) {
+        if self.compact_pending.is_none()
+            && self.term.history_pushed().saturating_sub(self.compacted_at) >= COMPACT_BATCH_ROWS
+        {
+            self.arm_compaction(COMPACT_DELAY, cx);
+        }
+    }
+
+    fn arm_compaction(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(delay);
+        self.compact_pending = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            let _ = view.update(cx, |view, cx| {
+                // This task is the one that is running, detach it instead of dropping it.
+                if let Some(task) = view.compact_pending.take() {
+                    task.detach();
+                }
+                if view.compact_history_step() {
+                    view.arm_compaction(COMPACT_RETRY, cx);
+                }
+            });
+        }));
     }
 
     fn update_prompt(&mut self, prompt_complete: bool) {
@@ -1136,6 +1204,7 @@ impl TerminalView {
             timer.await;
             let _ = view.update(cx, |view, cx| {
                 view.search.update(&view.term, &query, reset);
+                view.term.release_expanded();
                 if reset {
                     view.reveal_hit();
                 }
@@ -1365,6 +1434,7 @@ impl TerminalView {
         let copied = (key.key == "c" && (clipboard_shortcut || (m.control && !m.shift && !m.alt)))
             .then(|| self.term.selection_to_string())
             .flatten();
+        self.term.release_expanded();
         let handled = match key.key.as_str() {
             "c" if clipboard_shortcut || copied.is_some() => {
                 if let Some(text) = copied {
@@ -2057,6 +2127,8 @@ impl Render for TerminalView {
                         },
                     );
                     view.line_map.clone_from(&frame.line_map);
+                    // Scrolled-back rows were unpacked into a cache while painting.
+                    view.term.release_expanded();
                     if view.term.grid().display_offset() == 0 {
                         view.timeline_overflow = frame.timeline_overflow;
                         view.timeline_offset = view.timeline_offset.min(frame.timeline_overflow);
@@ -2133,7 +2205,11 @@ impl Render for TerminalView {
         if self.mode().intersects(TermMode::MOUSE_MODE) {
             return viewport.into_any_element();
         }
-        let selection = self.term.selection_to_string().is_some();
+        let selection = self
+            .term
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.to_range(&self.term).is_some());
         viewport
             .context_menu(move |menu, _, _| {
                 let copy = context.clone();
@@ -2146,6 +2222,7 @@ impl Render for TerminalView {
                             if let Some(text) = view.term.selection_to_string() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
+                            view.term.release_expanded();
                         });
                     },
                 ))
@@ -2153,7 +2230,10 @@ impl Render for TerminalView {
                     PopupMenuItem::new("复制（含行号与时间）")
                         .disabled(!selection)
                         .on_click(move |_, _, cx| {
-                            let _ = formatted.update(cx, |view, cx| view.copy_formatted(cx));
+                            let _ = formatted.update(cx, |view, cx| {
+                                view.copy_formatted(cx);
+                                view.term.release_expanded();
+                            });
                         }),
                 )
                 .item(PopupMenuItem::new("粘贴").on_click(move |_, window, cx| {

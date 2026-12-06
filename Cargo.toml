@@ -48,6 +48,11 @@ uuid = { version = "1", features = ["v4"] }
 [build-dependencies]
 embed-resource = "3.0.12"
 
+[features]
+# Diagnostics only: counts Rust heap allocations and writes them to the file named by
+# CAPTERM_MEMSTAT once per second. See src/memstat.rs.
+memstat = []
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -64,6 +69,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -89,3 +95,4 @@ debug = 0
 
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
