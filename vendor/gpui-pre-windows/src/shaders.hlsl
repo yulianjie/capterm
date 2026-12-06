@@ -14,6 +14,11 @@ cbuffer BatchParams: register(b1) {
     uint3 batch_pad;
 };
 
+cbuffer PathParams: register(b2) {
+    float2 path_origin;
+    float2 path_size;
+};
+
 Texture2D<float4> t_sprite: register(t0);
 SamplerState s_sprite: register(s0);
 
@@ -985,7 +990,8 @@ PathVertexOutput path_rasterization_vertex(uint vertex_id: SV_VertexID) {
     PathRasterizationSprite sprite = path_rasterization_sprites[vertex_id];
 
     PathVertexOutput output;
-    output.position = to_device_position_impl(sprite.xy_position);
+    float2 local_position = sprite.xy_position - path_origin;
+    output.position = float4(local_position / path_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     output.st_position = sprite.st_position;
     output.vertex_id = vertex_id;
     output.clip_distance = distance_from_clip_rect_impl(sprite.xy_position, sprite.bounds);
@@ -1014,7 +1020,7 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
     GradientColor gradient = prepare_gradient_color(
         background.tag, background.color_space, background.solid, background.colors);
 
-    float4 color = gradient_color(background, input.position.xy, bounds,
+    float4 color = gradient_color(background, input.position.xy + path_origin, bounds,
         gradient.solid, gradient.color0, gradient.color1);
     return float4(color.rgb * color.a * alpha, alpha * color.a);
 }
@@ -1044,7 +1050,7 @@ PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint spri
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
 
     float2 screen_position = sprite.bounds.origin + unit_vertex * sprite.bounds.size;
-    float2 texture_coords = screen_position / global_viewport_size;
+    float2 texture_coords = (screen_position - path_origin) / path_size;
 
     PathSpriteVertexOutput output;
     output.position = device_position;

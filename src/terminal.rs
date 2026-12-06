@@ -608,6 +608,10 @@ impl TerminalView {
             self.advance(b"\x1b[?1049l", now, cx);
         }
         self.output_changed(now, cx);
+        // Alacritty allocates scrollback rows in large batches. Once the
+        // session has ended, the unused rows will not be needed for output.
+        // This keeps every active history row, including its buffer address.
+        self.term.grid_mut().truncate();
         self.launched_agent = None;
         self.title_agent = None;
         self.agent_started = None;
@@ -1108,7 +1112,7 @@ impl TerminalView {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = false;
         self.search.pending = None;
-        self.search.matches.clear();
+        self.search.clear_matches();
         self.focus(window, cx);
         cx.notify();
     }

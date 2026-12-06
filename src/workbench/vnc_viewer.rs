@@ -27,7 +27,7 @@ pub(super) struct VncViewer {
     status_task: Option<Task<()>>,
     input: Option<mpsc::Sender<Input>>,
     controls: input::Controls,
-    pending_frame: Option<Arc<Frame>>,
+    pending_frame: Option<Frame>,
     image: Option<DisplayedFrame>,
     viewport: Rc<Cell<Option<Viewport>>>,
     renderer_subscriptions: Option<[Subscription; 3]>,
@@ -129,7 +129,9 @@ impl VncViewer {
             Status::Connecting => self.set_phase(Phase::Connecting, cx),
             Status::Connected => self.set_phase(Phase::Connected, cx),
             Status::Frame(frame) => {
-                self.pending_frame = Some(frame);
+                if let Some(frame) = frame.take() {
+                    self.pending_frame = Some(frame);
+                }
                 self.set_phase(Phase::Connected, cx);
             }
             Status::Closed(error) => self.finish(error, cx),
@@ -189,11 +191,9 @@ impl VncViewer {
             return;
         };
         // GPUI consumes BGRA bytes through image::Frame's four-channel storage.
-        let Some(pixels) = RgbaImage::from_raw(
-            u32::from(frame.width),
-            u32::from(frame.height),
-            frame.bgra.clone(),
-        ) else {
+        let Some(pixels) =
+            RgbaImage::from_raw(u32::from(frame.width), u32::from(frame.height), frame.bgra)
+        else {
             self.fail("无法读取 VNC 画面".into(), cx);
             return;
         };

@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -46,8 +46,26 @@ pub struct Frame {
 pub enum Status {
     Connecting,
     Connected,
-    Frame(Arc<Frame>),
+    Frame(FrameSnapshot),
     Closed(Option<String>),
+}
+
+// A watch channel retains its last value. Allow the single viewer to take the
+// pixels out of that value rather than keeping an extra framebuffer alive.
+#[derive(Clone)]
+pub struct FrameSnapshot(Arc<Mutex<Option<Frame>>>);
+
+impl FrameSnapshot {
+    fn new(frame: Frame) -> Self {
+        Self(Arc::new(Mutex::new(Some(frame))))
+    }
+
+    pub fn take(&self) -> Option<Frame> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
 }
 
 pub enum Input {
@@ -378,7 +396,7 @@ async fn read_updates(
                 Update::Empty => {}
             }
             if !matches!(update, Update::Empty) {
-                status.send_replace(Status::Frame(Arc::new(frame.clone())));
+                status.send_replace(Status::Frame(FrameSnapshot::new(frame.clone())));
             }
             if requests
                 .send(update_request(frame.width, frame.height, incremental))

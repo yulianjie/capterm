@@ -62,13 +62,27 @@ async fn expect_setup(stream: &mut TcpStream, width: u16, height: u16) {
     expect_message(stream, &[3, 0, 0, 0, 0, 0, w0, w1, h0, h1]).await;
 }
 
-async fn next_frame(status: &mut watch::Receiver<Status>) -> Arc<Frame> {
+async fn next_frame(status: &mut watch::Receiver<Status>) -> Frame {
     loop {
         status.changed().await.unwrap();
         if let Status::Frame(frame) = &*status.borrow_and_update() {
-            return Arc::clone(frame);
+            return frame.take().expect("frame is available to the viewer");
         }
     }
+}
+
+#[test]
+fn viewer_takes_pixels_without_leaving_a_copy_in_the_watch_channel() {
+    let frame = Frame::new(2, 3).unwrap();
+    let pixels = frame.bgra.as_ptr();
+    let snapshot = FrameSnapshot::new(frame);
+    let (_sender, receiver) = watch::channel(Status::Frame(snapshot.clone()));
+    let Status::Frame(published) = &*receiver.borrow() else {
+        panic!("expected a frame");
+    };
+    let taken = published.take().unwrap();
+    assert_eq!(taken.bgra.as_ptr(), pixels);
+    assert!(snapshot.take().is_none());
 }
 
 #[tokio::test]

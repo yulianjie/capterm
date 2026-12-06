@@ -83,10 +83,70 @@ struct DirectXResources {
 }
 
 struct PathIntermediates {
+    width: u32,
+    height: u32,
     texture: ID3D11Texture2D,
     srv: Option<ID3D11ShaderResourceView>,
     msaa_texture: ID3D11Texture2D,
     msaa_view: Option<ID3D11RenderTargetView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PathRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn path_region(paths: &[Path<ScaledPixels>], width: u32, height: u32) -> Option<PathRegion> {
+    path_region_for_bounds(paths.iter().map(Path::clipped_bounds), width, height)
+}
+
+// Use device-pixel boundaries to preserve MSAA sample positions and linear
+// filtering. The extra pixel protects antialiased edges of fractional bounds.
+fn path_region_for_bounds(
+    bounds: impl Iterator<Item = Bounds<ScaledPixels>>,
+    width: u32,
+    height: u32,
+) -> Option<PathRegion> {
+    let mut union: Option<(f32, f32, f32, f32)> = None;
+    for bounds in bounds {
+        let left = bounds.origin.x.0;
+        let top = bounds.origin.y.0;
+        let right = left + bounds.size.width.0;
+        let bottom = top + bounds.size.height.0;
+        if ![left, top, right, bottom].iter().all(|v| v.is_finite()) {
+            return Some(PathRegion {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            });
+        }
+        let left = left.max(0.0);
+        let top = top.max(0.0);
+        let right = right.min(width as f32);
+        let bottom = bottom.min(height as f32);
+        if right <= left || bottom <= top {
+            continue;
+        }
+        union = Some(match union {
+            Some((x0, y0, x1, y1)) => (x0.min(left), y0.min(top), x1.max(right), y1.max(bottom)),
+            None => (left, top, right, bottom),
+        });
+    }
+    let (left, top, right, bottom) = union?;
+    let x = (left.floor() - 1.0).max(0.0) as u32;
+    let y = (top.floor() - 1.0).max(0.0) as u32;
+    let right = (right.ceil() + 1.0).min(width as f32) as u32;
+    let bottom = (bottom.ceil() + 1.0).min(height as f32) as u32;
+    Some(PathRegion {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    })
 }
 
 impl PathIntermediates {
@@ -97,6 +157,8 @@ impl PathIntermediates {
         let (msaa_texture, msaa_view) =
             create_path_intermediate_msaa_texture_and_view(device, width, height)?;
         Ok(Self {
+            width,
+            height,
             texture,
             srv,
             msaa_texture,
@@ -128,6 +190,7 @@ struct DirectXRenderPipelines {
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
+    path_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
 }
 
@@ -405,8 +468,12 @@ impl DirectXRenderer {
                 PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
                 PrimitiveBatch::Paths(range) => {
                     let paths = &scene.paths[range];
-                    self.draw_paths_to_intermediate(paths)?;
-                    self.draw_paths_from_intermediate(paths)
+                    if let Some(region) = path_region(paths, self.width, self.height) {
+                        self.draw_paths_to_intermediate(paths, region)?;
+                        self.draw_paths_from_intermediate(paths)
+                    } else {
+                        Ok(())
+                    }
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -666,21 +733,42 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
+    fn draw_paths_to_intermediate(
+        &mut self,
+        paths: &[Path<ScaledPixels>],
+        region: PathRegion,
+    ) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_mut().context("resources missing")?;
-        if resources.path_intermediates.is_none() {
+        let old_size = resources
+            .path_intermediates
+            .as_ref()
+            .map(|p| (p.width, p.height));
+        if old_size.is_none_or(|(width, height)| width < region.width || height < region.height) {
+            let (old_width, old_height) = old_size.unwrap_or((0, 0));
             resources.path_intermediates = Some(PathIntermediates::new(
                 &devices.device,
-                self.width,
-                self.height,
+                region.width.max(old_width),
+                region.height.max(old_height),
             )?);
         }
         let path = resources.path_intermediates.as_ref().unwrap();
+        let path_params = PathParams {
+            origin: [region.x as f32, region.y as f32],
+            size: [path.width as f32, path.height as f32],
+        };
+        update_buffer(
+            &devices.device_context,
+            self.globals
+                .path_params_buffer
+                .as_ref()
+                .context("path params buffer missing")?,
+            &[path_params],
+        )?;
         // Collect all vertices and sprites for a single draw call
         let mut vertices = Vec::new();
 
@@ -701,6 +789,22 @@ impl DirectXRenderer {
 
         // Clear intermediate MSAA texture
         unsafe {
+            devices
+                .device_context
+                .VSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.path_params_buffer)));
+            devices
+                .device_context
+                .PSSetConstantBuffers(2, Some(slice::from_ref(&self.globals.path_params_buffer)));
+            devices
+                .device_context
+                .RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: path.width as f32,
+                    Height: path.height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
             devices
                 .device_context
                 .ClearRenderTargetView(path.msaa_view.as_ref().unwrap(), &[0.0; 4]);
@@ -730,6 +834,9 @@ impl DirectXRenderer {
             devices
                 .device_context
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&resources.viewport)));
         }
 
         draw_result
@@ -1083,6 +1190,7 @@ impl DirectXGlobalElements {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let path_params_buffer = create_constant_buffer::<PathParams>(device)?;
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1105,6 +1213,7 @@ impl DirectXGlobalElements {
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
+            path_params_buffer,
             sampler,
         })
     }
@@ -1126,6 +1235,13 @@ struct GlobalParams {
 struct BatchParams {
     start_index: u32,
     _padding: [u32; 3],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct PathParams {
+    origin: [f32; 2],
+    size: [f32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<BatchParams>() == 16);
@@ -1721,7 +1837,9 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
+// Use the minimum supported by flip-model swap chains to avoid allocating a
+// third full-window buffer, especially costly at high DPI.
+const BUFFER_COUNT: usize = 2;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;
@@ -2100,7 +2218,11 @@ mod dxgi {
 
 #[cfg(test)]
 mod path_intermediate_tests {
-    use super::{PATH_MULTISAMPLE_COUNT, PathIntermediates, unbind_path_texture};
+    use super::{
+        PATH_MULTISAMPLE_COUNT, PathIntermediates, PathRegion, path_region_for_bounds,
+        unbind_path_texture,
+    };
+    use gpui::{Bounds, Point, ScaledPixels, Size};
     use std::slice;
     use windows::Win32::{
         Foundation::HMODULE,
@@ -2134,6 +2256,75 @@ mod path_intermediate_tests {
             device.expect("WARP device"),
             context.expect("WARP device context"),
         )
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: ScaledPixels(x),
+                y: ScaledPixels(y),
+            },
+            size: Size {
+                width: ScaledPixels(width),
+                height: ScaledPixels(height),
+            },
+        }
+    }
+
+    #[test]
+    fn path_region_rounds_outwards_and_includes_disjoint_paths() {
+        let result = path_region_for_bounds(
+            [
+                bounds(10.25, 20.75, 30.5, 10.5),
+                bounds(80.0, 5.1, 10.1, 4.2),
+            ]
+            .into_iter(),
+            200,
+            100,
+        );
+        assert_eq!(
+            result,
+            Some(PathRegion {
+                x: 9,
+                y: 4,
+                width: 83,
+                height: 29
+            })
+        );
+    }
+
+    #[test]
+    fn path_region_clamps_edges_and_skips_invisible_bounds() {
+        assert_eq!(
+            path_region_for_bounds(
+                [bounds(-2.0, 95.2, 5.5, 20.0), bounds(300.0, 0.0, 5.0, 5.0)].into_iter(),
+                200,
+                100
+            ),
+            Some(PathRegion {
+                x: 0,
+                y: 94,
+                width: 5,
+                height: 6
+            }),
+        );
+        assert_eq!(
+            path_region_for_bounds([bounds(-20.0, 0.0, 5.0, 5.0)].into_iter(), 200, 100),
+            None
+        );
+    }
+
+    #[test]
+    fn path_region_falls_back_to_full_window_for_nonfinite_bounds() {
+        assert_eq!(
+            path_region_for_bounds([bounds(f32::NAN, 0.0, 5.0, 5.0)].into_iter(), 200, 100),
+            Some(PathRegion {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100
+            }),
+        );
     }
 
     #[test]
