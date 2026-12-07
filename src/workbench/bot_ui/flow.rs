@@ -474,6 +474,20 @@ impl Workbench {
             .when(width >= 640., |header| {
                 header.child(self.coordinator_picker(room, width, p, cx))
             })
+            .when_some(room, |header, room| {
+                let id = room.id.clone();
+                header.child(
+                    icon_tool(
+                        "bot-conversation-settings",
+                        IconName::Settings,
+                        "会话设置",
+                        p,
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_conversation_settings(&id, window, cx);
+                    })),
+                )
+            })
             .when(!right_docked, |header| {
                 header.child(
                     Button::new("bot-open-panel")

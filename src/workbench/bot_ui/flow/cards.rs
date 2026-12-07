@@ -242,7 +242,7 @@ impl Workbench {
             .activity
             .get(&task.id)
             .copied()
-            .unwrap_or(false);
+            .unwrap_or(!live);
         let entries = run.map_or(&[][..], |run| run.activity.as_slice());
         let last = entries.last();
         let commands = entries
@@ -975,7 +975,7 @@ fn flow_work_entries<'a>(
     entries[entries.len().saturating_sub(3)..].iter().collect()
 }
 
-fn flow_activity_lines(
+pub(super) fn flow_activity_lines(
     entries: Vec<&BotActivity>,
     timeline: bool,
     p: Palette,

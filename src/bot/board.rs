@@ -1137,13 +1137,11 @@ impl BotStore {
                 let explicit_model = nonblank(model.as_deref());
                 if let Some(model) = explicit_model {
                     ensure!(
-                        main_turn.model.as_deref() == Some(model)
-                            || super::local_agent::model_is_explicit(&main_turn.prompt, model),
+                        super::local_agent::model_is_explicit(&main_turn.prompt, model),
                         "本轮用户未指定这个转派模型"
                     );
                 }
-                let model = resolved_model(bot, explicit_model.or(main_turn.model.as_deref()))
-                    .map(str::to_owned);
+                let model = resolved_model(bot, explicit_model).map(str::to_owned);
                 let caller = caller();
                 let children = room.tasks.iter().filter(|child| {
                     !child.board_refresh && child.parent_task_id() == Some(task.id.as_str())

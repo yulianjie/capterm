@@ -1,3 +1,4 @@
+use super::cards::flow_activity_lines;
 use super::*;
 use crate::bot::conversation::TurnEventKind;
 
@@ -9,6 +10,50 @@ enum TurnEntry<'a> {
     System(&'a crate::bot::conversation::TurnEvent),
     Run(&'a BotRun),
     Reply,
+}
+
+fn prior_task_runs<'a>(
+    runs: &'a [std::sync::Arc<BotRun>],
+    task_id: &'a str,
+    current: Option<&'a BotRun>,
+) -> impl Iterator<Item = &'a BotRun> {
+    let current_id = current.map(|run| run.id.as_str());
+    runs.iter().map(std::sync::Arc::as_ref).filter(move |run| {
+        run.task_id.as_deref() == Some(task_id)
+            && current_id != Some(run.id.as_str())
+            && (!run.output.trim().is_empty() || !run.activity.is_empty())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prior_task_runs;
+    use crate::bot::BotRun;
+
+    #[test]
+    fn continuation_keeps_prior_replies_without_duplicating_the_current_run() {
+        let run = |id: &str, task: &str, output: &str, status: &str| {
+            std::sync::Arc::new(
+                serde_json::from_value::<BotRun>(serde_json::json!({
+                    "id": id, "bot_id": "assistant", "bot_name": "Assistant",
+                    "task_id": task, "prompt": "request", "output": output,
+                    "status": status, "started_at": 1
+                }))
+                .unwrap(),
+            )
+        };
+        let runs = vec![
+            run("first", "task", "First answer", "succeeded"),
+            run("failed", "task", "Partial answer", "failed"),
+            run("empty", "task", "  ", "succeeded"),
+            run("other", "other-task", "Other answer", "succeeded"),
+            run("current", "task", "Follow-up answer", "succeeded"),
+        ];
+        let replies: Vec<_> = prior_task_runs(&runs, "task", Some(&runs[4]))
+            .map(|run| run.output.as_str())
+            .collect();
+        assert_eq!(replies, ["First answer", "Partial answer"]);
+    }
 }
 
 impl Workbench {
@@ -284,10 +329,9 @@ impl Workbench {
     ) -> impl IntoElement {
         let id = format!("bot-turn-{}", turn.id);
         let direct = room.direct_bot_id.is_some();
-        let newest = number == room.turns.len();
         let round_key = format!("flow-round:{}", turn.id);
         let process_key = format!("flow-process:{}", turn.id);
-        let expanded = self.flow_pref(&round_key, newest || direct);
+        let expanded = self.flow_pref(&round_key, true);
         let tasks: Vec<_> = room
             .tasks
             .iter()
@@ -298,7 +342,7 @@ impl Workbench {
             || tasks
                 .iter()
                 .any(|task| task.status.is_active() || task.status == TaskStatus::WaitingUser);
-        let process = self.flow_pref(&process_key, active || direct);
+        let process = self.flow_pref(&process_key, true);
         let plan = !direct
             && tasks.iter().any(|task| task.parent_task_id().is_none())
             && tasks
@@ -518,7 +562,11 @@ impl Workbench {
         if process {
             for task in &tasks {
                 let run = self.flow_task_run(room, task);
-                if task.status != TaskStatus::Queued || !plan {
+                // A continuation starts a new run without replacing earlier conversation history.
+                for prior in prior_task_runs(&room.runs, &task.id, run) {
+                    events.push((prior.started_at, TurnEntry::Run(prior)));
+                }
+                if task.status != TaskStatus::Queued || !plan || run.is_some() {
                     events.push((
                         run.map_or(task.created_at, |run| run.started_at),
                         TurnEntry::Work(task, run),
@@ -634,7 +682,7 @@ impl Workbench {
                                         run.filter(|run| !run.output.is_empty()),
                                         |body, run| {
                                             body.child(self.bot_markdown(
-                                                format!("task-{}-reply", task.id),
+                                                format!("run-{}-reply", run.id),
                                                 &run.output,
                                                 p,
                                                 cx,
@@ -1322,6 +1370,9 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let activity_key = format!("flow-run-activity:{}", run.id);
+        let has_activity = !run.activity.is_empty();
+        let activity_open = has_activity && self.flow_pref(&activity_key, true);
         row()
             .items_start()
             .gap(px(10.))
@@ -1346,22 +1397,45 @@ impl Workbench {
                         ))
                     })
                     .child(
-                        flow_card(p).child(
-                            flow_card_header()
-                                .child(flow_task_status(TaskStatus::from(run.status), true, p))
-                                .child(muted(
-                                    format!(
-                                        "用时 {}",
-                                        flow_long_elapsed(run.started_at, run.finished_at)
-                                    ),
-                                    p,
-                                ))
-                                .children(
-                                    run.detail.as_ref().map(|detail| {
+                        flow_card(p)
+                            .child(
+                                flow_card_header()
+                                    .id(format!("run-{}-activity", run.id))
+                                    .when(has_activity, |head| {
+                                        head.cursor_pointer()
+                                            .hover(|style| style.bg(p.hover))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_flow_pref(
+                                                    &activity_key,
+                                                    !activity_open,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(flow_task_status(TaskStatus::from(run.status), true, p))
+                                    .child(muted(
+                                        format!(
+                                            "用时 {}",
+                                            flow_long_elapsed(run.started_at, run.finished_at)
+                                        ),
+                                        p,
+                                    ))
+                                    .children(run.detail.as_ref().map(|detail| {
                                         muted(detail.clone(), p).min_w_0().truncate()
+                                    }))
+                                    .when(has_activity, |head| {
+                                        head.child(div().flex_1())
+                                            .child(flow_chevron(activity_open, p))
                                     }),
-                                ),
-                        ),
+                            )
+                            .when(activity_open, |card| {
+                                card.child(flow_activity_lines(
+                                    run.activity.iter().collect(),
+                                    true,
+                                    p,
+                                    cx,
+                                ))
+                            }),
                     ),
             )
     }

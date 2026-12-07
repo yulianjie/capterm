@@ -105,12 +105,13 @@ struct DirectoryPicker {
     path: Entity<InputState>,
     folders: Lookup<FolderListing>,
     page_offsets: RefCell<Vec<usize>>,
+    scroll: ScrollHandle,
 }
 
 #[derive(Clone)]
 struct ModelTarget {
     profile: String,
-    cli: BotCli,
+    cli: Option<BotCli>,
     executable: String,
     cwd: String,
 }
@@ -345,8 +346,27 @@ impl Workbench {
                                     .h(px(28.))
                                     .on_click(move |_, window, cx| {
                                         let form = browse_form.clone();
+                                        let host = form.host();
+                                        let initial =
+                                            form.directory.borrow().clone().unwrap_or_else(|| {
+                                                host.suggested_directory.clone()
+                                            });
+                                        let profile = host.id;
+                                        let expected_profile = profile.clone();
                                         let _ = browse_view.update(cx, |view, cx| {
-                                            view.open_bot_folder_picker(form, window, cx)
+                                            view.open_bot_folder_picker(
+                                                profile,
+                                                initial,
+                                                move |path, window, _| {
+                                                    if form.host().id == expected_profile {
+                                                        form.directory.replace(Some(path));
+                                                        form.error.replace(None);
+                                                        window.refresh();
+                                                    }
+                                                },
+                                                window,
+                                                cx,
+                                            )
                                         });
                                     }),
                             ),
@@ -417,7 +437,7 @@ impl Workbench {
                                             };
                                             let target = ModelTarget {
                                                 profile: model_form.host().id.clone(),
-                                                cli: model_form.cli.get(),
+                                                cli: Some(model_form.cli.get()),
                                                 executable: model_form
                                                     .executable
                                                     .read(cx)
@@ -598,20 +618,17 @@ impl Workbench {
         });
     }
 
-    fn open_bot_folder_picker(
+    pub(super) fn open_bot_folder_picker(
         &mut self,
-        form: Rc<BotForm>,
+        profile: String,
+        initial: String,
+        on_select: impl Fn(String, &mut Window, &mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = form.host();
-        let initial = form
-            .directory
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| host.suggested_directory.clone());
+        let on_select = Rc::new(on_select);
         let picker = Rc::new(DirectoryPicker {
-            profile: host.id.clone(),
+            profile,
             path: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("输入目录路径")
@@ -619,6 +636,7 @@ impl Workbench {
             }),
             folders: Lookup::default(),
             page_offsets: RefCell::new(vec![0]),
+            scroll: ScrollHandle::new(),
         });
         let dialog_picker = picker.clone();
         let p = Palette::new(self.settings.light);
@@ -629,7 +647,7 @@ impl Workbench {
             let header = picker.clone();
             let cancel = picker.clone();
             let confirm = picker.clone();
-            let confirm_form = form.clone();
+            let on_select = on_select.clone();
             let listing = picker.folders.value.borrow();
             let path = listing
                 .as_ref()
@@ -639,6 +657,7 @@ impl Workbench {
                 .map(|listing| listing.path.clone());
             let mono = Theme::global(cx).mono_font_family.clone();
             let helper = folder_navigation(&picker, &weak, listing.as_ref(), p, &mono);
+            let height = px(470.).min((window.viewport_size().height - px(80.)).max(px(0.)));
             bot_dialog_with_close(
                 dialog,
                 "选择工作目录",
@@ -647,15 +666,19 @@ impl Workbench {
                 move |window, cx| header.folders.close(window, cx),
             )
             .w(px(540.).min(window.viewport_size().width - px(28.)))
+            .h(height)
             .on_close(move |_, _, _| close.folders.closed.set(true))
             .child(
                 col().gap(px(7.)).p(px(12.)).child(helper).child(
                     col()
                         .id("bot-folder-list")
-                        .min_h_0()
+                        // The dialog body also scrolls. Give the list its own
+                        // bounded viewport below the header and above the footer.
+                        .h((height - px(185.)).max(px(0.)))
+                        .flex_shrink_0()
                         .gap(px(3.))
                         .overflow_y_scroll()
-                        .max_h((window.viewport_size().height - px(240.)).max(px(120.)))
+                        .track_scroll(&picker.scroll)
                         .when(picker.folders.pending.get(), |el| {
                             el.child(muted("正在读取目录…", p))
                         })
@@ -686,7 +709,7 @@ impl Workbench {
                         ),
                 ),
             )
-            .child(
+            .footer(
                 dialog_buttons(p)
                     .child(
                         button("bot-folder-cancel", "取消", p)
@@ -701,11 +724,9 @@ impl Workbench {
                             )
                             .on_click(move |_, window, cx| {
                                 if let Some(path) = path.as_ref().filter(|path| {
-                                    confirm_form.host().id == confirm.profile
-                                        && confirm.path.read(cx).value().as_ref() == path.as_str()
+                                    confirm.path.read(cx).value().as_ref() == path.as_str()
                                 }) {
-                                    confirm_form.directory.replace(Some(path.clone()));
-                                    confirm_form.error.replace(None);
+                                    on_select(path.clone(), window, cx);
                                     confirm.folders.close(window, cx);
                                 }
                             }),
@@ -737,6 +758,7 @@ impl Workbench {
                     return;
                 }
                 if let Ok(listing) = &result {
+                    picker.scroll.set_offset(point(px(0.), px(0.)));
                     let path = listing.path.clone();
                     picker
                         .path
@@ -761,18 +783,36 @@ impl Workbench {
 
     pub(super) fn open_composer_model_picker(
         &mut self,
-        bot: &str,
+        bot: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(bot) = self.bot_store.bots.iter().find(|item| item.id == bot) else {
-            return;
-        };
-        let target = ModelTarget {
-            profile: bot.profile_id.clone(),
-            cli: bot.cli,
-            executable: bot.executable.clone(),
-            cwd: bot.working_dir.clone(),
+        let target = if let Some(id) = bot {
+            let Some(bot) = self.bot_store.bots.iter().find(|item| item.id == id) else {
+                return;
+            };
+            ModelTarget {
+                profile: bot.profile_id.clone(),
+                cli: Some(bot.cli),
+                executable: bot.executable.clone(),
+                cwd: bot.working_dir.clone(),
+            }
+        } else {
+            let choice = self.selected_coordinator();
+            ModelTarget {
+                profile: choice
+                    .distribution
+                    .as_ref()
+                    .map_or_else(|| LOCAL_PROFILE.to_owned(), |name| format!("wsl:{name}")),
+                cli: choice.cli,
+                executable: choice.executable.clone(),
+                cwd: self
+                    .active_bot_conversation()
+                    .map(|room| room.working_dir.as_str())
+                    .filter(|cwd| !cwd.is_empty())
+                    .unwrap_or("~")
+                    .to_owned(),
+            }
         };
         let field = self.bot_ui.model.clone();
         self.open_bot_model_picker(target, field, window, cx);
@@ -967,6 +1007,7 @@ fn folder_navigation(
     let up_view = weak.clone();
     let pending = picker.folders.pending.get();
     col()
+        .flex_shrink_0()
         .gap(px(5.))
         .child(
             row()
@@ -1078,6 +1119,7 @@ fn frame_folder_button(
     let weak = weak.clone();
     let directory = directory.to_owned();
     button(("bot-folder-entry", index), label.to_owned(), p)
+        .flex_shrink_0()
         .h(px(27.))
         .w_full()
         .justify_start()

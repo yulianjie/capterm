@@ -110,6 +110,7 @@ pub(super) async fn run_wsl_plan(
     guest: &wsl::Scratch,
     command: &Command,
     input: &[u8],
+    working_dir: &str,
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
 ) -> Result<ProcessOutput> {
@@ -122,7 +123,15 @@ pub(super) async fn run_wsl_plan(
         }
     };
     let spec = command.as_std();
-    let mut lines = vec![format!("cd {} || exit 3", shell_quote(&guest.linux))];
+    let cwd = if working_dir.is_empty() {
+        &guest.linux
+    } else {
+        working_dir
+    };
+    let mut lines = vec![format!(
+        "cd {} || {{ printf '%s\\n' '无法访问主会话工作目录' >&2; exit 3; }}",
+        shell_quote(cwd)
+    )];
     for (key, value) in spec.get_envs() {
         let key = key.to_str().context("无效的配置键")?;
         ensure!(

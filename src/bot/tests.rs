@@ -44,6 +44,75 @@ fn coordinator_selection_is_per_conversation_and_seeds_new_rooms() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn conversation_settings_round_trip_and_default_for_older_data() -> Result<()> {
+    let mut store = BotStore::default();
+    let id = store.create_conversation("one")?;
+    store.create_conversation("two")?;
+    let directory = std::env::temp_dir().to_string_lossy().into_owned();
+    store.configure_conversation(&id, "First line\nSecond line".into(), directory.clone())?;
+    let restored: BotStore = serde_json::from_str(&serde_json::to_string(&store)?)?;
+    assert_eq!(
+        restored.conversations[0].instructions,
+        "First line\nSecond line"
+    );
+    assert_eq!(restored.conversations[0].working_dir, directory);
+    assert!(restored.conversations[1].instructions.is_empty());
+    assert!(restored.conversations[1].working_dir.is_empty());
+    let old: BotStore = serde_json::from_value(
+        serde_json::json!({"conversations": [{"id": "old", "title": "old"}]}),
+    )?;
+    assert!(old.conversations[0].instructions.is_empty());
+    assert!(old.conversations[0].working_dir.is_empty());
+    assert!(
+        store
+            .configure_conversation(&id, "bad\0value".into(), directory.clone())
+            .is_err()
+    );
+    assert!(
+        store
+            .configure_conversation(&id, String::new(), "x".repeat(4097))
+            .is_err()
+    );
+    store.choose_coordinator(
+        Some(&id),
+        CoordinatorChoice {
+            cli: Some(BotCli::Claude),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(store.conversations[0].working_dir, directory);
+    store.choose_coordinator(
+        Some(&id),
+        CoordinatorChoice {
+            cli: Some(BotCli::Claude),
+            distribution: Some("Ubuntu".into()),
+            ..Default::default()
+        },
+    )?;
+    assert!(store.conversations[0].working_dir.is_empty());
+    store.configure_conversation(&id, String::new(), "/home/example".into())?;
+    store.choose_coordinator(
+        Some(&id),
+        CoordinatorChoice {
+            cli: Some(BotCli::Codex),
+            distribution: Some("Ubuntu".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(store.conversations[0].working_dir, "/home/example");
+    store.choose_coordinator(
+        Some(&id),
+        CoordinatorChoice {
+            cli: Some(BotCli::Codex),
+            distribution: Some("Debian".into()),
+            ..Default::default()
+        },
+    )?;
+    assert!(store.conversations[0].working_dir.is_empty());
+    Ok(())
+}
+
 fn profile() -> ConnectionProfile {
     ConnectionProfile {
         id: "remote".into(),
@@ -1308,7 +1377,7 @@ fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
 }
 
 #[test]
-fn peer_models_require_user_authorization_and_inherit_the_turn_choice() -> Result<()> {
+fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("Model authorization")?;
     let alpha = local_bot(&mut store, "Alpha")?;
@@ -1388,7 +1457,23 @@ fn peer_models_require_user_authorization_and_inherit_the_turn_choice() -> Resul
             .unwrap()
             .model
             .as_deref(),
-        Some("turn-model")
+        Some("beta-default")
+    );
+
+    let selected_only = WorkerAction::Delegate {
+        task_id: task.clone(),
+        assistant: "@Beta".into(),
+        request: "Use the coordinator selection".into(),
+        model: Some("turn-model".into()),
+        completed: None,
+        outputs: None,
+        evidence: None,
+        open_items: None,
+    };
+    assert!(
+        store
+            .apply_worker_action(&room, &invocation.run_id, &selected_only)
+            .is_err()
     );
 
     let explicit = WorkerAction::Delegate {

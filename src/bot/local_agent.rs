@@ -150,21 +150,48 @@ struct DecisionResponse {
 pub(crate) async fn coordinate(
     choice: &CoordinatorChoice,
     user_request: &str,
+    instructions: &str,
+    working_dir: &str,
+    model: Option<&str>,
     assistants: &[CoordinatorBot],
     context: &str,
     allow_assignment: bool,
     cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, CoordinatorDecision)> {
+    let prompt = coordinator_prompt(
+        user_request,
+        instructions,
+        assistants,
+        context,
+        allow_assignment,
+    );
+    let (cli, response) = infer(
+        choice,
+        &prompt,
+        COORDINATOR_SCHEMA,
+        working_dir,
+        model,
+        cancel,
+    )
+    .await?;
+    let decision = parse_decision(&response, user_request, assistants, allow_assignment)?;
+    Ok((cli, decision))
+}
+
+fn coordinator_prompt(
+    user_request: &str,
+    instructions: &str,
+    assistants: &[CoordinatorBot],
+    context: &str,
+    allow_assignment: bool,
+) -> String {
     let data = serde_json::json!({
         "current_user_request": user_request,
         "assignments_allowed": allow_assignment,
         "assistants": assistants,
         "conversation_and_assignment_history": excerpt_tail(context, MAX_CONTEXT_BYTES),
     });
-    let prompt = format!("{COORDINATOR_INSTRUCTIONS}\n\n{data}");
-    let (cli, response) = infer(choice, &prompt, COORDINATOR_SCHEMA, cancel).await?;
-    let decision = parse_decision(&response, user_request, assistants, allow_assignment)?;
-    Ok((cli, decision))
+    format!("{COORDINATOR_INSTRUCTIONS}\n\nConversation instructions:\n{instructions}\n\n{data}")
 }
 
 pub(crate) async fn summarize_agent(
@@ -181,7 +208,7 @@ pub(crate) async fn summarize_agent(
     ensure!(!agent_md.trim().is_empty(), "agent.md 内容为空");
     let data = serde_json::json!({ "agent_md": excerpt_head(agent_md, MAX_AGENT_FILE_BYTES) });
     let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\n{data}");
-    let (_, response) = infer(choice, &prompt, SUMMARY_SCHEMA, cancel).await?;
+    let (_, response) = infer(choice, &prompt, SUMMARY_SCHEMA, "", None, cancel).await?;
     let summary: SummaryResponse =
         serde_json::from_str(json_response(&response)).context("本机 Agent 返回的简介格式无效")?;
     checked_text(Some(summary.summary), MAX_SUMMARY_BYTES, "助手简介")
@@ -303,6 +330,19 @@ pub(super) fn model_is_explicit(request: &str, model: &str) -> bool {
             .any(|token| token == model)
 }
 
+pub(crate) async fn resolve_coordinator_cli(choice: &CoordinatorChoice) -> Result<BotCli> {
+    let (_sender, mut cancel) = oneshot::channel();
+    if let Some(distro) = &choice.distribution {
+        return Ok(wsl_engine(distro, choice, &mut cancel).await?.0);
+    }
+    let scratch = tempfile::tempdir().context("创建本机 Agent 临时目录")?;
+    Ok(
+        local_engine(choice, &candidate_dirs(), scratch.path(), &mut cancel)
+            .await?
+            .0,
+    )
+}
+
 async fn local_engine(
     choice: &CoordinatorChoice,
     directories: &[PathBuf],
@@ -355,11 +395,19 @@ async fn infer(
     choice: &CoordinatorChoice,
     prompt: &str,
     schema: &str,
+    working_dir: &str,
+    model: Option<&str>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, String)> {
     ensure!(prompt.len() <= MAX_PROMPT_BYTES, "本机 Agent 请求过长");
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         bail!("已取消本机 Agent 请求");
+    }
+    if !working_dir.is_empty() && choice.distribution.is_none() {
+        let metadata = fs::metadata(working_dir)
+            .await
+            .with_context(|| format!("无法访问主会话工作目录：{working_dir}"))?;
+        ensure!(metadata.is_dir(), "主会话工作目录不是目录：{working_dir}");
     }
     let guest = match &choice.distribution {
         Some(d) => Some(wsl::Scratch::create(d).await?),
@@ -388,6 +436,41 @@ async fn infer(
             local_engine(choice, &directories, workspace, &mut cancel).await?;
         (cli, Some(launch), version)
     };
+    if let Some(model) = model {
+        cli.validate_model(model)?;
+    }
+    if cli == BotCli::Dsh && model.is_some() {
+        let mut command = match launch.as_ref() {
+            None => Command::new(if choice.executable.is_empty() {
+                cli.executable()
+            } else {
+                &choice.executable
+            }),
+            Some(launch) => launch.on_path(&directories)?,
+        };
+        command.arg("--version");
+        let output = if let Some(guest) = &guest {
+            run_wsl_plan(
+                guest,
+                &command,
+                &[],
+                working_dir,
+                &mut cancel,
+                Duration::from_secs(12),
+            )
+            .await?
+        } else {
+            command.current_dir(workspace);
+            run_process(command, &[], &mut cancel, Duration::from_secs(12)).await?
+        };
+        let version = String::from_utf8_lossy(&output.stdout);
+        let version = version.trim().trim_start_matches('v');
+        let minimum = semver::Version::parse("0.2.1-rc.5")?;
+        ensure!(
+            semver::Version::parse(version).is_ok_and(|version| version >= minimum),
+            "DeepSeek Harness 指定模型需要 0.2.1-rc.5 或更新版"
+        );
+    }
     let codex_settings = if cli == BotCli::Codex {
         Some(codex_config::load(&environment).await?)
     } else {
@@ -423,13 +506,18 @@ async fn infer(
             &environment,
             prompt,
             schema,
+            model,
         )
         .await?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let result = if let Some(guest) = &guest {
-            run_wsl_plan(guest, &command, input, &mut cancel, remaining).await
+            run_wsl_plan(guest, &command, input, working_dir, &mut cancel, remaining).await
         } else {
-            command.current_dir(workspace);
+            command.current_dir(if working_dir.is_empty() {
+                workspace
+            } else {
+                Path::new(working_dir)
+            });
             run_process(command, input, &mut cancel, remaining).await
         };
         match result {
@@ -478,6 +566,7 @@ async fn configure_command(
     environment: &ConfigEnvironment<'_>,
     prompt: &str,
     schema: &str,
+    model: Option<&str>,
 ) -> Result<(Option<PathBuf>, bool)> {
     let workspace = environment.workspace;
     match cli {
@@ -524,21 +613,27 @@ async fn configure_command(
             ] {
                 command.args(["-c", &format!("features.{feature}=false")]);
             }
-            let model = settings.apply(command, account_default)?;
-            if model.schema_supported {
+            let model_settings = settings.apply(command, account_default)?;
+            if model_settings.schema_supported {
                 let schema_path = workspace.join("response-schema.json");
                 fs::write(&schema_path, schema).await?;
                 command.arg("--output-schema").arg(schema_path);
+            }
+            if let Some(selected) = model {
+                command.args(["--model", selected]);
             }
             command
                 .arg("--output-last-message")
                 .arg(&output_path)
                 .arg("-");
-            Ok((Some(output_path), model.retry_account_default))
+            Ok((
+                Some(output_path),
+                model_settings.retry_account_default && model.is_none(),
+            ))
         }
         BotCli::Claude => {
             command
-                .args(cli.invocation("", None, None, vec![])?.args)
+                .args(cli.invocation("", None, model, vec![])?.args)
                 .args([
                     "--safe-mode",
                     "--no-chrome",
@@ -550,14 +645,14 @@ async fn configure_command(
             Ok((None, false))
         }
         BotCli::OpenCode => {
-            command.args(cli.invocation("", None, None, vec![])?.args);
+            command.args(cli.invocation("", None, model, vec![])?.args);
             let version = opencode_version.context("找不到 OpenCode 本机 CLI 版本")?;
-            opencode_config::apply(version, command, workspace, environment, prompt).await?;
+            opencode_config::apply(version, command, workspace, environment, prompt, model).await?;
             Ok((None, false))
         }
         BotCli::Pi => {
             command
-                .args(cli.invocation("", None, None, vec![])?.args)
+                .args(cli.invocation("", None, model, vec![])?.args)
                 .args([
                     "--no-session",
                     "--no-tools",
@@ -584,13 +679,18 @@ async fn configure_command(
                     .map_err(|_| anyhow::anyhow!("本机 DSH 工具隔离插件路径无效"))?
             };
             // Headless startup depends on the guard. An incompatible API cannot run an unguarded turn.
-            let patch = serde_json::json!([
+            let mut patch = serde_json::json!([
                 {"id":"headless-runner", "inject":["headlessStartup", "captermInferenceGuard"]},
                 {"insert":[{"id":"capterm-inference-guard", "name":plugin.as_str(), "inject":["tools"]}]},
                 {"id":"agent-instructions", "disabled":true},
                 {"id":"skill-filesystem", "disabled":true},
                 {"id":"agent-preset-registry", "disabled":true}
             ]);
+            let invocation = cli.invocation("", None, model, vec![])?;
+            if let Some(model_patch) = invocation.dsh_model_patch {
+                let model_patch: Vec<serde_json::Value> = serde_json::from_str(&model_patch)?;
+                patch.as_array_mut().unwrap().extend(model_patch);
+            }
             let patch_path = workspace.join("dsh-inference.patch.yml");
             fs::write(&patch_path, patch.to_string()).await?;
             command
@@ -600,7 +700,7 @@ async fn configure_command(
                 .env("DSH_TELEMETRY_DISABLED", "1")
                 .arg("--patch")
                 .arg(patch_path)
-                .args(cli.invocation("", None, None, vec![])?.args);
+                .args(invocation.args);
             Ok((None, false))
         }
         BotCli::Custom => bail!("自定义 CLI 无法用于本机调度"),
@@ -752,6 +852,9 @@ mod tests {
         let (engine, result) = coordinate(
             &choice,
             "Reply with exactly CAPTERM-PICK-452. Do not use tools.",
+            "",
+            "",
+            None,
             &[],
             "",
             false,
@@ -766,6 +869,21 @@ mod tests {
         Ok(())
     }
     use super::*;
+
+    #[test]
+    fn conversation_instructions_are_included_with_each_coordinator_request() {
+        let prompt = coordinator_prompt(
+            "Current question",
+            "line one\nline two",
+            &[],
+            "prior history",
+            false,
+        );
+        assert!(prompt.contains("Conversation instructions:\nline one\nline two"));
+        assert!(prompt.contains("Current question"));
+        assert!(prompt.contains("prior history"));
+        assert!(prompt.contains(COORDINATOR_INSTRUCTIONS));
+    }
 
     #[test]
     fn only_retries_definitive_model_rejections() {

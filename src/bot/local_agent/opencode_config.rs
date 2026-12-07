@@ -34,9 +34,10 @@ pub(super) async fn apply(
     workspace: &Path,
     environment: &ConfigEnvironment<'_>,
     prompt: &str,
+    model: Option<&str>,
 ) -> Result<()> {
     let mut configuration = isolated_config(version);
-    copy_provider_defaults(version, command, &mut configuration, environment).await?;
+    copy_provider_defaults(version, command, &mut configuration, environment, model).await?;
     let config_dir = workspace.join("opencode-config");
     fs::create_dir_all(&config_dir).await?;
     let config = config_dir.join("opencode.json");
@@ -114,6 +115,7 @@ async fn copy_provider_defaults(
     command: &mut Command,
     isolated: &mut Value,
     environment: &ConfigEnvironment<'_>,
+    selected_model: Option<&str>,
 ) -> Result<()> {
     let config_home = match environment.var("XDG_CONFIG_HOME").await? {
         Some(home) => environment.access(home)?,
@@ -146,7 +148,10 @@ async fn copy_provider_defaults(
         merge_defaults(&mut defaults, parse_config(config.as_bytes().to_vec())?);
     }
 
-    let Some(model) = defaults.remove("model") else {
+    let model = selected_model
+        .map(|value| Value::String(value.to_owned()))
+        .or_else(|| defaults.remove("model"));
+    let Some(model) = model else {
         return Ok(());
     };
     let model_name = model.as_str().context("本机 OpenCode 默认模型无效")?;
@@ -166,6 +171,18 @@ async fn copy_provider_defaults(
     };
     let model_name = model_from_env.as_deref().unwrap_or(model_name);
     let provider = model_name.split_once('/').map(|(provider, _)| provider);
+    copy_model_provider(version, command, isolated, &defaults, provider)?;
+    isolated["model"] = model;
+    Ok(())
+}
+
+fn copy_model_provider(
+    version: Version,
+    command: &mut Command,
+    isolated: &mut Value,
+    defaults: &Map<String, Value>,
+    provider: Option<&str>,
+) -> Result<()> {
     let mut secret_index = 0;
     for field in ["provider", "providers"] {
         if let Some(provider) = provider
@@ -177,7 +194,6 @@ async fn copy_provider_defaults(
             isolated[field] = json!({ (provider): record });
         }
     }
-    isolated["model"] = model;
     Ok(())
 }
 
@@ -339,6 +355,41 @@ mod tests {
         assert!(!mapped.contains_key("mcp"));
         assert_eq!(Version::parse("opencode v2.0.12"), Some(Version::V2));
         assert_eq!(Version::parse("1.1.19"), Some(Version::V1));
+        Ok(())
+    }
+
+    #[test]
+    fn selected_provider_is_copied_and_credentials_are_protected() -> Result<()> {
+        let mut defaults = Map::new();
+        merge_defaults(
+            &mut defaults,
+            json!({
+                "model": "default/model",
+                "provider": {
+                    "default": {"options": {"baseURL": "https://default.test"}},
+                    "selected": {"options": {"baseURL": "https://selected.test", "apiKey": "secret-value"}}
+                }
+            }),
+        );
+        let mut isolated = isolated_config(Version::V1);
+        let mut command = Command::new("opencode");
+        copy_model_provider(
+            Version::V1,
+            &mut command,
+            &mut isolated,
+            &defaults,
+            Some("selected"),
+        )?;
+        assert!(isolated["provider"].get("default").is_none());
+        assert_eq!(
+            isolated["provider"]["selected"]["options"]["baseURL"],
+            "https://selected.test"
+        );
+        assert_eq!(
+            isolated["provider"]["selected"]["options"]["apiKey"],
+            "{env:CAPTERM_OPENCODE_PROVIDER_CREDENTIAL_0}"
+        );
+        assert!(!isolated.to_string().contains("secret-value"));
         Ok(())
     }
 }

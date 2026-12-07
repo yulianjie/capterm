@@ -48,6 +48,12 @@ pub(crate) struct CoordinatorChoice {
 }
 
 impl CoordinatorChoice {
+    pub(crate) fn profile_id(&self) -> String {
+        self.distribution
+            .as_ref()
+            .map_or_else(|| LOCAL_PROFILE.to_owned(), |d| format!("wsl:{d}"))
+    }
+
     pub(crate) fn label(&self) -> String {
         let cli = self.cli.map_or("自动", BotCli::label);
         match &self.distribution {
@@ -312,6 +318,10 @@ impl BotRun {
 pub(crate) struct BotConversation {
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
+    #[serde(default)]
+    pub(crate) instructions: String,
+    #[serde(default)]
+    pub(crate) working_dir: String,
     pub(crate) id: String,
     pub(crate) title: String,
     #[serde(default)]
@@ -342,6 +352,10 @@ pub(crate) struct BotConversation {
 struct StoredBotConversation {
     #[serde(default)]
     coordinator: CoordinatorChoice,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    working_dir: String,
     id: String,
     title: String,
     #[serde(default)]
@@ -371,6 +385,8 @@ impl From<StoredBotConversation> for BotConversation {
         let legacy_members_missing = stored.members.is_none();
         Self {
             coordinator: stored.coordinator,
+            instructions: stored.instructions,
+            working_dir: stored.working_dir,
             id: stored.id,
             title: stored.title,
             members: stored.members.unwrap_or_default(),
@@ -557,6 +573,9 @@ impl BotStore {
                 .iter_mut()
                 .find(|r| r.id == id)
                 .context("会话已不存在。")?;
+            if thread.coordinator.distribution != choice.distribution {
+                thread.working_dir.clear();
+            }
             thread.coordinator = choice.clone();
         }
         self.default_coordinator = choice;
@@ -786,6 +805,39 @@ impl BotStore {
         Ok(())
     }
 
+    pub(crate) fn configure_conversation(
+        &mut self,
+        id: &str,
+        instructions: String,
+        working_dir: String,
+    ) -> Result<()> {
+        ensure!(instructions.len() <= 64 * 1024, "默认指令不能超过 64 KiB。");
+        ensure!(!instructions.contains('\0'), "默认指令含有无效字符。");
+        ensure!(working_dir.len() <= 4096, "工作目录过长。");
+        ensure!(
+            !working_dir.chars().any(char::is_control),
+            "工作目录不能包含控制字符。"
+        );
+        let room = self
+            .conversations
+            .iter_mut()
+            .find(|room| room.id == id)
+            .context("会话已不存在")?;
+        let is_wsl = room.coordinator.distribution.is_some();
+        ensure!(
+            working_dir.is_empty()
+                || if is_wsl {
+                    working_dir.starts_with('/')
+                } else {
+                    Path::new(&working_dir).is_absolute()
+                },
+            "请输入当前运行环境中的绝对路径。"
+        );
+        room.working_dir = working_dir;
+        room.instructions = instructions;
+        Ok(())
+    }
+
     pub(crate) fn create_conversation(&mut self, title: &str) -> Result<String> {
         let title = title.trim();
         let title = if title.is_empty() {
@@ -798,6 +850,8 @@ impl BotStore {
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
             coordinator: self.default_coordinator.clone(),
+            instructions: String::new(),
+            working_dir: String::new(),
             id: id.clone(),
             title: title.to_owned(),
             members: Vec::new(),

@@ -1,4 +1,5 @@
 mod chrome;
+mod conversation_settings;
 mod flow;
 mod form;
 mod inspector;
@@ -71,8 +72,7 @@ impl BotWorkspaceUi {
                 .submit_on_enter(true)
                 .placeholder("与主助手对话，输入 @ 指定助手…")
         });
-        let model =
-            cx.new(|cx| InputState::new(window, cx).placeholder("留空时使用任务助手的默认模型"));
+        let model = cx.new(|cx| InputState::new(window, cx).placeholder("留空时使用默认模型"));
         let composer_events =
             cx.subscribe_in(
                 &composer,

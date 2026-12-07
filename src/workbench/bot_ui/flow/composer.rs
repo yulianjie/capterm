@@ -78,10 +78,17 @@ impl Workbench {
         };
         let model_value = self.bot_ui.model.read(cx).value();
         let model_bot = direct.cloned().or_else(|| {
-            parsed.and_then(|mut message| {
-                (message.assistants.len() == 1).then(|| message.assistants.remove(0))
+            parsed.as_ref().and_then(|message| {
+                (message.assistants.len() == 1 && !message.everyone)
+                    .then(|| message.assistants[0].clone())
             })
         });
+        let coordinator_model = replying.is_none()
+            && direct.is_none()
+            && (value.trim().is_empty()
+                || parsed
+                    .as_ref()
+                    .is_some_and(|message| !message.everyone && message.assistants.is_empty()));
         let suggestions = self.composer_mentions(thread, cx);
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
@@ -190,9 +197,10 @@ impl Workbench {
                                     cx,
                                 ))
                             })
-                            .when(self.bot_ui.show_model, |box_| {
+                            .when(self.bot_ui.show_model && replying.is_none(), |box_| {
                                 box_.child(self.bot_composer_model_field(
                                     model_bot,
+                                    coordinator_model,
                                     &model_value,
                                     p,
                                     cx,
@@ -252,7 +260,11 @@ impl Workbench {
                                     .pt(px(3.))
                                     .pb(px(6.))
                                     .when(minimal, |tools| {
-                                        tools.child(self.bot_compact_composer_tools(p, cx))
+                                        tools.child(self.bot_compact_composer_tools(
+                                            replying.is_none(),
+                                            p,
+                                            cx,
+                                        ))
                                     })
                                     .when(!minimal, |tools| {
                                         tools
@@ -267,27 +279,29 @@ impl Workbench {
                                                     view.open_composer_mentions(window, cx)
                                                 })),
                                             )
-                                            .child(
-                                                composer_tool(
-                                                    "bot-model-toggle",
-                                                    IconName::Sparkles,
-                                                    if model_value.is_empty() {
-                                                        "模型：默认".to_owned()
-                                                    } else {
-                                                        format!("模型：{model_value}")
-                                                    },
-                                                    p,
+                                            .when(replying.is_none(), |tools| {
+                                                tools.child(
+                                                    composer_tool(
+                                                        "bot-model-toggle",
+                                                        IconName::Sparkles,
+                                                        if model_value.is_empty() {
+                                                            "模型：默认".to_owned()
+                                                        } else {
+                                                            format!("模型：{model_value}")
+                                                        },
+                                                        p,
+                                                    )
+                                                    .dropdown_caret(true)
+                                                    .max_w(px(160.))
+                                                    .min_w_0()
+                                                    .when(self.bot_ui.show_model, |tool| {
+                                                        tool.bg(p.hover)
+                                                    })
+                                                    .on_click(cx.listener(|view, _, window, cx| {
+                                                        view.toggle_composer_model(window, cx)
+                                                    })),
                                                 )
-                                                .dropdown_caret(true)
-                                                .max_w(px(160.))
-                                                .min_w_0()
-                                                .when(self.bot_ui.show_model, |tool| {
-                                                    tool.bg(p.hover)
-                                                })
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.toggle_composer_model(window, cx)
-                                                })),
-                                            )
+                                            })
                                             .child(
                                                 composer_tool(
                                                     "bot-attachment",
@@ -348,16 +362,23 @@ impl Workbench {
             )
     }
 
-    fn bot_compact_composer_tools(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn bot_compact_composer_tools(
+        &self,
+        show_model: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let weak = cx.weak_entity();
         icon_tool("bot-compact-tools", IconName::Plus, "输入工具", p).dropdown_menu(
             move |menu, _, _| {
                 menu.item(menu_action("@ 成员", &weak, |view, window, cx| {
                     view.open_composer_mentions(window, cx)
                 }))
-                .item(menu_action("模型…", &weak, |view, window, cx| {
-                    view.toggle_composer_model(window, cx)
-                }))
+                .when(show_model, |menu| {
+                    menu.item(menu_action("模型…", &weak, |view, window, cx| {
+                        view.toggle_composer_model(window, cx)
+                    }))
+                })
                 .item(menu_action("附件…", &weak, |view, window, cx| {
                     view.pick_bot_attachment(window, cx)
                 }))
@@ -368,31 +389,33 @@ impl Workbench {
     fn bot_composer_model_field(
         &self,
         bot: Option<String>,
+        coordinator: bool,
         value: &str,
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let label = if coordinator {
+            "主助手模型"
+        } else {
+            "本轮任务模型"
+        };
         row()
             .gap(px(6.))
             .px(px(8.))
             .pt(px(6.))
             .min_w_0()
-            .child(muted("本轮任务模型", p).flex_shrink_0())
-            .child(
-                input(&self.bot_ui.model, "本轮任务模型", p)
-                    .flex_1()
-                    .min_w_0(),
-            )
-            .when_some(bot, |row, bot| {
+            .child(muted(label, p).flex_shrink_0())
+            .child(input(&self.bot_ui.model, label, p).flex_1().min_w_0())
+            .when(bot.is_some() || coordinator, |row| {
                 row.child(
-                    icon_tool(
+                    composer_tool(
                         "bot-turn-discover-models",
                         IconName::ListChecks,
-                        "查看此助手可用的模型",
+                        "选择模型",
                         p,
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_composer_model_picker(&bot, window, cx)
+                        view.open_composer_model_picker(bot.as_deref(), window, cx)
                     })),
                 )
             })

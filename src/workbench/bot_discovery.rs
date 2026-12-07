@@ -1,6 +1,6 @@
 use super::Workbench;
 use crate::{
-    bot::{BotCli, LOCAL_PROFILE, models},
+    bot::{BotCli, CoordinatorChoice, LOCAL_PROFILE, local_agent, models},
     folder_picker,
     ssh::Connection,
 };
@@ -36,7 +36,7 @@ struct CatalogKey {
     route: String,
     cwd: String,
     executable: String,
-    cli: BotCli,
+    cli: Option<BotCli>,
 }
 
 struct CachedCatalog {
@@ -254,7 +254,7 @@ impl Workbench {
     pub(super) fn discover_bot_models(
         &mut self,
         profile: &str,
-        cli: BotCli,
+        cli: Option<BotCli>,
         executable: &str,
         cwd: &str,
         refresh: bool,
@@ -300,6 +300,22 @@ impl Workbench {
             window,
             cx,
             move |target| async move {
+                let cli = match cli {
+                    Some(cli) => cli,
+                    None => {
+                        let distribution = match &target {
+                            Target::Local => None,
+                            Target::Wsl(distro) => Some(distro.clone()),
+                            Target::Ssh(_) => return Err(anyhow!("自动选择 CLI 不支持远程主机")),
+                        };
+                        local_agent::resolve_coordinator_cli(&CoordinatorChoice {
+                            cli: None,
+                            distribution,
+                            executable: executable.clone(),
+                        })
+                        .await?
+                    }
+                };
                 let found = match target {
                     Target::Local => models::discover_local(cli, &executable, &cwd).await?,
                     Target::Ssh(c) => models::discover_remote(&c, cli, &executable, &cwd).await?,
@@ -335,7 +351,7 @@ mod tests {
             route: "route".into(),
             cwd: format!("/work/{i}"),
             executable: String::new(),
-            cli: BotCli::Codex,
+            cli: Some(BotCli::Codex),
         };
         let catalog = |n| Catalog {
             models: Arc::from(["x".repeat(n)]),

@@ -18,6 +18,21 @@ use crate::bot::{
 
 const MAX_ASSIGNMENTS: usize = 16;
 
+fn coordinator_turn_model<'a>(
+    prompt: &str,
+    model: Option<&'a str>,
+    direct: bool,
+    bots: &[BotDefinition],
+) -> Option<&'a str> {
+    if direct {
+        return None;
+    }
+    let addressed = parse_message(prompt, None, bots).ok()?;
+    (!addressed.everyone && addressed.assistants.is_empty())
+        .then_some(model)
+        .flatten()
+}
+
 pub(super) struct Assignment {
     pub(super) bot_id: String,
     pub(super) task: String,
@@ -246,6 +261,21 @@ impl Workbench {
         let context = thread.coordinator_context(&live.id);
         let request = live.text.clone();
         let choice = thread.coordinator.clone();
+        let instructions = thread.instructions.clone();
+        let working_dir = thread.working_dir.clone();
+        let model = thread
+            .turns
+            .iter()
+            .find(|turn| turn.id == live.id)
+            .and_then(|turn| {
+                coordinator_turn_model(
+                    &turn.prompt,
+                    turn.model.as_deref(),
+                    thread.direct_bot_id.is_some(),
+                    &self.bot_store.bots,
+                )
+                .map(str::to_owned)
+            });
         let limit = thread
             .task_limits
             .get(&live.id)
@@ -262,7 +292,18 @@ impl Workbench {
         let room = room.to_owned();
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = coordinate(&choice, &request, &bots, &context, allow, cancelled).await;
+            let result = coordinate(
+                &choice,
+                &request,
+                &instructions,
+                &working_dir,
+                model.as_deref(),
+                &bots,
+                &context,
+                allow,
+                cancelled,
+            )
+            .await;
             let _ = events
                 .send(Event::MainChat(ChatEvent::Decision { room, turn, result }))
                 .await;
@@ -287,7 +328,7 @@ impl Workbench {
                     }
                     Ok((_, CoordinatorDecision::Assign { bot_id, task, model })) => {
                         let binding = bindings.get(&bot_id).map(String::as_str);
-                        let assignment = Assignment { bot_id, task, model: live.model.clone().or(model) };
+                        let assignment = Assignment { bot_id, task, model };
                         if let Err(error) = self.queue_assignment(&room, assignment, binding, window, cx) {
                             self.finish_main_turn(&room, BotRunStatus::Failed, format!("{error:#}"), String::new(), cx);
                         }
@@ -397,7 +438,6 @@ impl Workbench {
                 "计划中的助手配置已更改。"
             );
         }
-        let model = live.model.clone();
         let ids = self.change_bot_store(
             |store| {
                 let mut ids: Vec<String> = Vec::new();
@@ -411,7 +451,7 @@ impl Workbench {
                         &turn,
                         &item.bot_id,
                         &item.task,
-                        model.as_deref().or(item.model.as_deref()),
+                        item.model.as_deref(),
                         TaskCaller::Coordinator,
                     )?;
                     let dependencies = item
@@ -1593,6 +1633,30 @@ mod scheduling_tests {
                 binding: String::new(),
             })
             .collect()
+    }
+    #[test]
+    fn restored_peer_work_keeps_addressed_models_away_from_coordinator() {
+        let bot: BotDefinition = serde_json::from_value(
+            json!({"id":"alpha","name":"Alpha", "profile_id":"local:", "working_dir":"~"}),
+        )
+        .unwrap();
+        let bots = [bot];
+        assert_eq!(
+            coordinator_turn_model("Review this", Some("main-model"), false, &bots),
+            Some("main-model")
+        );
+        assert_eq!(
+            coordinator_turn_model("@Alpha Review this", Some("assistant-model"), false, &bots),
+            None
+        );
+        assert_eq!(
+            coordinator_turn_model("@全体 Review this", Some("assistant-model"), false, &bots),
+            None
+        );
+        assert_eq!(
+            coordinator_turn_model("Review this", Some("assistant-model"), true, &bots),
+            None
+        );
     }
     #[test]
     fn dispatches_independent_tasks_while_honoring_dependencies_and_bot_exclusivity() {
