@@ -1,0 +1,1284 @@
+/* CapTerm Bot 协作工作台 · 交互原型
+ * 场景与 URL 参数见 bot.html 顶部注释；设计说明见 ../bot.md（第 7–9 节是尺寸、调整大小与折叠规则）。
+ * 只依赖 bot-data.js 和两份图标表，不用框架：状态集中在 S，改状态后重画受影响的区域。 */
+(function () {
+  'use strict';
+
+  const D = window.BOT_DATA;
+  const P = new URLSearchParams(location.search);
+  const root = document.documentElement;
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const STATIC = P.has('static');
+  if (STATIC) root.setAttribute('data-static', '');
+  const SCENE = ['group', 'task', 'dm', 'done', 'new'].includes(P.get('scene')) ? P.get('scene') : 'group';
+  const LIVE = SCENE === 'group' || SCENE === 'task' || SCENE === 'new';
+
+  /* ============ 小工具 ============ */
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const ic = (n, c) => `<svg class="i${c ? ' ' + c : ''}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const LOGO = '<svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="5" cy="16" r="2.6" fill="none" stroke="var(--route)" stroke-width="1.8"/><path d="M7.1 14.5 14.2 8.1" stroke="var(--route)" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.4" cy="6.2" r="3.4" fill="var(--route)"/></svg>';
+
+  /* ============ 场景数据 ============ */
+  const bots = JSON.parse(JSON.stringify(D.bots));
+  const convs = D.conversations.map((c) => Object.assign({}, c));
+  let tasks = D.tasks.map((t) => Object.assign({}, t));
+  let waits = [];
+
+  if (LIVE) {
+    waits = [{ task: 21, bot: 'db', text: '确认迁移方式', where: '发布 shop-api v0.2.2', since: '22 秒' }];
+  } else {
+    // 第 3 轮已于 09:29:08 结束
+    tasks = tasks.map((t) => Object.assign({}, t, D.doneTasks[t.id], { activity: '', dep: '' }));
+    for (const b of Object.values(bots)) {
+      if (!b.coordinator && b.state !== 'offline') { b.state = 'idle'; b.stateText = '待命 · ' + b.where; }
+    }
+    Object.assign(convs[0], { status: 'done', time: '09:29', preview: '主助手：v0.2.2 已部署到 staging，冒烟测试 24 项通过' });
+    if (SCENE === 'dm') {
+      Object.assign(bots.opsdev, { state: 'waiting', stateText: '等待你 · 技能加载失败' });
+      waits = [{ task: 30, bot: 'opsdev', text: '技能加载失败', where: '私聊', since: '刚刚' }];
+    }
+  }
+
+  // 私聊页：ops-dev 在所有会话里的任务
+  const dmTasks = [
+    { id: 30, title: '为 add_custom 补 bf16 支持', owner: 'opsdev', caller: 'me', status: 'waiting', start: '10:05:20', elapsed: '00:20', conv: '私聊',
+      report: '助手报告：受阻 · 技能 ops-registry-invoke-workflow 加载失败' },
+    { id: 29, title: '你会干什么', owner: 'opsdev', caller: 'me', status: 'done', start: '10:02:09', elapsed: '0:18', conv: '私聊', report: '助手报告：已完成 · 按 agent.md 回答' },
+    { id: 12, title: 'bf16 精度比对', owner: 'opsdev', caller: 'coord', status: 'done', elapsed: '6:02', conv: '算子 bf16 支持', report: '助手报告：已完成 · 36 组全部通过' },
+    { id: 9, title: 'add_custom tiling 设计', owner: 'opsdev', caller: 'coord', status: 'done', elapsed: '11:40', conv: '算子 bf16 支持', report: '助手报告：已完成 · 设计写入 docs/tiling.md' }
+  ];
+  const listTasks = () => (SCENE === 'dm' ? dmTasks : tasks);
+  const T = (id) => listTasks().find((t) => t.id === id) || tasks.find((t) => t.id === id) || D.earlierTasks.find((t) => t.id === id);
+
+  const ST = {
+    queued: ['circle', '待执行'], running: ['loader-circle', '运行中'], waiting: ['circle-pause', '等待你'],
+    done: ['circle-check', '已完成'], failed: ['circle-x', '失败'], cancelled: ['circle-slash', '已取消'], interrupted: ['unplug', '已中断']
+  };
+  const st = (s, label = true) => `<span class="st ${s}" title="${ST[s][1]}">${ic(ST[s][0])}${label ? `<b>${ST[s][1]}</b>` : ''}</span>`;
+
+  /* ============ 头像、航线 ============ */
+  function av(id, size = 28, o = {}) {
+    if (id === 'me') return `<span class="av round me s${size}" title="你">你</span>`;
+    const b = bots[id];
+    if (b.coordinator) {
+      return `<span class="av round coord s${size}" title="主助手">${LOGO}${size >= 20 ? `<span class="star">${ic('star')}</span>` : ''}</span>`;
+    }
+    const latin = /^[A-Za-z]/.test(b.initial);
+    const working = o.pres && b.state === 'working';
+    const pres = o.pres && !working ? `<span class="pres ${b.state}"></span>` : '';
+    return `<span class="av s${size}${latin ? ' latin' : ''}${working ? ' working' : ''}" data-tone="${b.tone}" title="${esc(b.name)}">${b.initial}${pres}</span>`;
+  }
+  // 协作会话的群头像：成员首字 2 × 2 拼合
+  function gav(members, size, badge) {
+    const m = members.slice(0, 4);
+    const style = m.length === 1 ? 'grid-template-columns:1fr' : m.length === 2 ? 'grid-template-rows:1fr' : '';
+    const cells = m.map((id, i) => `<i data-tone="${bots[id].tone}"${m.length === 3 && i === 0 ? ' style="grid-row:span 2"' : ''}>${bots[id].initial.charAt(0)}</i>`).join('');
+    return `<span class="gav${size === 32 ? ' s32' : ''}" style="${style}">${cells}${badge || ''}</span>`;
+  }
+  const convIcon = (s) => (s === 'waiting' ? st('waiting', false) : s === 'running' ? st('running', false) : s === 'failed' ? st('failed', false) : '');
+  function route(b) {
+    if (b.coordinator) return `<span class="mroute"><span class="rhop origin">${ic('laptop')}本机</span></span>`;
+    if (b.kind !== 'ssh') return `<span class="mroute"><span class="rhop origin">${ic(b.kind === 'wsl' ? 'square-terminal' : 'laptop')}${esc(b.host)}</span></span>`;
+    return `<span class="mroute">${b.route.map((h, i) => (i === 0
+      ? `<span class="rhop origin">${ic('laptop')}${h}</span>`
+      : `<span class="rleg"><span class="rseg"></span><span class="rhop${i === b.route.length - 1 ? ' target' : ''}"><span class="nd"></span>${h}</span></span>`)).join('')}</span>`;
+  }
+  const locOf = (b) => (b.kind === 'ssh' ? `${b.where}:${b.dir}` : b.kind === 'wsl' ? `WSL:${b.dir}` : b.dir);
+  const fullLoc = (b) => (b.kind === 'ssh' ? `${b.host}:${b.dir}` : b.kind === 'wsl' ? `WSL · ${b.dir}` : `本机 · ${b.dir}`);
+
+  /* ============ 尺寸档位与面板形态（bot.md 第 7 节） ============ */
+  const TIERS = ['xs', 's', 'm', 'l', 'xl'];
+  const TMIN = { xs: 0, s: 640, m: 900, l: 1200, xl: 1440 };
+  const HTS = ['short', 'mid', 'tall'];
+  const HMIN = { short: 0, mid: 600, tall: 760 };
+  const HYST = STATIC ? 0 : 24; // 档位回差：变窄立即切换，变宽要多出 24px 才恢复（导出画板时不用回差，保证落在目标档位）
+  const DEF = {
+    xl: { left: 'open', right: 'docked', navW: 256, panelW: 360, cmin: 560 },
+    l: { left: 'open', right: 'docked', navW: 232, panelW: 320, cmin: 520 },
+    m: { left: 'open', right: 'rail', navW: 232, panelW: 320, cmin: 480 },
+    s: { left: 'rail', right: 'closed', navW: 256, panelW: 380, cmin: 0 },
+    xs: { left: 'hidden', right: 'closed', navW: 300, panelW: 0, cmin: 0 }
+  };
+
+  const S = {
+    theme: P.get('theme') === 'dark' ? 'dark' : 'light',
+    tier: null, htier: null, L: null,
+    leftPref: {}, rightPref: {},        // 每个档位分别记住左右栏形态
+    navW: null, panelW: null, graphH: null, cmpH: null, cmpBig: false, // 拖动得到的偏好尺寸（全局）
+    navOverlay: false, panelOverlay: false,
+    tab: P.get('tab') || (SCENE === 'task' || SCENE === 'dm' ? 'detail' : 'tasks'),
+    sel: SCENE === 'task' ? { kind: 'task', id: 26 } : SCENE === 'dm' ? { kind: 'bot', id: 'opsdev' } : null,
+    dtab: 'activity',
+    strip: P.get('strip') ? P.get('strip') === 'open' : null, // null = 按 6.4 的默认规则
+    stripGone: false,
+    nsec: { wait: true, conv: true, bots: true, hidden: false },
+    tgroup: {},
+    graph: null,                       // null = 按高度档默认
+    turns: { 1: false, 2: false, 3: true },
+    proc: {},
+    work: {},
+    workDone: {},
+    handoff: true,
+    members: { db: SCENE === 'done' },
+    view: 'list',
+    answered: SCENE === 'done' ? '改为分批回填' : null,
+    zoom: null, pan: { x: 0, y: 0 },
+    gfull: false, pzoom: false,
+    dlg: SCENE === 'new',
+    menu: null
+  };
+  TIERS.forEach((t) => { S.leftPref[t] = DEF[t].left; S.rightPref[t] = DEF[t].right; });
+  const FL = P.get('left'), FR = P.get('right');
+  if (['open', 'rail', 'hidden'].includes(FL)) TIERS.forEach((t) => (S.leftPref[t] = FL));
+  if (['docked', 'rail', 'closed'].includes(FR)) TIERS.forEach((t) => (S.rightPref[t] = FR));
+  if (FR === 'overlay') S.panelOverlay = true;
+
+  function stepTier(list, min, cur, v) {
+    let raw = list[0];
+    for (const t of list) if (v >= min[t]) raw = t;
+    if (!cur) return raw;
+    let ci = list.indexOf(cur);
+    const ri = list.indexOf(raw);
+    if (ri <= ci) return raw;
+    while (ci < ri && v >= min[list[ci + 1]] + HYST) ci++;
+    return list[ci];
+  }
+
+  // 7.3：先把面板压到最小宽度，仍放不下就按「右栏停靠 → 右栏图标栏 → 左栏头像栏 → 隐藏图标栏 → 隐藏头像栏」折叠
+  function resolve() {
+    const W = innerWidth, t = S.tier, d = DEF[t];
+    let left = S.leftPref[t], right = S.rightPref[t];
+    if (t === 's' && left === 'open') left = 'rail';
+    if (t === 'xs' && left !== 'hidden') left = 'hidden';
+    if ((t === 's' || t === 'xs') && right !== 'closed') right = 'closed';
+    let navW = clamp(S.navW == null ? d.navW : S.navW, 200, 360);
+    const pmax = Math.max(300, Math.min(600, Math.floor(W * 0.45)));
+    let panelW = clamp(S.panelW == null ? d.panelW || 320 : S.panelW, 300, pmax);
+    const lw = () => (left === 'open' ? navW + 1 : left === 'rail' ? 57 : 0);
+    const rw = () => (right === 'docked' ? panelW + 1 : right === 'rail' ? 44 : 0);
+    const fits = () => W - lw() - rw() >= d.cmin;
+    if (!fits() && right === 'docked') panelW = Math.max(300, W - d.cmin - lw() - 1);
+    if (!fits() && left === 'open') navW = Math.max(200, W - d.cmin - rw() - 1);
+    const steps = [
+      () => { if (right === 'docked') right = 'rail'; },
+      () => { if (left === 'open') left = 'rail'; },
+      () => { if (right === 'rail') right = 'closed'; },
+      () => { if (left === 'rail') left = 'hidden'; }
+    ];
+    for (const s of steps) { if (fits()) break; s(); }
+    return { left, right, navW, panelW, W, H: innerHeight };
+  }
+  const panelMode = () => (S.panelOverlay ? (S.tier === 'xs' ? 'page' : 'overlay') : S.L.right === 'docked' ? 'docked' : null);
+  const canDock = () => S.tier === 'm' && innerWidth - (S.L.left === 'open' ? S.L.navW + 1 : S.L.left === 'rail' ? 57 : 0) - 301 >= DEF.m.cmin;
+
+  function applyLayout() {
+    const L = (S.L = resolve());
+    const app = $('#app'), ws = $('#ws');
+    app.dataset.tier = root.dataset.tier = S.tier;
+    app.dataset.htier = S.htier;
+    const navCol = L.left === 'open' ? L.navW : L.left === 'rail' ? 56 : 0;
+    const panelCol = panelMode() === 'docked' ? L.panelW : 0;
+    ws.style.setProperty('--nav-col', navCol + 'px');
+    ws.style.setProperty('--nav-split', navCol ? '1px' : '0px');
+    ws.style.setProperty('--panel-col', panelCol + 'px');
+    ws.style.setProperty('--panel-split', panelCol ? '1px' : '0px');
+    ws.style.setProperty('--prail-col', L.right === 'rail' ? '44px' : '0px');
+    ws.dataset.prail = L.right === 'rail' ? 'on' : 'off';
+    const ow = S.tier === 's' || S.tier === 'xs'
+      ? clamp(S.panelW == null ? Math.min(380, L.W - 56) : S.panelW, 280, L.W - 56)
+      : clamp(L.panelW, 280, L.W - 56);
+    ws.style.setProperty('--overlay-panel-w', ow + 'px');
+    ws.style.setProperty('--overlay-nav-w', (S.tier === 'xs' ? Math.min(300, L.W - 48) : Math.min(256, L.W - 48)) + 'px');
+    const sn = $('[data-split="nav"]'), spn = $('[data-split="panel"]');
+    sn.toggleAttribute('data-off', L.left !== 'open' || S.navOverlay);
+    spn.toggleAttribute('data-off', !panelCol);
+    sn.setAttribute('aria-valuenow', navCol);
+    spn.setAttribute('aria-valuenow', panelCol);
+    $('#scrim').classList.toggle('on', S.navOverlay || S.panelOverlay);
+  }
+
+  /* ============ 标题栏 ============ */
+  function renderTitlebar() {
+    const leftOn = S.L.left !== 'hidden' || S.navOverlay;
+    const rightOn = !!panelMode();
+    $('#titlebar').innerHTML = `
+      <div class="tb-left">
+        <svg class="logo" viewBox="0 0 22 22" aria-hidden="true"><circle cx="5" cy="16" r="2.6" fill="none" stroke="var(--route)" stroke-width="1.8"/><path d="M7.1 14.5 14.2 8.1" stroke="var(--route)" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.4" cy="6.2" r="3.4" fill="var(--route)"/></svg>
+        <span class="app-name">CapTerm</span>
+        <div class="seg-ctl mode-switch" role="tablist" aria-label="工作模式">
+          <button role="tab" aria-pressed="false" title="终端 (Ctrl+Shift+M)">${ic('square-terminal', 'sm')}<span class="ml">终端</span></button>
+          <button role="tab" aria-pressed="true" title="Bot (Ctrl+Shift+M)">${ic('bot', 'sm')}<span class="ml">Bot</span></button>
+        </div>
+      </div>
+      <button class="quick" title="搜索 (Ctrl+Shift+P)">${ic('search', 'sm')}<span class="quick-text">搜索会话、助手、任务和消息</span><span class="kbds"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd></span></button>
+      <div class="tb-right">
+        <button class="icon-btn" data-act="toggle-left" aria-pressed="${leftOn}" title="左栏 (Ctrl+Shift+E)">${ic('panel-left')}</button>
+        <button class="icon-btn" data-act="toggle-right" aria-pressed="${rightOn}" title="右栏 (Ctrl+Shift+B)">${ic('panel-right')}</button>
+        <span class="divider-v"></span>
+        <button class="icon-btn" title="通知">${ic('bell')}</button>
+        <button class="icon-btn" data-act="theme" title="切换深色 / 浅色主题 (Ctrl+Shift+L)">${ic(S.theme === 'dark' ? 'sun' : 'moon')}</button>
+        <button class="icon-btn" title="设置 (Ctrl+,)">${ic('settings')}</button>
+        <div class="win-ctl" aria-hidden="true"><span>${ic('minus')}</span><span>${ic('square')}</span><span class="close">${ic('x')}</span></div>
+      </div>`;
+  }
+
+  /* ============ 左栏 ============ */
+  function renderNav() {
+    const nav = $('#nav'), L = S.L;
+    const overlay = S.navOverlay;
+    nav.hidden = !overlay && L.left === 'hidden';
+    nav.className = 'nav' + (overlay ? ' overlay' : L.left === 'rail' ? ' as-rail' : '');
+    nav.innerHTML = nav.hidden ? '' : !overlay && L.left === 'rail' ? navRail() : navFull(overlay);
+  }
+  const selConv = (id) => SCENE !== 'dm' && id === 'c1';
+  const selBot = (id) => SCENE === 'dm' && id === 'opsdev';
+  function navFull(overlay) {
+    const sec = (key, title, count, body, caution) => `
+      <section class="nsec${S.nsec[key] ? ' open' : ''}">
+        <div class="nsec-h" data-act="sec" data-key="${key}" role="button" aria-expanded="${S.nsec[key]}">${ic('chevron-right', 'chev')}<span>${title}</span><span class="cnt${caution ? ' caution' : ''}">${count}</span></div>
+        <div class="nsec-b">${S.nsec[key] ? body : ''}</div>
+      </section>`;
+    const waitRows = waits.map((w) => `
+      <div class="nrow wait" data-act="wait" data-task="${w.task}" title="打开并滚动到卡片">
+        ${av(w.bot, 20)}
+        <div class="nb"><div class="l1"><span class="nm">${esc(bots[w.bot].name)} · ${esc(w.text)}</span></div><div class="l2"><span class="tx">${esc(w.where)}</span></div></div>
+        <span class="tm">${w.since}</span>
+      </div>`).join('');
+    const convRows = convs.map((c) => `
+      <div class="nrow conv${selConv(c.id) ? ' sel' : ''}${c.unread ? ' unread' : ''}" data-act="conv" data-conv="${c.id}">
+        ${gav(c.members, 28)}
+        <div class="nb">
+          <div class="l1"><span class="nm">${esc(c.title)}</span>${c.pinned ? ic('pin', 'pin') : ''}<span class="tm">${c.time}</span></div>
+          <div class="l2${c.status === 'waiting' ? ' caution' : ''}">${convIcon(c.status)}<span class="tx">${esc(c.preview)}</span></div>
+        </div>
+      </div>`).join('');
+    const botRow = (b) => `
+      <div class="nrow bot${selBot(b.id) ? ' sel' : ''}" data-act="bot" data-bot="${b.id}">
+        ${av(b.id, 28, { pres: true })}
+        <div class="nb"><div class="l1"><span class="nm">${esc(b.name)}</span></div><div class="l2${b.state === 'waiting' ? ' caution' : ''}"><span class="tx">${esc(b.stateText)}</span></div></div>
+        ${b.coordinator ? '' : `<div class="hover-acts"><button class="icon-btn sm" data-act="mention" data-v="${esc(b.name)}" title="在输入栏 @${esc(b.name)}">${ic('at-sign', 'sm')}</button></div>`}
+      </div>`;
+    const visible = Object.values(bots).filter((b) => !b.hidden);
+    const hidden = Object.values(bots).filter((b) => b.hidden);
+    return `
+      <div class="nav-top">
+        <label class="field">${ic('search', 'sm')}<input placeholder="搜索会话和助手" aria-label="搜索会话和助手"></label>
+        <div class="newbtn"><button data-act="new" title="新建协作会话 (Ctrl+Shift+N)">${ic('square-pen', 'sm')}</button><button data-act="new-menu" title="新建…">${ic('chevron-down', 'xs')}</button></div>
+        ${overlay ? `<button class="icon-btn" data-act="nav-close" title="关闭 (Esc)">${ic('x')}</button>` : ''}
+      </div>
+      <div class="nav-scroll">
+        ${waits.length ? sec('wait', '等待你', waits.length, waitRows, true) : ''}
+        ${sec('conv', '协作会话', convs.length, convRows)}
+        ${sec('bots', '助手', visible.length, visible.map(botRow).join(''))}
+        ${sec('hidden', '已隐藏', hidden.length, hidden.map(botRow).join(''))}
+      </div>`;
+  }
+  function navRail() {
+    const convBadge = (s) => (convIcon(s) ? `<span class="sbadge">${convIcon(s)}</span>` : '');
+    return `
+      <div class="rail-top"><button class="rail-btn" data-act="nav-expand" title="展开左栏 (Ctrl+Shift+E)">${ic('panel-left-open')}</button></div>
+      <div class="nav-scroll">
+        <button class="rail-btn" data-act="new" title="新建协作会话 (Ctrl+Shift+N)">${ic('square-pen')}</button>
+        ${waits.length ? `<button class="rail-btn" data-act="wait" data-task="${waits[0].task}" title="等待你 · ${waits.length} 项">${ic('inbox')}<span class="num-badge">${waits.length}</span></button>` : ''}
+        <span class="rail-sep"></span>
+        ${convs.map((c) => `<button class="rail-btn${selConv(c.id) ? ' sel' : ''}" data-act="conv" data-conv="${c.id}" title="${esc(c.title)}">${gav(c.members, 32, convBadge(c.status))}</button>`).join('')}
+        <span class="rail-sep"></span>
+        ${Object.values(bots).filter((b) => !b.hidden).map((b) => `<button class="rail-btn${selBot(b.id) ? ' sel' : ''}" data-act="bot" data-bot="${b.id}" title="${esc(b.name)} · ${esc(b.stateText)}">${av(b.id, 32, { pres: true })}</button>`).join('')}
+      </div>`;
+  }
+
+  /* ============ 会话头 ============ */
+  function renderHead() {
+    const h = $('#flow-head'), t = S.tier;
+    const docked = panelMode() === 'docked';
+    const menuBtn = S.L.left === 'hidden' ? `<button class="icon-btn" data-act="nav-open" title="会话与助手 (Ctrl+Shift+E)">${ic('menu')}</button>` : '';
+    const more = `<button class="icon-btn" data-act="head-menu" title="更多">${ic('ellipsis')}</button>`;
+    if (SCENE === 'dm') {
+      const b = bots.opsdev;
+      h.innerHTML = `${menuBtn}${av('opsdev', 32, { pres: true })}
+        <div class="dm-name"><b>${esc(b.name)}</b><span>${esc(b.role)} · <span class="${b.state === 'waiting' ? 'caution-text' : ''}">${esc(b.stateText)}</span></span></div>
+        <div class="dm-meta">
+          <span class="chip" title="执行位置">${ic('server')}<span class="tx">${esc(b.where)}</span></span>
+          <span class="chip mono" title="工作目录">${ic('folder')}<span class="tx">${esc(b.dir)}</span></span>
+          <span class="chip" title="CLI 和模型">${ic('bot')}<span class="tx">${esc(b.model === '默认模型' ? b.cli : b.cli + ' · ' + b.model)}</span></span>
+        </div>
+        <span class="sp"></span>
+        <button class="icon-btn" title="在终端中打开 ops-dev 的工作目录">${ic('square-terminal')}</button>
+        <button class="icon-btn" title="编辑助手">${ic('square-pen')}</button>
+        ${docked ? '' : `<button class="icon-btn" data-act="board" title="助手资料 (Ctrl+Shift+B)">${ic('panel-right-open')}</button>`}
+        ${more}`;
+      return;
+    }
+    const conv = convs[0];
+    const nshow = { xl: 4, l: 4, m: 3, s: 3, xs: 0 }[t];
+    const mem = conv.members;
+    const avg = nshow ? `<button class="avg" data-act="tab" data-tab="members" title="成员：主助手、${mem.map((id) => bots[id].name).join('、')}">${mem.slice(0, nshow).map((id) => av(id, 24)).join('')}${mem.length > nshow ? `<span class="more">+${mem.length - nshow}</span>` : ''}</button>` : '';
+    const coord = t === 'xs' ? '' : t === 's'
+      ? `<button class="icon-btn" title="主助手 · 本机 · Codex CLI">${ic('star')}</button>`
+      : `<button class="coord-chip" title="主助手的运行环境和 CLI">${av('coord', 20)}<b>主助手</b><span class="sub">本机 · Codex CLI</span>${ic('chevron-down', 'xs')}</button>`;
+    const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${waits.length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
+    h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${board}${more}`;
+  }
+
+  /* ============ 协作进度条（6.4） ============ */
+  function stripOpen() {
+    if (S.htier === 'short') return false;
+    if (S.strip != null) return S.strip;
+    return !(panelMode() === 'docked' && S.tab === 'tasks');
+  }
+  function renderStrip() {
+    const el = $('#strip');
+    if (SCENE === 'dm' || S.stripGone) { el.className = 'strip'; el.innerHTML = ''; return; }
+    if (SCENE === 'done') {
+      el.className = 'strip';
+      el.innerHTML = `<div class="strip-h"><span class="run done">${ic('circle-check')}第 3 轮已完成</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
+      return;
+    }
+    const open = stripOpen();
+    const short = S.htier === 'short';
+    el.className = 'strip' + (open ? ' open' : '');
+    const counts = ['waiting', 'running', 'queued', 'done'].map((s) => {
+      const n = tasks.filter((t) => t.status === s).length;
+      return n ? `<span class="st ${s}" title="${n} 项${ST[s][1]}">${ic(ST[s][0])}<b>${n}</b><span class="lbl">${ST[s][1]}</span></span>` : '';
+    }).join('');
+    const tog = short ? `<span class="tog">第 3 轮</span>` : `<button class="tog" data-act="strip" aria-expanded="${open}" title="${open ? '收起为一行' : '展开每位助手的进度'}">${ic('chevron-right', 'chev')}第 3 轮</button>`;
+    let lanes = '';
+    if (open) {
+      const items = ['waiting', 'running', 'queued'].flatMap((s) => tasks.filter((t) => t.status === s));
+      const max = S.htier === 'tall' ? 4 : 2;
+      const shown = items.slice(0, max), rest = items.length - shown.length;
+      lanes = `<div class="lanes">${shown.map(lane).join('')}${rest > 0 ? `<button class="lane-more" data-act="board">另有 ${rest} 项 · 打开任务板 ${ic('arrow-right', 'xs')}</button>` : ''}</div>`;
+    }
+    el.innerHTML = `<div class="strip-h">${tog}<span class="run">${ic('loader-circle')}运行中 03:12</span><span class="counts">${counts}</span><span class="sp"></span></div>${lanes}`;
+  }
+  function lane(t) {
+    const b = bots[t.owner];
+    let act;
+    if (t.status === 'waiting') act = `<span class="act waiting">${ic('circle-pause')}<span class="tx">等待你：确认迁移方式</span><button class="btn xs" data-act="goto-ask">去处理</button></span>`;
+    else if (t.status === 'running') act = `<span class="act running${/[㐀-鿿]/.test(t.activity) ? ' ui' : ''}">${ic('loader-circle')}<span class="tx">${esc(t.activity)}</span></span>`;
+    else act = `<span class="act queued">${ic('circle')}<span class="tx">${esc(t.activity || t.dep)}</span></span>`;
+    return `<div class="lane" data-act="lane" data-task="${t.id}" title="#${t.id} ${esc(t.title)}">${av(t.owner, 20)}<span class="who">${esc(b.name)}</span><span class="task"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></span>${act}<span class="tm${t.status === 'waiting' ? ' caution' : ''}">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
+  }
+
+  /* ============ 消息流（6.5） ============ */
+  const toCoord = () => `→ ${av('coord', 16)}<b>主助手</b>`;
+  const tchip = (id) => `<button class="tchip" data-act="open-task" data-task="${id}" title="打开任务详情"><span class="id">#${id}</span><span class="tx">${esc(T(id).title)}</span></button>`;
+  function msg(key, author, o) {
+    o = o || {};
+    const name = author === 'me' ? '你' : bots[author].name;
+    const hdr = `<div class="msg-h"><span class="who">${esc(name)}</span>${o.to ? `<span class="to">${o.to}</span>` : ''}${o.chip || ''}<span class="tm">${o.time}</span></div>`;
+    const acts = author === 'me' ? '' : `<div class="acts">${[['reply', '回复'], ['copy', '复制'], ['scroll-text', '查看日志'], ['ellipsis', '更多']].map(([i, t]) => `<button class="icon-btn sm" title="${t}">${ic(i, 'sm')}</button>`).join('')}</div>`;
+    return `<div class="msg${author === 'me' ? ' me' : ''}${o.cls ? ' ' + o.cls : ''}" data-key="${key}"${o.id ? ` id="${o.id}"` : ''}>${av(author, 28)}<div class="msg-c">${hdr}${o.body ? `<div class="msg-b">${o.body}</div>` : ''}${o.cards || ''}</div>${acts}</div>`;
+  }
+  const TURNS = {
+    1: { time: '09:02', ask: '整理 v0.2.1..HEAD 的变更范围，评估这次发布的风险', bots: ['docs', 'verify'], tasks: [18, 19], meta: '2 项任务全部完成 · 用时 2 分 10 秒',
+      synth: '变更 17 个提交，包含 1 个数据库迁移（0042）。风险集中在迁移锁表，建议先在本地演练。',
+      rows: [[18, '变更范围已整理到 <code>notes/v0.2.2-scope.md</code>'], [19, '风险 3 项：迁移锁表（高）、依赖升级（中）、配置项改名（低）']] },
+    2: { time: '09:08', ask: '准备迁移 0042 并在本地演练', bots: ['db'], tasks: [20], meta: '1 项任务完成 · 用时 3 分 20 秒',
+      synth: '迁移脚本已在本地演练通过：回填 1.2 万行用时 1.4 秒，回滚脚本可用。',
+      rows: [[20, '演练通过，脚本 <code>migrations/0042_region_code.py</code>']] },
+    3: { time: '09:15', ask: 'v0.2.2 发 staging：先跑数据库迁移 0042，镜像构建好以后部署并做冒烟测试；同时起草发布说明', bots: ['db', 'deploy', 'docs', 'verify'] }
+  };
+  function turnSum(n) {
+    const t = TURNS[n];
+    const meta = n === 3 ? (LIVE ? (S.answered ? '运行中 03:12' : '运行中 03:12 · 1 项等待你') : '6 项任务全部完成 · 用时 14 分 08 秒') : t.meta;
+    return `<button class="turn-sum" data-key="turn${n}" data-act="turn" data-turn="${n}" title="展开第 ${n} 轮">${ic('chevron-right', 'chev')}<b>第 ${n} 轮</b><span class="tx">你：${esc(t.ask)}</span><span class="avg">${t.bots.map((id) => av(id, 16)).join('')}</span><span class="meta">${meta}</span></button>`;
+  }
+  const turnSep = (n) => `<div class="turn-sep" data-key="sep${n}"><button data-act="turn" data-turn="${n}" title="收起第 ${n} 轮">${ic('chevron-right', 'chev')}第 ${n} 轮 · ${TURNS[n].time}</button></div>`;
+  function synthCard(o) {
+    return `<div class="card synth"${o.id ? ` id="${o.id}"` : ''}><div class="card-h">${ic('circle-check', 'sm ok-text')}<span class="ttl">${o.title}</span><span class="muted">${o.meta}</span></div>
+      <div class="synth-b"><p>${o.conclusion}</p>${o.rows.map(([id, tx]) => `<div class="res-row">${st('done', false)}<button class="id" data-act="open-task" data-task="${id}">#${id}</button><span>${tx}</span></div>`).join('')}</div>
+      ${o.next ? `<div class="next"><span class="lbl">下一步</span>${o.next.map(([l, v]) => `<button class="btn xs" data-act="fill" data-v="${esc(v)}">${l}</button>`).join('')}</div>` : ''}</div>`;
+  }
+  function procFold(n) {
+    const t = TURNS[n];
+    const open = !!S.proc[n];
+    const tx = n === 3 ? '派工计划 · 6 项任务 · 1 次交接 · 你回答了 1 个问题' : `${t.tasks.length} 项任务 · ${t.tasks.map((id) => '#' + id).join(' ')}`;
+    return `<button class="turn-sum proc${open ? ' open' : ''}" data-key="proc${n}" data-act="proc" data-turn="${n}" title="${open ? '收起执行过程' : '展开执行过程'}">${ic('chevron-right', 'chev')}<b>执行过程</b><span class="avg">${t.bots.map((id) => av(id, 16)).join('')}</span><span class="tx">${tx}</span><span class="meta">${n === 3 ? '用时 14 分 08 秒' : t.meta.split(' · ')[1]}</span></button>`;
+  }
+  const WT = { 18: '09:02:20', 19: '09:02:24', 20: '09:08:15' };
+  function earlierTurn(n) {
+    const t = TURNS[n];
+    return turnSep(n)
+      + msg(`t${n}a`, 'me', { to: toCoord(), time: t.time + ':00', body: esc(t.ask) + '。' })
+      + procFold(n)
+      + (S.proc[n] ? t.tasks.map((id) => msg(`t${n}w${id}`, T(id).owner, { chip: tchip(id), time: WT[id], cards: workCard(id) })).join('') : '')
+      + msg(`t${n}b`, 'coord', { time: n === 1 ? '09:04:10' : '09:11:20', cards: synthCard({ title: `第 ${n} 轮汇总`, meta: t.meta, conclusion: t.synth, rows: t.rows }) });
+  }
+
+  function planCard() {
+    const rows = [21, 22, 23, 24, 25].map((id) => {
+      const t = T(id), b = bots[t.owner];
+      return `<div class="plan-row" data-act="open-task" data-task="${id}">
+        <span class="id">#${id}</span>
+        <span class="own">${av(t.owner, 20)}<span class="nm">${esc(b.name)}</span></span>
+        <span class="tt">${esc(t.title)}${t.dep && t.status === 'queued' ? `<small>${t.dep}</small>` : ''}</span>
+        ${st(t.status)}
+        <span class="tm">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
+    }).join('');
+    return `<div class="card plan"><div class="card-h">${ic('list-checks', 'sm')}<span class="ttl">派工计划</span><span class="muted">5 项 · 3 个依赖</span><span class="sp"></span></div>${rows}
+      <div class="card-note">${ic('corner-down-right')}<span>部署助手在 #22 中把 #26 镜像安全扫描转派给了验证助手</span></div></div>`;
+  }
+  const KIND_ICON = { cmd: 'terminal', read: 'file-text', edit: 'pencil', note: 'info', report: 'message-square-text', handoff: 'arrow-right-left' };
+  function wlines(lines, timeline) {
+    return `<div class="wlines">${lines.map((l) => `<div class="wline ${l.st} ${l.k}${timeline ? ' tline' : ''}">${timeline ? `<span class="time">${l.time || ''}</span>` : ''}${ic(l.st === 'run' ? 'loader-circle' : KIND_ICON[l.k] || 'info', 'ic')}<span class="tx">${esc(l.text)}</span><span class="dur">${esc(l.dur || '')}</span></div>`).join('')}</div>`;
+  }
+  function workCard(id) {
+    const t = T(id), w = D.work[id] || {}, b = bots[t.owner];
+    if (t.status === 'done' || t.status === 'cancelled') {
+      const open = !!S.workDone[id];
+      return `<div class="card work done${open ? ' open' : ''}"><div class="card-h" data-act="work-done" data-task="${id}" title="${open ? '收起' : '展开动态'}">${st(t.status)}<span class="muted ellipsis">${esc(w.summary || '用时 ' + t.elapsed)}</span><span class="sp"></span>${ic('chevron-right', 'chev')}</div>${open && w.lines ? wlines(w.lines) : ''}</div>`;
+    }
+    const all = !!S.work[id] && w.all;
+    const sel = S.sel && S.sel.kind === 'task' && S.sel.id === id;
+    const head = t.status === 'waiting'
+      ? `${st('waiting', false)}<span class="now caution-text">等待你回答</span><button class="linkbtn" data-act="goto-ask">跳到问题 ${ic('arrow-down', 'xs')}</button>`
+      : `${st('running', false)}<span class="now">${esc(w.now)}</span>`;
+    return `<div class="card work ${t.status}${sel ? ' sel' : ''}${all ? ' all' : ''}">
+      <div class="card-h">${head}<span class="sp"></span><span class="loc" title="${esc(fullLoc(b))}">${esc(locOf(b))}</span><span class="tm">${t.elapsed}</span></div>
+      ${wlines(all ? w.all : w.lines, all)}
+      <div class="card-f">
+        ${w.all ? `<button class="btn xs ghost" data-act="work-all" data-task="${id}">${ic('chevron-right', 'xs chev')}${all ? '只看最近 3 条' : `展开全部动态（${w.total} 条）`}</button>` : `<span class="muted cnt-note">最近 3 条 · 共 ${w.total} 条</span>`}
+        <span class="sp"></span>
+        ${t.status === 'running' ? `<button class="btn xs ghost">${ic('circle-stop', 'xs')}停止</button>` : ''}
+        <button class="btn xs">${ic('square-terminal', 'xs')}在终端中接管</button>
+      </div></div>`;
+  }
+  function handoffCard() {
+    const t = T(26), open = S.handoff;
+    return `<div class="card handoff${open ? ' open' : ''}">
+      <div class="card-h" data-act="handoff" title="${open ? '收起' : '展开交接内容'}">${ic('arrow-right-left', 'sm arrow')}<span class="ttl">交接</span>
+        <span class="hand">${av('deploy', 18)}部署助手${ic('arrow-right', 'xs')}${av('verify', 18)}验证助手</span>${tchip(26)}<span class="sp"></span>${st(t.status)}${ic('chevron-right', 'chev')}</div>
+      ${open ? `<dl class="hfields">
+        <div class="hf wide"><dt>请求</dt><dd>扫描镜像的高危漏洞，结果写回任务板</dd></div>
+        <div class="hf"><dt>产出</dt><dd><code>registry.example.test/shop/api:0.2.2</code></dd></div>
+        <div class="hf"><dt>已完成</dt><dd>构建、容器内 128 项单测、推送</dd></div>
+        <div class="hf"><dt>证据</dt><dd>推送摘要 <code>sha256:9f2c…e41a</code></dd></div>
+        <div class="hf"><dt>待办</dt><dd>发现高危漏洞时阻断发布</dd></div>
+      </dl>` : ''}</div>`;
+  }
+  function askCard() {
+    if (S.answered) return `<div class="ask-done">${ic('circle-check', 'sm ok-text')}<span>你选择了：<b>${esc(S.answered)}</b></span><span class="muted">· 09:19</span></div>`;
+    return `<div class="card ask" id="ask-21">
+      <div class="card-h">${st('waiting', false)}<span class="ttl">等待你决定</span><span class="muted">· 迁移方式</span><span class="sp"></span><span class="muted">等待 22 秒</span></div>
+      <div class="ask-q">迁移 0042 预计锁表 35–40 秒，是否现在执行？</div>
+      <div class="ask-b"><code>orders</code> 表有 1,204,331 行，新增的 <code>NOT NULL</code> 列需要回填默认值；staging 正在跑 QA 冒烟流量，锁表期间的写入会排队。</div>
+      <div class="ask-ctx"><div class="rt">${route(bots.db)}<span class="sp"></span><span class="mono">/opt/shop/migrations</span></div><pre><span class="p">-- alembic upgrade 0041:0042 --sql（节选）</span>
+ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div>
+      <div class="ask-opts">
+        <button class="btn primary" data-act="answer" data-v="改为分批回填">改为分批回填<span class="tag">推荐</span></button>
+        <button class="btn" data-act="answer" data-v="现在执行">现在执行</button>
+        <button class="btn" data-act="answer" data-v="跳过迁移">跳过迁移</button>
+      </div>
+      <div class="ask-reply"><label class="field">${ic('message-square-text', 'sm')}<input placeholder="补充说明（可选），例如：每批 5000 行，夜间执行"></label><button class="btn" data-act="answer" data-v="按补充说明处理">回复</button></div>
+      <div class="ask-sec"><button class="linkbtn">${ic('square-terminal')}在终端中接管</button><button class="linkbtn secondary">${ic('scroll-text')}查看 CLI 日志</button><span class="sp"></span><span class="muted">回答后 #21 在同一原生会话中继续</span></div>
+    </div>`;
+  }
+
+  function threadLive() {
+    let h = (S.turns[1] ? earlierTurn(1) : turnSum(1)) + (S.turns[2] ? earlierTurn(2) : turnSum(2));
+    if (!S.turns[3]) return h + turnSum(3);
+    h += turnSep(3);
+    h += msg('m1', 'me', { to: toCoord(), time: '09:15:00', body: 'v0.2.2 发 staging：先跑数据库迁移 0042，镜像构建好以后部署并做冒烟测试；同时起草发布说明。' });
+    h += msg('m2', 'coord', { time: '09:15:12', body: '拆成 5 项。#23 部署要等迁移和镜像都完成，#24 验证要等部署完成。', cards: planCard() });
+    h += msg('m3', 'db', { chip: tchip(21), time: '09:15:20', cards: workCard(21) });
+    h += msg('m4', 'deploy', { chip: tchip(22), time: '09:15:25', body: '镜像已推送：<code>registry.example.test/shop/api:0.2.2</code>，容器内 128 项单测通过。', cards: workCard(22) });
+    h += msg('m5', 'docs', { chip: tchip(25), time: '09:15:30', cards: workCard(25) });
+    h += msg('m6', 'deploy', { chip: tchip(22), time: '09:17:13', cards: handoffCard() });
+    h += msg('m7', 'verify', { chip: tchip(26), time: '09:17:31', cards: workCard(26) });
+    h += msg('m8', 'db', { chip: tchip(21), time: '09:17:50', cards: askCard() });
+    return h;
+  }
+  function threadDone() {
+    let h = (S.turns[1] ? earlierTurn(1) : turnSum(1)) + (S.turns[2] ? earlierTurn(2) : turnSum(2));
+    if (!S.turns[3]) return h + turnSum(3);
+    h += turnSep(3);
+    h += msg('m1', 'me', { to: toCoord(), time: '09:15:00', body: 'v0.2.2 发 staging：先跑数据库迁移 0042，镜像构建好以后部署并做冒烟测试；同时起草发布说明。' });
+    h += procFold(3);
+    if (S.proc[3]) {
+      h += msg('m2', 'coord', { time: '09:15:12', body: '拆成 5 项。#23 部署要等迁移和镜像都完成，#24 验证要等部署完成。', cards: planCard() });
+      h += msg('m3', 'db', { chip: tchip(21), time: '09:15:20', body: '分批回填完成：每批 5000 行，共 241 批，用时 6 分 12 秒，期间没有锁表。', cards: `<div class="ask-done">${ic('circle-check', 'sm ok-text')}<span>你选择了：<b>改为分批回填</b></span><span class="muted">· 09:19</span></div>` + workCard(21) });
+      h += msg('m4', 'deploy', { chip: tchip(22), time: '09:15:25', body: '镜像已推送：<code>registry.example.test/shop/api:0.2.2</code>，容器内 128 项单测通过。', cards: workCard(22) });
+      h += msg('m5', 'docs', { chip: tchip(25), time: '09:15:30', body: '发布说明草稿已写入 <code>docs/releases/v0.2.2.md</code>，有 2 处描述需要你确认。', cards: workCard(25) });
+      h += msg('m6', 'deploy', { chip: tchip(22), time: '09:17:13', cards: handoffCard() });
+      h += msg('m7', 'verify', { chip: tchip(26), time: '09:17:31', body: '没有高危漏洞；2 个中危（openssl、urllib3）已记入 <code>docs/security/v0.2.2.md</code>。', cards: workCard(26) });
+      h += msg('m8', 'deploy', { chip: tchip(23), time: '09:24:05', body: 'staging 已更新到 0.2.2，3/3 副本健康。', cards: workCard(23) });
+      h += msg('m9', 'verify', { chip: tchip(24), time: '09:26:40', body: '冒烟测试 24 项全部通过。', cards: workCard(24) });
+    }
+    h += msg('syn', 'coord', {
+      time: '09:29:08',
+      cards: synthCard({
+        id: 'synth', title: '第 3 轮汇总', meta: '6 项任务全部完成 · 用时 14 分 08 秒',
+        conclusion: 'v0.2.2 已部署到 staging，冒烟测试 24 项通过，可以安排上线。',
+        rows: [
+          [21, '迁移 0042 改为分批回填，6 分 12 秒完成，未锁表'],
+          [22, '镜像 <code>registry.example.test/shop/api:0.2.2</code>，128 项单测通过'],
+          [26, '没有高危漏洞，2 个中危已记入 <code>docs/security/v0.2.2.md</code>'],
+          [23, 'staging 部署完成，3/3 副本健康'],
+          [24, '冒烟测试 24 项通过'],
+          [25, '发布说明草稿 <code>docs/releases/v0.2.2.md</code>，2 处待确认']
+        ],
+        next: [['发布到生产', '把 v0.2.2 发布到生产，流程同 staging'], ['审阅发布说明', '审阅 docs/releases/v0.2.2.md，标出需要改的描述'], ['处理 2 个中危漏洞', '处理安全扫描发现的 2 个中危漏洞']]
+      })
+    });
+    return h;
+  }
+  function threadDm() {
+    const rec = (key, html) => `<div class="sysline rec" data-key="${key}">${ic('messages-square')}<span class="tx">${html}</span><button class="linkbtn">打开</button></div>`;
+    return `<div class="turn-sep" data-key="d0"><span class="day">其他会话中的任务</span></div>`
+      + rec('r1', '在「算子 bf16 支持」完成 <b>#9 add_custom tiling 设计</b> · 12-05')
+      + rec('r2', '在「算子 bf16 支持」完成 <b>#12 bf16 精度比对</b> · 36 组全部通过 · 昨天 18:40')
+      + `<div class="turn-sep" data-key="d1"><span class="day">今天</span></div>`
+      + msg('p1', 'me', { to: `→ ${av('opsdev', 16)}<b>@ops-dev</b>`, time: '10:02:05', body: '你会干什么' })
+      + msg('p2', 'opsdev', {
+        chip: tchip(29), time: '10:02:09',
+        body: `我负责 Ascend C 自定义算子开发，可以只处理其中一个环节：<ul><li><b>需求与规格</b>：整理输入输出、数据类型、shape 约束和精度要求</li><li><b>设计与实现</b>：tiling 策略、核函数和 host 侧注册</li><li><b>测试与排障</b>：单测、精度比对和性能分析</li><li><b>上库准备</b>：按 ops-registry 规范整理提交</li></ul>`,
+        cards: `<div class="card work done"><div class="card-h">${st('done')}<span class="muted">用时 18 秒 · 读取 agent.md · 未执行命令</span><span class="sp"></span>${ic('chevron-right', 'chev')}</div></div>`
+      })
+      + msg('p3', 'me', { to: `→ ${av('opsdev', 16)}<b>@ops-dev</b>`, time: '10:05:12', body: '给 add_custom 补 bf16 支持：先按 ops-registry 的流程生成任务单，再改 tiling。' })
+      + msg('p4', 'opsdev', {
+        chip: tchip(30), time: '10:05:20', id: 'ask-30',
+        cards: `<div class="card ask">
+          <div class="card-h">${st('waiting', false)}<span class="ttl">等待你处理</span><span class="muted">· 技能加载失败</span><span class="sp"></span><span class="muted">刚刚</span></div>
+          <div class="ask-q">无法加载技能 ops-registry-invoke-workflow，#30 已暂停</div>
+          <div class="ask-b">npu-01 上的 Codex CLI 找不到这个技能。可以在终端里检查安装后重试，也可以让 ops-dev 不用这个技能、按 agent.md 的说明继续。</div>
+          <div class="ask-ctx"><div class="rt">${route(bots.opsdev)}<span class="sp"></span><span class="mono">/home/dev/ops-registry</span></div><pre><span class="p">CLI 日志 · 第 214 行</span>
+skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.codex/skills)</pre></div>
+          <div class="ask-opts"><button class="btn primary">${ic('rotate-ccw', 'sm')}重试</button><button class="btn">不用技能继续</button><button class="btn ghost">取消任务</button></div>
+          <div class="ask-sec"><button class="linkbtn">${ic('scroll-text')}查看 CLI 日志</button><button class="linkbtn">${ic('folder-open')}在终端中打开目录</button><span class="sp"></span><span class="muted">重试会在同一原生会话中继续</span></div>
+        </div>`
+      });
+  }
+  function renderThread(o) {
+    o = o || {};
+    const sc = $('#thread-scroll'), th = $('#thread');
+    const first = !th.childElementCount;
+    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 8;
+    let key = o.anchor || null, top = 0;
+    if (key) {
+      const el = th.querySelector(`[data-key="${key}"]`);
+      if (el) top = el.getBoundingClientRect().top; else key = null;
+    } else if (!atBottom) {
+      const scTop = sc.getBoundingClientRect().top;
+      for (const el of th.children) {
+        const r = el.getBoundingClientRect();
+        if (r.bottom > scTop + 4) { key = el.dataset.key; top = r.top; break; }
+      }
+    }
+    th.innerHTML = SCENE === 'dm' ? threadDm() : SCENE === 'done' ? threadDone() : threadLive();
+    if (first || (atBottom && !o.anchor)) { sc.scrollTop = sc.scrollHeight; return; }
+    const after = th.querySelector(`[data-key="${o.after || key}"]`);
+    if (key && after) sc.scrollTop += after.getBoundingClientRect().top - top;
+  }
+
+  /* ============ 输入栏（6.6） ============ */
+  function mentions(text) {
+    const out = [];
+    if (text.includes('@全体')) out.push('all');
+    for (const b of Object.values(bots)) if (!b.coordinator && text.includes('@' + b.name)) out.push(b.id);
+    return out;
+  }
+  function cmpTo(text) {
+    const hint = `<span class="sp"></span><span class="hint">Enter 发送 · Shift+Enter 换行</span>`;
+    if (SCENE === 'dm') return `<span>发送给</span><span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span><span>（直接执行，不经过主助手）</span>${hint}`;
+    const m = mentions(text);
+    const who = m.length
+      ? m.map((id) => (id === 'all' ? '<span class="rc"><b>@全体</b></span>' : `<span class="rc">${av(id, 16)}<b>@${esc(bots[id].name)}</b></span>`)).join('') + `<span>· ${m.length > 1 || m[0] === 'all' ? '各自执行' : '直接执行'}</span>`
+      : `<span class="rc">${av('coord', 16)}<b>主助手</b></span><span>（自动分派）</span>`;
+    return `<span>发送给</span>${who}${hint}`;
+  }
+  function renderComposer() {
+    const el = $('#composer');
+    const old = $('#cmp-input');
+    const val = old ? old.value : '';
+    const focused = old && document.activeElement === old;
+    const xs = S.tier === 'xs';
+    const running = LIVE;
+    el.innerHTML = `<div class="cmp-grip" data-split="cmp" role="separator" aria-orientation="horizontal" aria-label="调整输入框高度" tabindex="0" title="拖动调整输入框高度，双击恢复自动"></div>
+      <div class="cmp">
+        <div class="cmp-to" id="cmp-to">${cmpTo(val)}</div>
+        <div class="cmp-box"><textarea id="cmp-input" rows="1" placeholder="${SCENE === 'dm' ? '给 ops-dev 派活…' : '输入消息，@ 指定负责人…'}" aria-label="消息">${esc(val)}</textarea><button class="icon-btn sm expand" data-act="cmp-big" title="${S.cmpBig ? '收起编辑器' : '展开编辑器'}">${ic(S.cmpBig ? 'minimize-2' : 'maximize-2', 'sm')}</button>
+        <div class="cmp-tools">
+          ${xs ? `<button class="icon-btn" data-act="plus-menu" title="@ 成员、模型、附件">${ic('plus')}</button>`
+            : `<button class="btn ghost" data-act="at-menu">${ic('at-sign', 'sm')}成员</button><button class="btn ghost">${ic('sparkles', 'sm')}模型：默认${ic('chevron-down', 'xs')}</button><button class="btn ghost">${ic('paperclip', 'sm')}附件</button>`}
+          <span class="sp"></span>
+          ${running ? (xs ? `<button class="icon-btn halt-ic" title="停止本轮">${ic('circle-stop')}</button>` : `<button class="btn halt">${ic('circle-stop', 'sm')}停止本轮</button>`) : ''}
+          <button class="btn primary" data-act="send" title="发送 (Enter)">${ic('send-horizontal', 'sm')}${xs ? '' : '发送'}</button>
+        </div></div>
+      </div>`;
+    sizeTextarea();
+    if (focused) $('#cmp-input').focus();
+  }
+  function sizeTextarea() {
+    const ta = $('#cmp-input');
+    if (!ta) return;
+    const flowH = $('#flow').clientHeight;
+    if (S.cmpBig) { ta.style.maxHeight = 'none'; ta.style.height = Math.max(80, Math.round(flowH * 0.7 - 84)) + 'px'; return; }
+    if (S.cmpH) { ta.style.maxHeight = 'none'; ta.style.height = clamp(S.cmpH, 40, Math.round(flowH * 0.5 - 84)) + 'px'; return; }
+    const lines = { tall: 8, mid: 6, short: 4 }[S.htier];
+    const max = lines * 20 + 12;
+    ta.style.maxHeight = max + 'px';
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight + 2, max) + 'px';
+  }
+
+  /* ============ 右栏：协作面板（6.7） ============ */
+  function renderPanel() {
+    const el = $('#panel');
+    const mode = panelMode();
+    el.hidden = !mode;
+    if (!mode) { el.innerHTML = ''; el.className = 'panel'; return; }
+    el.className = 'panel' + (mode === 'overlay' ? ' overlay' : mode === 'page' ? ' page' : '');
+    el.dataset.mode = mode;
+    const body = S.tab === 'members' && SCENE !== 'dm' ? membersTab() : S.tab === 'detail' ? detailTab() : tasksTab();
+    el.innerHTML = ptabs(mode) + body + (mode === 'overlay' ? '<div class="overlay-edge" data-split="drawer" title="拖动调整宽度，双击恢复默认"></div>' : '');
+    $$('.gbody', el).forEach(drawGraph);
+  }
+  function ptabs(mode) {
+    const dm = SCENE === 'dm';
+    const tabs = dm
+      ? [['tasks', '任务', dmTasks.length], ['detail', '详情']]
+      : [['tasks', '任务', tasks.length], ['members', '成员', convs[0].members.length + 1]].concat(S.sel ? [['detail', '详情']] : []);
+    const pin = mode === 'overlay' && canDock() ? `<button class="icon-btn" data-act="panel-pin" title="固定为停靠">${ic('pin')}</button>` : '';
+    const close = mode === 'page' ? '' : `<button class="icon-btn" data-act="panel-close" title="${mode === 'docked' ? '收起 (Ctrl+Shift+B)' : '关闭 (Esc)'}">${ic(mode === 'docked' ? 'panel-right-close' : 'x')}</button>`;
+    return `<div class="ptabs" role="tablist">
+      ${mode === 'page' ? `<button class="icon-btn back" data-act="panel-close" title="返回协作流">${ic('arrow-left')}</button>` : ''}
+      ${tabs.map(([k, l, n]) => `<button class="tabb" role="tab" data-act="tab" data-tab="${k}" aria-selected="${S.tab === k}">${l}${n != null ? `<span class="n">${n}</span>` : ''}</button>`).join('')}
+      <span class="sp"></span>
+      <span class="tools">${pin}${mode === 'page' ? '' : `<button class="icon-btn" data-act="pzoom" title="放大">${ic('maximize-2')}</button>`}${close}</span>
+    </div>`;
+  }
+  const graphOpen = () => (S.graph == null ? S.htier !== 'short' : S.graph);
+  function graphSection(zoomed) {
+    const open = graphOpen();
+    const h = zoomed ? 280 : S.graphH || (S.htier === 'mid' ? 160 : 180);
+    return `<div class="gsec${open ? '' : ' closed'}">
+        <div class="gsec-h" data-act="graph" role="button" aria-expanded="${open}">${ic('chevron-right', 'chev')}<span>调用图</span><span class="sub">实线派工 · 虚线依赖</span><span class="sp"></span>${zoomed ? '' : `<button class="icon-btn" data-act="gfull" title="在协作流中展开">${ic('expand', 'sm')}</button>`}</div>
+        ${open ? `<div class="gbody" style="--graph-h:${h}px"${zoomed ? ' data-graph="wide"' : ''}><div class="gcanvas"></div>${gzoom()}</div>` : ''}
+      </div>${open && !zoomed ? '<div class="splitter-h gsplit" data-split="graph" role="separator" aria-orientation="horizontal" aria-label="调整调用图高度" tabindex="0"></div>' : ''}`;
+  }
+  const gzoom = () => `<div class="gzoom"><button class="icon-btn" data-act="gz" data-v="out" title="缩小 (Ctrl+滚轮)">${ic('zoom-out', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="in" title="放大 (Ctrl+滚轮)">${ic('zoom-in', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="fit" title="适应区域 (0)">${ic('scan', 'sm')}</button></div>`;
+  function tasksTab(zoomed) {
+    if (SCENE === 'dm') return `<div class="pscroll">${taskGroups(dmTasks)}</div>`;
+    return `<div class="ptool"><button class="field select">本轮${ic('chevron-down', 'xs')}</button><button class="icon-btn sm" title="筛选：负责人、状态">${ic('list-filter', 'sm')}</button><span class="sp"></span><div class="seg-ctl sm"><button data-act="view" data-v="list" aria-pressed="${S.view === 'list'}">列表</button><button data-act="view" data-v="tree" aria-pressed="${S.view === 'tree'}">树</button></div></div>
+      ${graphSection(zoomed)}
+      <div class="pscroll">${S.view === 'tree' ? taskTree() : taskGroups(tasks)}</div>`;
+  }
+  function taskGroups(list) {
+    const G = [['waiting', '等待你'], ['running', '运行中'], ['queued', '待执行'], ['done', '已完成'], ['failed', '失败与中断']];
+    return G.map(([k, label]) => {
+      const items = list.filter((t) => (k === 'failed' ? ['failed', 'cancelled', 'interrupted'].includes(t.status) : t.status === k));
+      if (!items.length) return '';
+      const open = S.tgroup[k] == null ? !(k === 'done' && items.length > 5) : S.tgroup[k];
+      return `<div class="tgroup${open ? '' : ' closed'}"><div class="tgroup-h" data-act="tgroup" data-key="${k}" role="button" aria-expanded="${open}">${ic('chevron-right', 'chev')}<span>${label}</span><span class="n">${items.length}</span></div>${open ? items.map((t) => trow(t)).join('') : ''}</div>`;
+    }).join('');
+  }
+  function taskTree() {
+    const roots = tasks.filter((t) => t.caller === 'coord');
+    return `<div class="tgroup"><div class="tgroup-h">${ic('chevron-right', 'chev')}<span>第 3 轮 · 按转派关系</span><span class="n">${tasks.length}</span></div>${roots.map((t) => trow(t) + tasks.filter((c) => c.parent === t.id).map((c) => trow(c, true)).join('')).join('')}</div>`;
+  }
+  function trow(t, child) {
+    const b = bots[t.owner];
+    let l2;
+    if (t.status === 'waiting') l2 = `<span class="tx caution">${SCENE === 'dm' ? '等待你：技能加载失败' : '等待你：确认迁移方式'}</span>`;
+    else if (t.caller !== 'coord' && t.caller !== 'me') l2 = `<span class="tx">由 ${esc(bots[t.caller].name)} 转派</span>`;
+    else if (t.status === 'queued') l2 = `<span class="tx">${esc(t.dep)}</span>`;
+    else l2 = `<span class="tx">${esc(t.report || '')}</span>`;
+    const who = SCENE === 'dm' ? `<span class="own">${esc(t.conv)}</span><span>·</span>` : `${av(t.owner, 16)}<span class="own">${esc(b.name)}</span><span>·</span>`;
+    const sel = S.sel && S.sel.kind === 'task' && S.sel.id === t.id;
+    return `<div class="trow${child ? ' child' : ''}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<div class="tb"><div class="l1"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><div class="l2">${who}${l2}</div></div><span class="tm">${t.status === 'queued' ? '' : t.elapsed || ''}</span></div>`;
+  }
+  function membersTab() {
+    const ids = ['coord'].concat(convs[0].members);
+    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !convs[0].members.includes(b.id));
+    return `<div class="pscroll"><div class="mlist"><button class="btn madd">${ic('user-plus', 'sm')}邀请助手</button>${ids.map((id) => memberItem(id)).join('')}</div>
+      ${others.length ? `<div class="msec-h">其他助手 · @ 后自动邀请</div><div class="mlist">${others.map((b) => memberItem(b.id, true)).join('')}</div>` : ''}</div>`;
+  }
+  function memberItem(id, other) {
+    const b = bots[id], open = !!S.members[id];
+    const l2 = b.coordinator ? '待命 · 本机 · Codex CLI（自动）' : `${b.stateText} · ${b.role}`;
+    const ts = { deploy: ['#22', '#23'], verify: ['#24', '#26'], db: ['#21'], docs: ['#25'] }[id];
+    const detail = open ? `<div class="mdetail">
+        <dl class="mkv"><dt>位置</dt><dd>${route(b)}</dd>${b.dir ? `<dt>目录</dt><dd class="mono">${esc(b.dir)}</dd>` : ''}<dt>CLI</dt><dd>${esc(b.cli)} · ${esc(b.model)}</dd>${ts && !other ? `<dt>本会话</dt><dd>${ts.length} 项任务 · ${ts.join(' ')}</dd>` : ''}</dl>
+        ${b.desc ? `<p class="desc">${esc(b.desc)}</p>` : ''}
+        <div class="acts"><button class="btn xs">${ic('message-square', 'xs')}私聊</button><button class="btn xs" data-act="mention" data-v="${esc(b.name)}">${ic('at-sign', 'xs')}提及</button><button class="btn xs">${ic('square-terminal', 'xs')}在终端中打开</button>${b.coordinator ? '' : `<button class="btn xs ghost">${other ? '邀请到会话' : '移出会话'}</button>`}</div>
+      </div>` : '';
+    return `<div class="mitem${open ? ' open' : ''}"><div class="mrow" data-act="member" data-bot="${id}" role="button" aria-expanded="${open}">${av(id, 28, { pres: true })}<div class="mb"><div class="l1">${esc(b.name)}</div><div class="l2${b.state === 'waiting' ? ' caution' : ''}">${esc(l2)}</div></div>${ic('chevron-right', 'chev')}</div>${detail}</div>`;
+  }
+  function detailTab() {
+    if (!S.sel) return `<div class="empty"><div class="ic">${ic('scan-eye')}</div><strong>没有选中的任务或助手</strong><span>点击任务、调用图节点或助手名查看详情</span></div>`;
+    return S.sel.kind === 'task' ? taskDetail(S.sel.id) : botDetail(S.sel.id);
+  }
+  const SESS = { 21: 'b7e2c1d0-…-4f9a', 22: '0199f3a2-…-c41e', 23: '—', 25: '6a1d0e77-…-90b2', 26: 'ses_01JF8Q2N…7KD2', 30: '0199f7c4-…-2be8' };
+  function taskDetail(id) {
+    const t = T(id), b = bots[t.owner], w = D.work[id];
+    const caller = t.caller === 'coord' ? `${av('coord', 16)}主助手` : t.caller === 'me' ? `${av('me', 16)}你` : `${av(t.caller, 16)}${esc(bots[t.caller].name)}，转派自 <button class="tchip" data-act="open-task" data-task="${t.parent}"><span class="id">#${t.parent}</span></button>`;
+    const live = t.status === 'running' || t.status === 'waiting';
+    const time = t.start ? `${t.start} 开始 · ${live ? '已用' : '用时'} ${t.elapsed}` : t.status === 'queued' ? `尚未开始 · ${esc(t.dep)}` : `用时 ${t.elapsed}`;
+    const tabs = [['activity', '动态'], ['reply', '回复'], ['req', '请求'], ['log', 'CLI 日志']];
+    return `<div class="dhead"><button class="icon-btn" data-act="detail-back" title="返回任务列表">${ic('chevron-left')}</button><div class="ttl">${st(t.status, false)}<span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><span class="sp"></span>${live ? `<button class="icon-btn" title="停止">${ic('circle-stop')}</button>` : `<button class="icon-btn" title="重试">${ic('rotate-ccw')}</button>`}<button class="icon-btn" title="更多：复制任务 ID、改派、在终端中打开">${ic('ellipsis')}</button></div>
+      <dl class="dmeta">
+        <dt>状态</dt><dd>${st(t.status)}${t.report ? `<span class="muted">${esc(t.report)}</span>` : ''}</dd>
+        <dt>负责</dt><dd>${av(t.owner, 16)}${esc(b.name)}</dd>
+        <dt>发起</dt><dd>${caller}</dd>
+        <dt>位置</dt><dd class="mono">${esc(fullLoc(b))}</dd>
+        <dt>模型</dt><dd>${esc(b.cli)} · ${esc(b.model)}<span class="muted">助手默认</span></dd>
+        <dt>时间</dt><dd>${time}</dd>
+        ${SESS[id] && SESS[id] !== '—' ? `<dt>会话</dt><dd class="mono">${SESS[id]}<button class="icon-btn copy" title="复制原生会话 ID">${ic('copy', 'xs')}</button></dd>` : ''}
+      </dl>
+      <div class="dtabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-act="dtab" data-v="${k}" aria-selected="${S.dtab === k}">${l}</button>`).join('')}</div>
+      <div class="dbody">${detailBody(t, w)}</div>
+      <div class="dfoot"><button class="btn">${ic('square-terminal', 'sm')}在终端中接管</button><button class="btn ghost">${ic('folder-open', 'sm')}打开目录</button><span class="sp"></span><button class="icon-btn" title="复制任务 ID">${ic('copy')}</button></div>`;
+  }
+  function detailBody(t, w) {
+    if (S.dtab === 'activity') {
+      if (!w) return `<div class="dempty">${t.status === 'queued' ? '任务开始后，这里实时显示命令、文件修改和工具调用。' : '没有记录到动态。'}</div>`;
+      return wlines(w.all || w.lines, !!w.all);
+    }
+    if (S.dtab === 'reply') {
+      return t.status === 'done' ? `<div class="dtext"><p>${esc((t.report || '').replace('助手报告：已完成 · ', ''))}。</p></div>` : `<div class="dempty">任务结束后显示助手的回复（Markdown）。</div>`;
+    }
+    if (S.dtab === 'req') {
+      const req = t.id === 26 ? '扫描镜像的高危漏洞，结果写回任务板。\n\n产出：registry.example.test/shop/api:0.2.2\n证据：推送摘要 sha256:9f2c…e41a\n待办：发现高危漏洞时阻断发布' : t.title;
+      return `<div class="dtext"><pre>${esc(req)}</pre><p class="muted">随任务发送的任务板快照：6 项 · 1.8 KiB</p></div>`;
+    }
+    const log = t.id === 26
+      ? '[09:17:31] opencode run --session ses_01JF8Q2N…7KD2 --model lab/reviewer\n[09:17:33] $ trivy --version\nVersion: 0.58.1\n[09:17:34] $ trivy image --severity HIGH,CRITICAL registry.example.test/shop/api:0.2.2\n2026-12-07T09:17:52Z  INFO  Downloading vulnerability DB…  54.2 MiB\n2026-12-07T09:18:05Z  INFO  Detected OS: debian 12.8\n2026-12-07T09:18:12Z  INFO  Number of OS packages: 143'
+      : '（原型只为 #26 准备了 CLI 日志）';
+    return `<pre class="dlog">${esc(log)}</pre>`;
+  }
+  function botDetail(id) {
+    const b = bots[id];
+    const hist = id === 'opsdev' ? dmTasks : tasks.filter((t) => t.owner === id);
+    const waiting = b.state === 'waiting';
+    return `<div class="pscroll">
+        <div class="prof">${av(id, 40, { pres: true })}<div class="pb"><div class="nm">${esc(b.name)}</div><div class="rl">${esc(b.role)}</div></div>
+          <div class="stt${waiting ? ' caution' : ''}">${waiting ? st('waiting', false) : b.state === 'working' ? st('running', false) : ''}<span class="ellipsis">${esc(b.stateText)}</span>${waiting ? `<span class="sp"></span><button class="linkbtn" data-act="goto-ask">去处理</button>` : ''}</div></div>
+        <div class="psec"><h4>执行位置</h4>${route(b)}<div class="pdir mono">${esc(b.dir || '')}</div></div>
+        <div class="psec"><h4>CLI 与模型</h4><p>${esc(b.cli)} · ${esc(b.model)}</p></div>
+        ${b.desc ? `<div class="psec"><h4>简介<span class="sp"></span><button class="linkbtn">编辑</button></h4><p>${esc(b.desc)}</p></div>` : ''}
+        <div class="psec"><h4>本周</h4><div class="stats"><div><b>12</b><span>任务</span></div><div><b>11</b><span>完成</span></div><div><b>4:10</b><span>平均用时</span></div></div></div>
+        <div class="psec"><h4>历史任务<span class="sp"></span><span class="seg-ctl sm"><button aria-pressed="false">本会话</button><button aria-pressed="true">所有会话</button></span></h4>
+          ${hist.map((t) => `<div class="hrow" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<span class="tx">#${t.id} ${esc(t.title)}</span><span class="tm">${t.elapsed || ''}</span><span class="sub">${esc(t.conv || convs[0].title)}</span></div>`).join('')}</div>
+      </div>
+      <div class="dfoot">${SCENE === 'dm' ? '' : `<button class="btn">${ic('message-square', 'sm')}私聊</button>`}<button class="btn ghost">${ic('square-pen', 'sm')}编辑</button><span class="sp"></span><button class="btn ghost">${ic('square-terminal', 'sm')}在终端中打开</button></div>`;
+  }
+
+  /* ---------- 调用图：横向分层，节点紧凑（面板 ≥ 480px 时显示标题） ---------- */
+  function drawGraph(body) {
+    const canvas = $('.gcanvas', body);
+    if (!canvas) return;
+    const wide = body.dataset.graph === 'wide' || body.clientWidth >= 470;
+    const NW = wide ? 184 : 70, NH = 26, RG = wide ? 8 : 6, C = 26, pad = wide ? 10 : 8;
+    const gA = wide ? 30 : 20, gB = wide ? 40 : 24, gC = wide ? 44 : 30;
+    const x0 = pad, x1 = x0 + C + gA, x2 = x1 + C + gB, x3 = x2 + NW + gC;
+    const roots = tasks.filter((t) => t.caller === 'coord');
+    const hasKids = (t) => tasks.some((c) => c.parent === t.id);
+    const order = roots.filter(hasKids).concat(roots.filter((t) => !hasKids(t)));
+    const pos = {};
+    order.forEach((t, i) => (pos[t.id] = { x: x2, y: pad + i * (NH + RG), row: i }));
+    order.forEach((t) => tasks.filter((c) => c.parent === t.id).forEach((c, j) => (pos[c.id] = { x: x3, y: pos[t.id].y + j * (NH + RG), row: pos[t.id].row + j })));
+    const rowsH = order.length * (NH + RG) - RG;
+    const cy = pad + rowsH / 2, Wd = x3 + NW + pad, Ht = pad * 2 + rowsH;
+    const cls = (t) => (t.status === 'running' ? ' run' : t.status === 'waiting' ? ' wait' : '');
+    const e = [`<path class="ge" d="M${x0 + C} ${cy}H${x1}"/>`];
+    order.forEach((t) => { const ty = pos[t.id].y + NH / 2; e.push(`<path class="ge${cls(t)}" d="M${x1 + C} ${cy}C${x1 + C + gB * 0.6} ${cy} ${x2 - gB * 0.6} ${ty} ${x2} ${ty}"/>`); });
+    tasks.filter((c) => c.parent && pos[c.parent]).forEach((c) => {
+      const a = pos[c.parent], b = pos[c.id], ay = a.y + NH / 2, by = b.y + NH / 2;
+      e.push(`<path class="ge${cls(c)}" d="M${a.x + NW} ${ay}C${a.x + NW + gC / 2} ${ay} ${b.x - gC / 2} ${by} ${b.x} ${by}"/>`);
+    });
+    tasks.filter((t) => t.deps).forEach((t) => t.deps.forEach((d) => {
+      const a = pos[d], b = pos[t.id];
+      if (!a || !b) return;
+      const bulge = 8 + Math.abs(b.row - a.row) * 4, xr = a.x + NW, ay = a.y + NH / 2 + 5, by = b.y + NH / 2 - 5;
+      e.push(`<path class="ge dep" marker-end="url(#garrow)" d="M${xr} ${ay}C${xr + bulge} ${ay} ${xr + bulge} ${by} ${xr + 2} ${by}"/>`);
+    }));
+    const nodes = [`<span class="gnode circle" style="left:${x0}px;top:${cy - C / 2}px" title="你">${av('me', 24)}</span>`, `<span class="gnode circle" style="left:${x1}px;top:${cy - C / 2}px" title="主助手">${av('coord', 24)}</span>`];
+    for (const t of tasks) {
+      const p = pos[t.id];
+      if (!p) continue;
+      const sel = S.sel && S.sel.kind === 'task' && S.sel.id === t.id;
+      nodes.push(`<button class="gnode ${t.status}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}" style="left:${p.x}px;top:${p.y}px;width:${NW}px" title="#${t.id} ${esc(t.title)} · ${esc(bots[t.owner].name)} · ${ST[t.status][1]}">${av(t.owner, 18)}<span class="id">#${t.id}</span>${wide ? `<span class="nm">${esc(t.title)}</span>` : ''}${st(t.status, false)}</button>`);
+    }
+    canvas.style.width = Wd + 'px';
+    canvas.style.height = Ht + 'px';
+    canvas.dataset.w = Wd;
+    canvas.dataset.h = Ht;
+    canvas.innerHTML = `<svg width="${Wd}" height="${Ht}" viewBox="0 0 ${Wd} ${Ht}" aria-hidden="true"><defs><marker id="garrow" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L6 3L0 6z" fill="var(--muted)"/></marker></defs>${e.join('')}</svg>${nodes.join('')}`;
+    fitGraph(body);
+  }
+  function fitGraph(body) {
+    const canvas = $('.gcanvas', body);
+    if (!canvas || !canvas.dataset.w) return;
+    const bw = body.clientWidth, bh = body.clientHeight, gw = +canvas.dataset.w, gh = +canvas.dataset.h;
+    const fit = Math.min(1, (bw - 8) / gw, (bh - 8) / gh);
+    const z = S.zoom ? clamp(S.zoom, 0.5, 2) : fit;
+    canvas.style.transform = `translate(${Math.round((bw - gw * z) / 2 + S.pan.x)}px, ${Math.round((bh - gh * z) / 2 + S.pan.y)}px) scale(${z})`;
+    canvas.dataset.z = z;
+  }
+  function renderGfull() {
+    let el = $('#gfull');
+    if (!S.gfull) { if (el) el.remove(); return; }
+    if (!el) { el = document.createElement('div'); el.id = 'gfull'; el.className = 'gfull'; $('#flow').appendChild(el); }
+    el.innerHTML = `<div class="gfull-h">${ic('workflow', 'sm')}<b>调用图 · 第 3 轮</b><span class="muted">实线派工 · 虚线依赖 · 双击节点折叠子树</span><span class="sp"></span><button class="btn xs ghost" data-act="gfull-close">${ic('shrink', 'xs')}返回协作流<kbd>Esc</kbd></button></div><div class="gbody" data-graph="wide"><div class="gcanvas"></div>${gzoom()}</div>`;
+    drawGraph($('.gbody', el));
+  }
+
+  /* ---------- 右侧图标栏 ---------- */
+  function renderPrail() {
+    const el = $('#prail');
+    if (S.L.right !== 'rail') { el.innerHTML = ''; return; }
+    const cur = S.panelOverlay ? S.tab : null;
+    const items = [['tasks', 'list-checks', '任务'], ['members', 'users', '成员']].concat(S.sel ? [['detail', 'scan-eye', '详情']] : []);
+    el.innerHTML = items.map(([k, i, l]) => `<button class="rail-btn" data-act="prail" data-tab="${k}" aria-pressed="${cur === k}" title="${l}">${ic(i)}${k === 'tasks' && waits.length ? `<span class="num-badge">${waits.length}</span>` : ''}</button>`).join('');
+  }
+
+  /* ============ 浮层：新建协作会话、放大 ============ */
+  function newDialog() {
+    const picked = ['deploy', 'verify', 'docs'];
+    const rows = ['deploy', 'verify', 'db', 'docs', 'opsdev'].map((id) => {
+      const b = bots[id], on = picked.includes(id);
+      return `<div class="mpick-row" role="checkbox" aria-checked="${on}" tabindex="0"><span class="check" aria-checked="${on}"></span>${av(id, 28, { pres: true })}<div class="mb"><div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.stateText)}</span></div><div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span></div>`;
+    }).join('');
+    return `<div class="dialog ng" role="dialog" aria-modal="true" aria-labelledby="ng-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="ng-title">新建协作会话</div><div class="dlg-desc">主助手只在会话成员之间派工；发送时 @ 其他助手会自动邀请。</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body">
+        <div><label class="fl">标题<small>可留空，用第一条消息生成</small></label><label class="field lg"><input placeholder="例如：发布 shop-api v0.2.3"></label></div>
+        <div><label class="fl">成员<small>已选 3 位，最多 8 位 · 默认勾选上次的成员</small></label>
+          <div class="mpick"><label class="field">${ic('search', 'sm')}<input placeholder="搜索助手、角色或主机"></label>${rows}
+            <div class="mpick-foot">${ic('eye-off', 'sm')}<span>还有 1 位已隐藏的助手</span><span class="sp"></span><button class="linkbtn">${ic('user-plus', 'xs')} 新建助手</button></div></div></div>
+        <div><label class="fl">主助手<small>负责拆解、分派和汇总，不直接修改项目</small></label>
+          <div class="row2"><button class="field select lg">${ic('laptop', 'sm')}<span class="grow">本机</span>${ic('chevron-down', 'xs')}</button><button class="field select lg">${ic('bot', 'sm')}<span class="grow">自动（Codex CLI）</span>${ic('chevron-down', 'xs')}</button></div></div>
+        <div><label class="fl">第一条消息<small>可选</small></label><textarea class="ta" placeholder="描述目标，@ 指定负责人；留空则只创建会话">v0.2.3 发 staging，流程同 v0.2.2。</textarea></div>
+      </div>
+      <div class="dlg-foot"><span class="note">${ic('info', 'sm')}成员可以随时在会话头邀请或移出</span><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn">创建会话</button><button class="btn primary">创建并发送</button></div>
+    </div>`;
+  }
+  function zoomDialog() {
+    const title = S.tab === 'members' ? '成员' : S.tab === 'detail' ? '详情' : '任务板 · 第 3 轮';
+    const body = S.tab === 'members' && SCENE !== 'dm' ? membersTab() : S.tab === 'detail' ? detailTab() : tasksTab(true);
+    return `<div class="dialog pzoom" style="width:${Math.min(1120, innerWidth - 48)}px;height:${innerHeight - 96}px"><div class="dlg-head"><div class="tt"><div class="dlg-title">${title}</div></div><button class="icon-btn" data-act="pzoom-close" title="关闭 (Esc)">${ic('x')}</button></div><div class="pzoom-body">${body}</div></div>`;
+  }
+  function renderLayer() {
+    const layer = $('#layer');
+    if (S.dlg) { layer.className = 'layer open'; layer.innerHTML = newDialog(); return; }
+    if (S.pzoom) { layer.className = 'layer open'; layer.innerHTML = zoomDialog(); $$('.gbody', layer).forEach(drawGraph); return; }
+    layer.className = 'layer';
+    layer.innerHTML = '';
+  }
+
+  /* ============ 菜单、提示 ============ */
+  function openMenu(anchor, html, cls) {
+    closeMenu();
+    const m = document.createElement('div');
+    m.className = 'menu' + (cls ? ' ' + cls : '');
+    m.innerHTML = html;
+    document.body.appendChild(m);
+    const r = anchor.getBoundingClientRect(), mr = m.getBoundingClientRect();
+    const above = r.top > innerHeight / 2;
+    m.style.left = clamp(r.left, 8, innerWidth - mr.width - 8) + 'px';
+    m.style.top = (above ? r.top - mr.height - 6 : r.bottom + 6) + 'px';
+    S.menu = m;
+  }
+  function closeMenu() { if (S.menu) { S.menu.remove(); S.menu = null; } }
+  function atMenu(anchor) {
+    const mem = convs[0].members.map((id) => bots[id]);
+    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !convs[0].members.includes(b.id));
+    const item = (b, inv) => `<button data-act="mention" data-v="${esc(b.name)}">${av(b.id, 24, { pres: true })}<span class="am-t"><b>${esc(b.name)}</b><span>${esc(b.role)}</span></span><span class="am-s${b.state === 'waiting' ? ' caution-text' : ''}">${inv ? '发送后邀请' : esc(b.stateText.split(' · ')[0])}</span></button>`;
+    openMenu(anchor, `<div class="am-g">成员</div>${mem.map((b) => item(b)).join('')}${others.length ? `<div class="am-g">其他助手</div>${others.map((b) => item(b, true)).join('')}` : ''}<div class="sep"></div><button data-act="mention" data-v="全体"><span class="av round me s24">${ic('users', 'sm')}</span><span class="am-t"><b>@全体</b><span>每个成员各自回应</span></span></button>`, 'atmenu');
+  }
+  function toast(text) {
+    let box = $('.toasts');
+    if (!box) { box = document.createElement('div'); box.className = 'toasts'; document.body.appendChild(box); }
+    box.innerHTML = `<div class="toast"><span class="ic">${ic('info')}</span><div><b>原型</b><p>${esc(text)}</p></div><span></span></div>`;
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => (box.innerHTML = ''), 2600);
+  }
+  function tip(text, x, y) {
+    const el = $('#size-tip');
+    if (text == null) { el.hidden = true; return; }
+    el.hidden = false;
+    el.textContent = text;
+    el.style.left = Math.min(x + 14, innerWidth - el.offsetWidth - 8) + 'px';
+    el.style.top = Math.max(8, y - 30) + 'px';
+  }
+  function flash(el) {
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: STATIC ? 'auto' : 'smooth' });
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+    setTimeout(() => el.classList.remove('flash'), 2000);
+  }
+  function gotoAsk() {
+    if (SCENE === 'dm') { flash($('#ask-30 .card.ask')); return; }
+    if (!LIVE || S.answered) return;
+    if (!S.turns[3]) S.turns[3] = true;
+    S.navOverlay = false;
+    if (S.tier === 'xs' || S.tier === 's') S.panelOverlay = false;
+    renderAll();
+    flash($('#ask-21'));
+  }
+  function mention(name) {
+    const ta = $('#cmp-input');
+    const ins = '@' + name + ' ';
+    let s = ta.selectionStart || ta.value.length;
+    if (ta.value[s - 1] === '@') { ta.value = ta.value.slice(0, s - 1) + ta.value.slice(s); s--; } // 输入 @ 弹出的菜单：替换已输入的 @
+    ta.value = ta.value.slice(0, s) + ins + ta.value.slice(s);
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = s + ins.length;
+    $('#cmp-to').innerHTML = cmpTo(ta.value);
+    sizeTextarea();
+  }
+  function answer(v) {
+    S.answered = v;
+    const t = tasks.find((x) => x.id === 21);
+    if (v === '跳过迁移') {
+      Object.assign(t, { status: 'cancelled', report: '你选择跳过迁移' });
+      Object.assign(bots.db, { state: 'idle', stateText: '待命 · db-staging' });
+    } else {
+      const cmd = v === '现在执行' ? 'alembic upgrade 0041:0042' : 'python scripts/backfill.py --table orders --batch 5000';
+      Object.assign(t, { status: 'running', activity: cmd, report: '助手报告：正在处理 · 已收到你的回答' });
+      D.work[21] = { now: v === '现在执行' ? '执行迁移 0042' : '分批回填 orders', total: 7, lines: D.work[21].lines.slice(1).concat([{ k: 'cmd', text: cmd, st: 'run', dur: v === '现在执行' ? '00:02' : '0/241 批' }]) };
+      Object.assign(bots.db, { state: 'working', stateText: '工作中 · #21 在 staging 执行迁移 0042' });
+    }
+    waits = [];
+    Object.assign(convs[0], { status: 'running', preview: '数据库助手：收到，' + v });
+    renderAll();
+  }
+
+  /* ============ 面板开关 ============ */
+  function toggleLeft() {
+    const t = S.tier;
+    if (S.navOverlay) S.navOverlay = false;
+    else if (t === 'xs') S.navOverlay = true;
+    else if (t === 's') S.leftPref.s = S.L.left === 'rail' ? 'hidden' : 'rail';
+    else S.leftPref[t] = S.L.left === 'hidden' ? 'open' : 'hidden';
+    renderAll();
+  }
+  function openPanel(tab) {
+    if (tab) S.tab = tab;
+    if (panelMode()) { renderAll(); return; }
+    if (S.tier === 'xl' || S.tier === 'l') S.rightPref[S.tier] = 'docked';
+    else S.panelOverlay = true;
+    renderAll();
+  }
+  function closePanel() {
+    if (S.panelOverlay) S.panelOverlay = false;
+    else if (panelMode() === 'docked') S.rightPref[S.tier] = S.tier === 'm' ? 'rail' : 'closed';
+    renderAll();
+  }
+  const toggleRight = () => (panelMode() ? closePanel() : openPanel());
+  function toggleTheme() {
+    S.theme = S.theme === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = S.theme;
+    renderTitlebar();
+  }
+  function closeTop() {
+    if (S.menu) closeMenu();
+    else if (S.dlg) { S.dlg = false; renderLayer(); }
+    else if (S.pzoom) { S.pzoom = false; renderLayer(); }
+    else if (S.gfull) { S.gfull = false; renderGfull(); }
+    else if (S.navOverlay || S.panelOverlay) { S.navOverlay = false; S.panelOverlay = false; renderAll(); }
+  }
+
+  /* ============ 点击 ============ */
+  const anchorOf = (a) => { const m = a.closest('#thread > [data-key]'); return m ? m.dataset.key : null; };
+  const ACT = {
+    theme: toggleTheme,
+    'toggle-left': toggleLeft,
+    'toggle-right': toggleRight,
+    'nav-expand': () => { if (S.tier === 's' || S.tier === 'xs') S.navOverlay = true; else S.leftPref[S.tier] = 'open'; renderAll(); },
+    'nav-open': () => { S.navOverlay = true; renderAll(); },
+    'nav-close': () => { S.navOverlay = false; renderAll(); },
+    scrim: () => { S.navOverlay = false; S.panelOverlay = false; renderAll(); },
+    sec: (a) => { S.nsec[a.dataset.key] = !S.nsec[a.dataset.key]; renderNav(); },
+    conv: () => { if (SCENE === 'dm') location.search = `?scene=group&theme=${S.theme}`; else if (S.navOverlay) { S.navOverlay = false; renderAll(); } },
+    bot: (a) => {
+      const id = a.dataset.bot;
+      if (id === 'opsdev' && SCENE !== 'dm') { location.search = `?scene=dm&theme=${S.theme}`; return; }
+      if (bots[id].coordinator) return;
+      S.sel = { kind: 'bot', id };
+      S.navOverlay = false;
+      openPanel('detail');
+    },
+    wait: (a) => { if (+a.dataset.task === 30 && SCENE !== 'dm') { location.search = `?scene=dm&theme=${S.theme}`; return; } gotoAsk(); },
+    strip: () => { S.strip = !stripOpen(); renderStrip(); },
+    'strip-close': () => { S.stripGone = true; renderStrip(); },
+    lane: (a) => {
+      const id = +a.dataset.task;
+      if (panelMode() === 'docked') { S.sel = { kind: 'task', id }; S.tab = 'detail'; S.dtab = 'activity'; renderAll(); return; }
+      const key = { 21: 'm3', 22: 'm4', 25: 'm5', 26: 'm7' }[id];
+      if (key) flash($(`#thread > [data-key="${key}"] .card`)); else openPanel('tasks');
+    },
+    'goto-ask': gotoAsk,
+    'goto-synth': () => flash($('#synth')),
+    board: () => openPanel(SCENE === 'dm' ? 'detail' : 'tasks'),
+    turn: (a) => { const n = +a.dataset.turn, was = S.turns[n]; S.turns[n] = !was; renderThread({ anchor: anchorOf(a), after: was ? 'turn' + n : 'sep' + n }); },
+    proc: (a) => { const n = +a.dataset.turn; S.proc[n] = !S.proc[n]; renderThread({ anchor: anchorOf(a) }); },
+    'work-all': (a) => { const id = +a.dataset.task; S.work[id] = !S.work[id]; renderThread({ anchor: anchorOf(a) }); },
+    'work-done': (a) => { const id = +a.dataset.task; S.workDone[id] = !S.workDone[id]; renderThread({ anchor: anchorOf(a) }); },
+    handoff: (a) => { S.handoff = !S.handoff; renderThread({ anchor: anchorOf(a) }); },
+    answer: (a) => answer(a.dataset.v),
+    'open-task': (a) => {
+      S.sel = { kind: 'task', id: +a.dataset.task };
+      S.dtab = 'activity';
+      S.pzoom = false;
+      openPanel('detail');
+    },
+    'detail-back': () => { S.tab = 'tasks'; renderAll(); },
+    tab: (a) => openPanel(a.dataset.tab),
+    dtab: (a) => { S.dtab = a.dataset.v; renderPanel(); },
+    graph: () => { S.graph = !graphOpen(); renderPanel(); },
+    gz: (a) => {
+      const body = a.closest('.gbody'), cur = +$('.gcanvas', body).dataset.z || 1;
+      if (a.dataset.v === 'fit') { S.zoom = null; S.pan = { x: 0, y: 0 }; } else S.zoom = clamp(cur * (a.dataset.v === 'in' ? 1.2 : 1 / 1.2), 0.5, 2);
+      $$('.gbody').forEach(fitGraph);
+    },
+    gfull: () => { S.gfull = true; renderGfull(); },
+    'gfull-close': () => { S.gfull = false; renderGfull(); },
+    tgroup: (a) => { const k = a.dataset.key; const cur = !a.parentElement.classList.contains('closed'); S.tgroup[k] = !cur; renderPanel(); },
+    member: (a) => { const id = a.dataset.bot; S.members[id] = !S.members[id]; renderPanel(); },
+    view: (a) => { S.view = a.dataset.v; renderPanel(); },
+    'panel-close': closePanel,
+    'panel-pin': () => { S.rightPref[S.tier] = 'docked'; S.panelOverlay = false; renderAll(); },
+    prail: (a) => { const k = a.dataset.tab; if (S.panelOverlay && S.tab === k) S.panelOverlay = false; else { S.tab = k; S.panelOverlay = true; } renderAll(); },
+    pzoom: () => { S.pzoom = true; renderLayer(); },
+    'pzoom-close': () => { S.pzoom = false; renderLayer(); },
+    'cmp-big': () => { S.cmpBig = !S.cmpBig; renderComposer(); },
+    'at-menu': (a) => atMenu(a),
+    'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button><button>${ic('sparkles', 'sm')}模型：默认<span class="sub">指定…</span></button><button>${ic('paperclip', 'sm')}附件</button>`),
+    'at-menu-from-plus': () => atMenu($('[data-act="plus-menu"]')),
+    'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button>${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
+    'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button><button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div><button>${ic('package', 'sm')}归档</button><button class="danger-text">${ic('trash', 'sm')}删除</button>`),
+    'fold-all': () => { const any = Object.values(S.turns).some(Boolean); [1, 2, 3].forEach((n) => (S.turns[n] = !any)); renderThread(); },
+    mention: (a) => { closeMenu(); mention(a.dataset.v); },
+    fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); $('#cmp-to').innerHTML = cmpTo(ta.value); sizeTextarea(); },
+    send: () => send(),
+    new: () => { closeMenu(); S.dlg = true; renderLayer(); },
+    'dlg-close': () => { S.dlg = false; renderLayer(); }
+  };
+  function send() {
+    const ta = $('#cmp-input');
+    if (!ta.value.trim()) { ta.focus(); return; }
+    toast('原型不发送消息。发送对象：' + $('#cmp-to').textContent.replace('Enter 发送 · Shift+Enter 换行', '').trim());
+    ta.value = '';
+    $('#cmp-to').innerHTML = cmpTo('');
+    sizeTextarea();
+  }
+  document.addEventListener('click', (e) => {
+    const menuHit = S.menu && S.menu.contains(e.target) ? S.menu : null;
+    if (S.menu && !menuHit && !e.target.closest('[data-act$="menu"]')) closeMenu();
+    const a = e.target.closest('[data-act]');
+    const f = a && !a.matches('[data-split]') ? ACT[a.dataset.act] : null;
+    if (f) { e.preventDefault(); f(a, e); }
+    if (menuHit && S.menu === menuHit && e.target.closest('button')) closeMenu();
+  });
+  document.addEventListener('input', (e) => {
+    if (e.target.id !== 'cmp-input') return;
+    $('#cmp-to').innerHTML = cmpTo(e.target.value);
+    sizeTextarea();
+    const v = e.target.value, p = e.target.selectionStart;
+    if (v[p - 1] === '@') atMenu(e.target);
+  });
+  document.addEventListener('click', (e) => {
+    const r = e.target.closest('.mpick-row');
+    if (!r) return;
+    const on = r.getAttribute('aria-checked') !== 'true';
+    r.setAttribute('aria-checked', on);
+    $('.check', r).setAttribute('aria-checked', on);
+  });
+
+  /* ============ 键盘 ============ */
+  document.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (e.ctrlKey && e.shiftKey && k === 'e') { e.preventDefault(); toggleLeft(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'b') { e.preventDefault(); toggleRight(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'j') { e.preventDefault(); gotoAsk(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'l') { e.preventDefault(); toggleTheme(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); S.dlg = true; renderLayer(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input').focus(); }
+    else if (e.key === 'Escape') closeTop();
+    else if (e.target.id === 'cmp-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    else if (e.target.matches && e.target.matches('[data-split]')) splitKey(e);
+    else if (k === '0' && !/INPUT|TEXTAREA/.test(e.target.tagName) && $('.gbody')) { S.zoom = null; S.pan = { x: 0, y: 0 }; $$('.gbody').forEach(fitGraph); }
+  });
+  document.addEventListener('wheel', (e) => {
+    const body = e.target.closest('.gbody');
+    if (!body || !e.ctrlKey) return;
+    e.preventDefault();
+    const cur = +$('.gcanvas', body).dataset.z || 1;
+    S.zoom = clamp(cur * (e.deltaY < 0 ? 1.1 : 1 / 1.1), 0.5, 2);
+    $$('.gbody').forEach(fitGraph);
+  }, { passive: false });
+
+  /* ============ 拖动分隔线（第 8 节） ============ */
+  function splitSpec(kind) {
+    const L = S.L, W = innerWidth, d = DEF[S.tier];
+    const lw = L.left === 'open' ? L.navW + 1 : L.left === 'rail' ? 57 : 0;
+    const rw = panelMode() === 'docked' ? L.panelW + 1 : L.right === 'rail' ? 44 : 0;
+    if (kind === 'nav') {
+      return {
+        label: '左栏', v0: L.left === 'open' ? L.navW : 56, min: 200, max: Math.max(200, Math.min(360, W - d.cmin - rw - 1)), def: d.navW, collapse: 168, collapseText: '松手收成头像栏', axis: 'x', sign: 1,
+        apply: (v) => $('#ws').style.setProperty('--nav-col', (v < 168 ? 56 : v) + 'px'),
+        commit: (v) => { if (v < 168) S.leftPref[S.tier] = 'rail'; else { S.leftPref[S.tier] = 'open'; S.navW = v; } renderAll(); },
+        toggle: () => { S.leftPref[S.tier] = L.left === 'open' ? 'rail' : 'open'; renderAll(); }
+      };
+    }
+    if (kind === 'panel') {
+      return {
+        label: '右栏', v0: L.panelW, min: 300, max: Math.max(300, Math.min(600, Math.floor(W * 0.45), W - d.cmin - lw - 1)), def: d.panelW, collapse: 240, collapseText: '松手收起右栏', axis: 'x', sign: -1,
+        apply: (v) => $('#ws').style.setProperty('--panel-col', (v < 240 ? 0 : v) + 'px'),
+        commit: (v) => { if (v < 240) S.rightPref[S.tier] = S.tier === 'm' ? 'rail' : 'closed'; else S.panelW = v; renderAll(); },
+        toggle: closePanel
+      };
+    }
+    if (kind === 'drawer') {
+      const def = S.tier === 's' || S.tier === 'xs' ? Math.min(380, W - 56) : d.panelW;
+      return {
+        label: '浮层', v0: $('#panel').offsetWidth, min: 280, max: W - 56, def, axis: 'x', sign: -1,
+        apply: (v) => $('#ws').style.setProperty('--overlay-panel-w', v + 'px'),
+        commit: (v) => { S.panelW = v; renderAll(); }
+      };
+    }
+    if (kind === 'graph') {
+      const body = $('#panel .gbody');
+      if (!body) return null;
+      const def = S.htier === 'mid' ? 160 : 180;
+      return {
+        label: '调用图', v0: body.offsetHeight, min: 120, max: Math.max(120, Math.floor($('#panel').clientHeight * 0.6)), def, collapse: 96, collapseText: '松手收起为标题行', axis: 'y', sign: 1,
+        apply: (v) => { body.style.setProperty('--graph-h', Math.max(v, 48) + 'px'); fitGraph(body); },
+        commit: (v) => { if (v < 96) S.graph = false; else S.graphH = v; renderPanel(); },
+        toggle: () => { S.graph = !graphOpen(); renderPanel(); }
+      };
+    }
+    if (kind === 'cmp') {
+      const ta = $('#cmp-input');
+      return {
+        label: '输入框', v0: ta.offsetHeight, min: 40, max: Math.max(40, Math.floor($('#flow').clientHeight * 0.5) - 84), def: null, axis: 'y', sign: -1,
+        apply: (v) => { ta.style.maxHeight = 'none'; ta.style.height = v + 'px'; },
+        commit: (v) => { S.cmpH = v; S.cmpBig = false; }
+      };
+    }
+    return null;
+  }
+  const fmt = (sp, v) => (sp.collapse && v < sp.collapse ? sp.collapseText : `${sp.label} ${v} px${sp.def === v ? ' · 默认' : ''}`);
+  // 调用图：按住空白处拖动平移；「适应区域」或 0 键复位
+  document.addEventListener('pointerdown', (e) => {
+    const body = e.target.closest('.gbody');
+    if (!body || e.button !== 0 || e.target.closest('.gnode, .gzoom')) return;
+    e.preventDefault();
+    const x0 = e.clientX - S.pan.x, y0 = e.clientY - S.pan.y;
+    body.classList.add('panning');
+    const move = (ev) => { S.pan = { x: ev.clientX - x0, y: ev.clientY - y0 }; fitGraph(body); };
+    const up = () => {
+      body.classList.remove('panning');
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      $$('.gbody').forEach(fitGraph);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    const el = e.target.closest('[data-split]');
+    if (!el || e.button !== 0 || el.hasAttribute('data-off')) return;
+    const sp = splitSpec(el.dataset.split);
+    if (!sp) return;
+    e.preventDefault();
+    const x0 = e.clientX, y0 = e.clientY;
+    let v = sp.v0, moved = false;
+    el.classList.add('dragging');
+    $('#app').classList.add('dragging');
+    document.body.style.cursor = sp.axis === 'x' ? 'col-resize' : 'row-resize';
+    const move = (ev) => {
+      const raw = Math.round(sp.v0 + sp.sign * (sp.axis === 'x' ? ev.clientX - x0 : ev.clientY - y0));
+      if (Math.abs(raw - sp.v0) > 2) moved = true;
+      if (sp.collapse && raw < sp.collapse) v = raw;
+      else { v = clamp(raw, sp.min, sp.max); if (sp.def && Math.abs(v - sp.def) <= 8) v = sp.def; }
+      sp.apply(v);
+      tip(fmt(sp, v), ev.clientX, ev.clientY);
+    };
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      el.classList.remove('dragging');
+      $('#app').classList.remove('dragging');
+      document.body.style.cursor = '';
+      tip(null);
+      if (moved) sp.commit(v);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  });
+  document.addEventListener('dblclick', (e) => {
+    const el = e.target.closest('[data-split]');
+    if (!el) return;
+    const kind = el.dataset.split;
+    if (kind === 'nav') { S.navW = null; S.leftPref[S.tier] = 'open'; }
+    if (kind === 'panel' || kind === 'drawer') S.panelW = null;
+    if (kind === 'graph') S.graphH = null;
+    if (kind === 'cmp') { S.cmpH = null; S.cmpBig = false; sizeTextarea(); return; }
+    renderAll();
+  });
+  function splitKey(e) {
+    const sp = splitSpec(e.target.dataset.split);
+    if (!sp) return;
+    const step = e.shiftKey ? 32 : 8;
+    const grow = sp.axis === 'x' ? (sp.sign > 0 ? 'ArrowRight' : 'ArrowLeft') : (sp.sign > 0 ? 'ArrowDown' : 'ArrowUp');
+    const shrink = { ArrowRight: 'ArrowLeft', ArrowLeft: 'ArrowRight', ArrowDown: 'ArrowUp', ArrowUp: 'ArrowDown' }[grow];
+    let v = null;
+    if (e.key === grow) v = sp.v0 + step;
+    else if (e.key === shrink) v = sp.v0 - step;
+    else if (e.key === 'Home') v = sp.min;
+    else if (e.key === 'End') v = sp.max;
+    else if (e.key === 'Enter' && sp.toggle) { e.preventDefault(); sp.toggle(); return; }
+    if (v == null) return;
+    e.preventDefault();
+    const kind = e.target.dataset.split;
+    sp.commit(clamp(v, sp.min, sp.max));
+    const again = $(`[data-split="${kind}"]`);
+    if (again) again.focus();
+  }
+
+  /* ============ 窗口尺寸 ============ */
+  function renderAll() {
+    root.dataset.theme = S.theme;
+    applyLayout();
+    renderTitlebar();
+    renderNav();
+    renderHead();
+    renderStrip();
+    renderComposer();
+    renderPanel();
+    renderPrail();
+    renderThread();
+    renderGfull();
+    renderLayer();
+  }
+  window.addEventListener('resize', () => {
+    const t = stepTier(TIERS, TMIN, S.tier, innerWidth);
+    const h = stepTier(HTS, HMIN, S.htier, innerHeight);
+    if (t !== S.tier) { S.navOverlay = false; S.panelOverlay = false; closeMenu(); }
+    S.tier = t;
+    S.htier = h;
+    renderAll();
+  });
+
+  function init() {
+    S.tier = stepTier(TIERS, TMIN, null, innerWidth);
+    S.htier = stepTier(HTS, HMIN, null, innerHeight);
+    if (FL === 'open' && (S.tier === 's' || S.tier === 'xs')) S.navOverlay = true;
+    $('#scrim').dataset.act = 'scrim';
+    renderAll();
+    const sc = $('#thread-scroll');
+    sc.scrollTop = sc.scrollHeight;
+    if (SCENE === 'task') {
+      const m = $('#thread > [data-key="m7"]');
+      if (m) sc.scrollTop = m.offsetTop - 12;
+    }
+  }
+  init();
+})();

@@ -253,6 +253,34 @@ pub(super) fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
+pub(in crate::workbench) fn bot_brand_mark(sz: f32, p: Palette) -> Div {
+    div().size(px(sz)).flex_shrink_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let unit = bounds.size.width / 22.;
+                let at = |x: f32, y: f32| bounds.origin + point(unit * x, unit * y);
+                let circle = |x: f32, y: f32, r: f32| {
+                    Bounds::new(at(x - r, y - r), size(unit * (2. * r), unit * (2. * r)))
+                };
+                let mut route = PathBuilder::stroke(unit * 1.8);
+                route.move_to(at(7.1, 14.5));
+                route.line_to(at(14.2, 8.1));
+                if let Ok(line) = route.build() {
+                    window.paint_path(line, p.route);
+                }
+                window.paint_quad(
+                    outline(circle(5., 16., 3.5), p.route, BorderStyle::Solid)
+                        .border_widths(unit * 1.8)
+                        .corner_radii(unit * 3.5),
+                );
+                window.paint_quad(fill(circle(16.4, 6.2, 3.4), p.route).corner_radii(unit * 3.4));
+            },
+        )
+        .size_full(),
+    )
+}
+
 pub(super) fn profile_icon(custom: SessionIcon, protocol: Protocol) -> IconName {
     match custom {
         SessionIcon::Default => match protocol {
@@ -410,14 +438,20 @@ impl Render for Workbench {
         let mono = Theme::global(cx).mono_font_family.clone();
         let font = Theme::global(cx).font_family.clone();
         if self.bot_mode {
+            let workspace = self.render_bot_workspace(p, window, cx);
             return col()
+                .relative()
                 .size_full()
                 .font_family(font)
                 .text_base()
                 .text_color(p.ink)
                 .bg(p.app)
-                .child(self.top(p, mono, size.width, cx))
-                .child(self.render_bot_workspace(p, window, cx));
+                .child(self.bot_title_bar(p, size.width, window, cx))
+                .child(workspace)
+                .children(self.bot_magnified_panel(size, p, cx))
+                .when(self.notifications_open, |r| {
+                    r.child(self.notification_center(p, cx))
+                });
         }
         let full_left = !self.focus_mode && !compact && self.left_visible;
         let full_right = !self.focus_mode && !narrow_right && self.right_visible;
@@ -676,9 +710,9 @@ impl Workbench {
                                 .child(crate::updates::VERSION),
                         )
                     })
-                    .child(self.mode_switch(p, cx)),
+                    .child(self.bot_mode_switch(width, false, p, cx)),
             )
-            .when(!self.bot_mode && width >= px(700.), |bar| {
+            .when(width >= px(700.), |bar| {
                 bar.child(
                     row()
                         .id("command-palette-trigger")
@@ -738,7 +772,7 @@ impl Workbench {
                             .occlude()
                             .flex_shrink_0()
                             .gap(px(4.))
-                            .when(!self.bot_mode && width < px(700.), |actions| {
+                            .when(width < px(700.), |actions| {
                                 actions.child(
                                     chrome_icon_tool(
                                         "compact-palette",
@@ -857,37 +891,6 @@ impl Workbench {
                                 )),
                             ),
                     ),
-            )
-    }
-
-    fn mode_switch(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
-        row()
-            .id("workbench-mode")
-            .occlude()
-            .flex_shrink_0()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.base)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(
-                [(false, "终端"), (true, "Bot")]
-                    .into_iter()
-                    .map(|(bot, label)| {
-                        let selected = self.bot_mode == bot;
-                        button(if bot { "mode-bot" } else { "mode-terminal" }, label, p)
-                            .accessibility_label(if bot { "Bot 模式" } else { "终端模式" })
-                            .h(px(24.))
-                            .px(px(11.))
-                            .border_0()
-                            .rounded(px(4.))
-                            .when(selected, |button| button.bg(p.tint).text_color(p.accent))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.set_bot_mode(bot, window, cx);
-                            }))
-                    }),
             )
     }
 
@@ -2550,6 +2553,7 @@ impl Workbench {
                     })
                     .children(self.notifications.iter().enumerate().map(|(index, note)| {
                         let id = note.tab;
+                        let bot = note.bot.clone();
                         col()
                             .id(("notification", index))
                             .gap(px(4.))
@@ -2582,7 +2586,17 @@ impl Workbench {
                                     .child(note.message.clone()),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_tab(id, window, cx);
+                                if let Some((room, task)) = &bot {
+                                    this.set_bot_mode(true, window, cx);
+                                    if let Some(task) = task {
+                                        this.jump_bot_task(room, task, window, cx);
+                                    } else {
+                                        this.select_bot_thread(room.clone(), window, cx);
+                                    }
+                                } else {
+                                    this.set_bot_mode(false, window, cx);
+                                    this.select_tab(id, window, cx);
+                                }
                                 if let Some(note) = this.notifications.get_mut(index) {
                                     note.read = true;
                                 }

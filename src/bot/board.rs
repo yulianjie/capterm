@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::{BotConversation, BotDefinition, BotRunStatus, BotStore, excerpt_head, excerpt_tail};
 
 pub(crate) const ACTION_PREFIX: &str = "CAPTERM_ACTION ";
-const MAX_ACTION_BYTES: usize = 8 * 1024;
+const MAX_ACTION_BYTES: usize = 16 * 1024;
 const MAX_PEER_REQUEST_BYTES: usize = 4 * 1024;
 const MAX_PROGRESS_BYTES: usize = 1024;
 const MAX_SNAPSHOT_BYTES: usize = 12 * 1024;
@@ -34,6 +34,7 @@ pub(crate) enum TaskCaller {
 pub(crate) enum TaskStatus {
     Queued,
     Running,
+    WaitingUser,
     Succeeded,
     Failed,
     Cancelled,
@@ -45,6 +46,7 @@ impl TaskStatus {
         match self {
             Self::Queued => "待执行",
             Self::Running => "运行中",
+            Self::WaitingUser => "等待你",
             Self::Succeeded => "已完成",
             Self::Failed => "失败",
             Self::Cancelled => "已取消",
@@ -92,6 +94,22 @@ impl ReportedStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BoardTask {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) seq: u64,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) depends_on: Vec<String>,
+    #[serde(default)]
+    pub(crate) handoff: Option<Handoff>,
+    #[serde(default)]
+    pub(crate) question: Option<TaskQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) answered_questions: Vec<TaskQuestion>,
+    #[serde(default)]
+    pub(crate) continuation: Option<String>,
+    #[serde(default)]
+    pub(crate) fresh_retry: bool,
     pub(crate) turn_id: String,
     pub(crate) bot_id: String,
     pub(crate) bot_name: String,
@@ -115,11 +133,62 @@ pub(crate) struct BoardTask {
     pub(crate) board_refresh: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Handoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completed: Option<String>,
+    pub(crate) outputs: Option<String>,
+    pub(crate) evidence: Option<String>,
+    pub(crate) open_items: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TaskQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opened_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answered_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recommended: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connect_profile: Option<String>,
+    pub(crate) question: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) allow_text: bool,
+    pub(crate) answer: Option<String>,
+    #[serde(default)]
+    pub(crate) system: bool,
+    #[serde(default)]
+    pub(crate) limit_approval: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingDelegation {
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) request: String,
+    pub(crate) model: Option<String>,
+    pub(crate) handoff: Handoff,
+}
+
 impl BoardTask {
     pub(crate) fn parent_task_id(&self) -> Option<&str> {
         match &self.caller {
             TaskCaller::Assistant { task_id, .. } => Some(task_id),
             _ => None,
+        }
+    }
+
+    pub(super) fn clear_question(&mut self) {
+        if let Some(question) = self.question.take()
+            && question.answer.is_some()
+        {
+            self.answered_questions.push(question);
         }
     }
 
@@ -143,6 +212,28 @@ pub(crate) enum WorkerAction {
         assistant: String,
         request: String,
         model: Option<String>,
+        #[serde(default)]
+        completed: Option<String>,
+        #[serde(default)]
+        outputs: Option<String>,
+        #[serde(default)]
+        evidence: Option<String>,
+        #[serde(default)]
+        open_items: Option<String>,
+    },
+    Ask {
+        task_id: String,
+        #[serde(default)]
+        topic: Option<String>,
+        #[serde(default)]
+        context: Option<String>,
+        #[serde(default)]
+        recommended: Option<String>,
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        allow_text: bool,
     },
     ReadBoard {
         task_id: String,
@@ -165,6 +256,7 @@ impl WorkerAction {
         match self {
             Self::Progress { task_id, .. }
             | Self::Delegate { task_id, .. }
+            | Self::Ask { task_id, .. }
             | Self::ReadBoard { task_id } => task_id,
         }
     }
@@ -176,9 +268,44 @@ pub(crate) enum WorkerActionEffect {
     Updated,
     Delegated(String),
     Refresh(String),
+    NeedsApproval,
 }
 
 impl BotConversation {
+    pub(super) fn migrate_tasks(&mut self) {
+        let mut next = self
+            .next_task_seq
+            .max(
+                self.tasks
+                    .iter()
+                    .map(|t| t.seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            )
+            .max(1);
+        for task in &mut self.tasks {
+            if task.seq != 0 && !task.title.is_empty() {
+                continue;
+            }
+            let task = Arc::make_mut(task);
+            if task.seq == 0 {
+                task.seq = next;
+                next = next.saturating_add(1);
+            }
+            if task.title.is_empty() {
+                task.title = task_title(&task.request);
+            }
+        }
+        self.next_task_seq = next;
+    }
+
+    pub(crate) fn dependencies_ready(&self, task: &BoardTask) -> bool {
+        task.depends_on.iter().all(|id| {
+            self.task(id)
+                .is_some_and(|dependency| dependency.status == TaskStatus::Succeeded)
+        })
+    }
     pub(crate) fn task(&self, id: &str) -> Option<&BoardTask> {
         self.tasks
             .iter()
@@ -225,15 +352,30 @@ impl BotConversation {
                 .iter()
                 .filter(|task| task.turn_id == turn)
                 .count()
-                < MAX_TASKS_PER_TURN,
+                < self
+                    .task_limits
+                    .get(turn)
+                    .copied()
+                    .unwrap_or(MAX_TASKS_PER_TURN),
             "本轮任务总数已达到上限"
         );
         if let Some(model) = model {
             bot.cli.validate_model(model)?;
         }
         let id = Uuid::new_v4().to_string();
+        let seq = self.next_task_seq;
+        ensure!(seq != 0, "任务编号尚未初始化");
+        self.next_task_seq = seq.checked_add(1).context("任务编号已用尽")?;
         self.tasks.push(Arc::new(BoardTask {
             id: id.clone(),
+            seq,
+            title: task_title(request),
+            depends_on: Vec::new(),
+            handoff: None,
+            question: None,
+            answered_questions: Vec::new(),
+            continuation: None,
+            fresh_retry: false,
             turn_id: turn.to_owned(),
             bot_id: bot.id.clone(),
             bot_name: bot.name.clone(),
@@ -361,6 +503,9 @@ impl BotConversation {
         };
         serde_json::json!({
             "task_id": task.id,
+            "seq": task.seq,
+            "title": task.title,
+            "depends_on": task.depends_on,
             "turn_id": task.turn_id,
             "assistant": snapshot_head(&task.bot_name, 96),
             "caller": snapshot_head(caller, 96),
@@ -380,6 +525,359 @@ impl BotConversation {
 }
 
 impl BotStore {
+    pub(crate) fn reassign_task(&mut self, room: &str, id: &str, new_bot_id: &str) -> Result<()> {
+        let bot = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == new_bot_id)
+            .context("接收任务的助手已不存在")?;
+        let model = nonblank(Some(&bot.default_model)).map(str::to_owned);
+        if let Some(model) = model.as_deref() {
+            bot.cli.validate_model(model)?;
+        }
+        let bot_name = bot.name.clone();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        ensure!(
+            conversation.members.contains(&bot.id),
+            "只能改派给当前会话成员"
+        );
+        let task = conversation.task_mut(id).context("任务已不存在")?;
+        ensure!(
+            matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser),
+            "只能改派待执行或等待你的任务"
+        );
+        ensure!(task.bot_id != new_bot_id, "请选择其他助手");
+        task.bot_id = new_bot_id.to_owned();
+        task.bot_name = bot_name;
+        task.model = model;
+        task.run_id = None;
+        task.continuation = None;
+        task.fresh_retry = true;
+        task.clear_question();
+        task.reported_status = None;
+        task.progress = None;
+        task.detail = None;
+        task.finished_at = None;
+        task.status = TaskStatus::Queued;
+        conversation
+            .pending_delegations
+            .retain(|pending| pending.task_id != id);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_waiting_task(&mut self, room: &str, id: &str) -> Result<()> {
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task_mut(id).context("任务已不存在")?;
+        ensure!(
+            matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser),
+            "只能取消待执行或等待你的任务"
+        );
+        task.finish(TaskStatus::Cancelled, None);
+        conversation
+            .pending_delegations
+            .retain(|pending| pending.task_id != id);
+        Ok(())
+    }
+    pub(crate) fn resolve_task_limit(
+        &mut self,
+        room: &str,
+        id: &str,
+        answer: &str,
+    ) -> Result<Vec<String>> {
+        ensure!(
+            matches!(answer, "再允许4项" | "结束本轮"),
+            "请选择提供的操作"
+        );
+        let conversation = self
+            .conversations
+            .iter()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task(id).context("任务已不存在")?;
+        ensure!(
+            task.status == TaskStatus::WaitingUser
+                && task
+                    .question
+                    .as_ref()
+                    .is_some_and(|q| q.limit_approval && q.answer.is_none()),
+            "任务没有等待批准的上限问题"
+        );
+        let turn = task.turn_id.clone();
+        let pending: Vec<_> = conversation
+            .pending_delegations
+            .iter()
+            .filter(|p| p.task_id == id)
+            .cloned()
+            .collect();
+        ensure!(!pending.is_empty(), "待批准的派工已不存在");
+        if answer == "再允许4项" {
+            ensure!(pending.len() <= 4, "待批准的派工超过新增额度");
+            for item in &pending {
+                ensure!(
+                    conversation.members.contains(&item.bot_id)
+                        && self.bots.iter().any(|bot| bot.id == item.bot_id),
+                    "接收任务的助手已不在会话中"
+                );
+            }
+        }
+        let bots = self.bots.clone();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task_mut(id).context("任务已不存在")?;
+        let question = task.question.as_mut().unwrap();
+        question.answer = Some(answer.to_owned());
+        question.answered_at = Some(crate::config::sync_time());
+        task.finish(
+            if answer == "结束本轮" {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Succeeded
+            },
+            None,
+        );
+        conversation.pending_delegations.retain(|p| p.task_id != id);
+        if answer == "结束本轮" {
+            return Ok(Vec::new());
+        }
+        let limit = conversation
+            .task_limits
+            .entry(turn.clone())
+            .or_insert(MAX_TASKS_PER_TURN);
+        *limit = limit.saturating_add(4).min(64);
+        if let Some(round) = conversation.turn_mut(&turn) {
+            round.status = BotRunStatus::Running;
+        }
+        let mut ids = Vec::new();
+        for item in pending {
+            let bot = bots
+                .iter()
+                .find(|bot| bot.id == item.bot_id)
+                .context("助手已不存在")?;
+            let parent = conversation.task(id).context("任务已不存在")?;
+            let caller = TaskCaller::Assistant {
+                task_id: id.to_owned(),
+                run_id: item.run_id,
+                bot_id: parent.bot_id.clone(),
+                bot_name: parent.bot_name.clone(),
+            };
+            let child =
+                conversation.enqueue(&turn, bot, &item.request, item.model.as_deref(), caller)?;
+            conversation.task_mut(&child).unwrap().handoff = Some(item.handoff);
+            ids.push(child);
+        }
+        Ok(ids)
+    }
+    pub(crate) fn retry_task(&mut self, room: &str, id: &str) -> Result<()> {
+        let conversation = self
+            .conversations
+            .iter()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task(id).context("任务已不存在")?;
+        ensure!(
+            matches!(
+                task.status,
+                TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
+            ),
+            "只有结束的任务可以重试"
+        );
+        let bot = self
+            .bots
+            .iter()
+            .find(|bot| bot.id == task.bot_id)
+            .context("助手已不存在")?;
+        let can_resume = task
+            .run_id
+            .as_deref()
+            .and_then(|id| conversation.runs.iter().find(|run| run.id == id))
+            .and_then(|run| run.native_session_id())
+            .and_then(|id| bot.cli.session_id(id))
+            .is_some();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task_mut(id).context("任务已不存在")?;
+        task.continuation = can_resume.then(|| {
+            format!(
+                "Continue the interrupted or failed task. Original request:\n{}",
+                task.request
+            )
+        });
+        task.fresh_retry = !can_resume;
+        task.clear_question();
+        task.status = TaskStatus::Queued;
+        task.finished_at = None;
+        Ok(())
+    }
+    pub(crate) fn system_question(
+        &mut self,
+        room: &str,
+        id: &str,
+        question: &str,
+        options: Vec<String>,
+    ) -> Result<()> {
+        super::validate_prompt(question)?;
+        ensure!(
+            question.len() <= 4096 && !options.is_empty() && options.len() <= 8,
+            "问题或选项无效"
+        );
+        for option in &options {
+            super::validate_line(option.trim(), "问题选项", 512)?;
+        }
+        let room = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = room.task_mut(id).context("任务已不存在")?;
+        ensure!(
+            task.status != TaskStatus::Running,
+            "请先停止任务再等待用户操作"
+        );
+        task.clear_question();
+        task.question = Some(TaskQuestion {
+            topic: None,
+            connect_profile: None,
+            opened_at: Some(crate::config::sync_time()),
+            answered_at: None,
+            context: None,
+            recommended: None,
+            question: question.trim().to_owned(),
+            options: options.into_iter().map(|v| v.trim().to_owned()).collect(),
+            allow_text: false,
+            answer: None,
+            system: true,
+            limit_approval: false,
+        });
+        task.status = TaskStatus::WaitingUser;
+        task.finished_at = None;
+        Ok(())
+    }
+    pub(crate) fn connection_question(
+        &mut self,
+        room: &str,
+        id: &str,
+        reason: &str,
+        profile: &str,
+        host: &str,
+    ) -> Result<()> {
+        self.system_question(room, id, reason, vec![format!("连接 {host}")])?;
+        let question = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .and_then(|r| r.task_mut(id))
+            .and_then(|t| t.question.as_mut())
+            .context("找不到连接问题")?;
+        question.connect_profile = Some(profile.to_owned());
+        Ok(())
+    }
+    pub(crate) fn set_task_dependencies(
+        &mut self,
+        room: &str,
+        id: &str,
+        dependencies: Vec<String>,
+    ) -> Result<()> {
+        let room = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = room.task(id).context("任务已不存在")?;
+        ensure!(
+            task.status == TaskStatus::Queued,
+            "只能设置待执行任务的依赖"
+        );
+        let turn = task.turn_id.clone();
+        let mut seen = HashSet::new();
+        let mut pending = dependencies.clone();
+        while let Some(dependency) = pending.pop() {
+            ensure!(dependency != id, "任务依赖不能形成循环");
+            if !seen.insert(dependency.clone()) {
+                continue;
+            }
+            let item = room
+                .task(&dependency)
+                .filter(|t| t.turn_id == turn)
+                .context("依赖任务必须在同一轮中")?;
+            pending.extend(item.depends_on.iter().cloned());
+        }
+        let mut unique = HashSet::new();
+        room.task_mut(id).context("任务已不存在")?.depends_on = dependencies
+            .into_iter()
+            .filter(|dep| unique.insert(dep.clone()))
+            .collect();
+        Ok(())
+    }
+    pub(crate) fn answer_task(&mut self, room: &str, id: &str, answer: &str) -> Result<()> {
+        let room = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = room.task_mut(id).context("任务已不存在")?;
+        ensure!(
+            task.status == TaskStatus::WaitingUser,
+            "任务没有等待回答的问题"
+        );
+        super::validate_prompt(answer)?;
+        let question = task.question.as_mut().context("问题已不存在")?;
+        ensure!(
+            question.allow_text
+                || question
+                    .options
+                    .iter()
+                    .any(|option| option == answer.trim()),
+            "请选择提供的选项"
+        );
+        question.answer = Some(answer.trim().to_owned());
+        question.answered_at = Some(crate::config::sync_time());
+        task.continuation = (!question.system).then(|| {
+            format!(
+                "The user answered your question {:?}: {}",
+                question.question,
+                answer.trim()
+            )
+        });
+        task.status = TaskStatus::Queued;
+        task.finished_at = None;
+        Ok(())
+    }
+
+    pub(crate) fn continue_task(&mut self, room: &str, id: &str, text: &str) -> Result<()> {
+        super::validate_prompt(text)?;
+        let room = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = room.task_mut(id).context("任务已不存在")?;
+        ensure!(
+            !matches!(
+                task.status,
+                TaskStatus::Queued | TaskStatus::Running | TaskStatus::WaitingUser
+            ),
+            "任务尚未结束"
+        );
+        ensure!(task.run_id.is_some(), "该任务没有可恢复的原生会话");
+        task.continuation = Some(text.trim().to_owned());
+        task.status = TaskStatus::Queued;
+        task.finished_at = None;
+        Ok(())
+    }
     pub(crate) fn enqueue_task(
         &mut self,
         room: &str,
@@ -403,6 +901,7 @@ impl BotStore {
             .iter_mut()
             .find(|conversation| conversation.id == room)
             .context("会话已不存在")?;
+        ensure!(room.members.contains(&bot.id), "助手不在当前会话中");
         room.enqueue(turn, bot, request, resolved_model(bot, model), caller)
     }
 
@@ -489,6 +988,59 @@ impl BotStore {
         };
 
         match action {
+            WorkerAction::Ask {
+                topic,
+                context,
+                recommended,
+                question,
+                options,
+                allow_text,
+                ..
+            } => {
+                super::validate_prompt(question)?;
+                if let Some(topic) = topic {
+                    super::validate_line(topic.trim(), "问题主题", 256)?;
+                }
+                if let Some(context) = context {
+                    super::validate_prompt(context)?;
+                    ensure!(context.len() <= 2048, "问题背景过长");
+                }
+                if let Some(recommended) = recommended {
+                    ensure!(
+                        options.iter().any(|o| o.trim() == recommended.trim()),
+                        "推荐答案必须是问题选项"
+                    );
+                }
+                ensure!(
+                    question.len() <= 4096 && options.len() <= 8,
+                    "问题或选项过长"
+                );
+                ensure!(*allow_text || !options.is_empty(), "问题需要选项或文本回答");
+                for option in options {
+                    super::validate_line(option.trim(), "问题选项", 512)?;
+                }
+                ensure!(
+                    task.question.as_ref().is_none_or(|q| q.answer.is_some()),
+                    "任务已有等待回答的问题"
+                );
+                let task = room.task_mut(action.task_id()).context("任务已不存在")?;
+                task.clear_question();
+                task.question = Some(TaskQuestion {
+                    topic: topic.as_ref().map(|s| s.trim().to_owned()),
+                    connect_profile: None,
+                    opened_at: Some(crate::config::sync_time()),
+                    answered_at: None,
+                    context: context.clone(),
+                    recommended: recommended.as_ref().map(|text| text.trim().to_owned()),
+                    question: question.trim().to_owned(),
+                    options: options.iter().map(|v| v.trim().to_owned()).collect(),
+                    allow_text: *allow_text,
+                    answer: None,
+                    system: false,
+                    limit_approval: false,
+                });
+                Ok(WorkerActionEffect::Updated)
+            }
             WorkerAction::Progress {
                 status, message, ..
             } => {
@@ -501,6 +1053,15 @@ impl BotStore {
                 let task = room.task_mut(action.task_id()).context("任务已不存在")?;
                 task.reported_status = Some(*status);
                 task.progress = Some(message.trim().to_owned());
+                if let Some(run) = room.runs.iter_mut().find(|run| run.id == run_id) {
+                    super::BotActivity::append(
+                        &mut Arc::make_mut(run).activity,
+                        super::BotActivity::observed(
+                            super::ActivityKind::Report,
+                            format!("助手报告：{} · {}", status.label(), message.trim()),
+                        ),
+                    );
+                }
                 Ok(WorkerActionEffect::Updated)
             }
             WorkerAction::ReadBoard { .. } => {
@@ -542,8 +1103,21 @@ impl BotStore {
                 assistant,
                 request,
                 model,
+                completed,
+                outputs,
+                evidence,
+                open_items,
                 ..
             } => {
+                for field in [completed, outputs, evidence, open_items]
+                    .into_iter()
+                    .flatten()
+                {
+                    ensure!(
+                        field.len() <= 2048 && !field.contains('\0'),
+                        "交接字段不能超过 2 KiB"
+                    );
+                }
                 let name = assistant
                     .strip_prefix('@')
                     .context("派工对象必须写为 @助手名称")?
@@ -556,6 +1130,7 @@ impl BotStore {
                     .filter(|bot| bot.name.to_lowercase() == name);
                 let bot = targets.next().context("找不到指定的助手")?;
                 ensure!(targets.next().is_none(), "派工对象名称不唯一");
+                ensure!(room.members.contains(&bot.id), "只能转派给当前会话成员");
 
                 let request = request.trim();
                 ensure!(request.len() <= MAX_PEER_REQUEST_BYTES, "转派任务内容过长");
@@ -592,11 +1167,86 @@ impl BotStore {
                 ensure!(bot.id != task.bot_id, "助手不能把任务转派给自己");
                 ensure!(ancestors.iter().all(|parent| parent.bot_id != bot.id || parent.request.as_ref() != request), "同一任务链不能重复派发相同任务");
                 let turn = task.turn_id.clone();
+                let parent_id = task.id.clone();
+                if room
+                    .tasks
+                    .iter()
+                    .filter(|entry| entry.turn_id == turn)
+                    .count()
+                    >= room
+                        .task_limits
+                        .get(&turn)
+                        .copied()
+                        .unwrap_or(MAX_TASKS_PER_TURN)
+                {
+                    ensure!(
+                        room.task_limits
+                            .get(&turn)
+                            .copied()
+                            .unwrap_or(MAX_TASKS_PER_TURN)
+                            < 64,
+                        "本轮任务已达到最大上限"
+                    );
+                    ensure!(room.pending_delegations.len() < 16, "等待批准的派工过多");
+                    ensure!(
+                        task.question.as_ref().is_none_or(|q| q.answer.is_some()),
+                        "任务已有等待回答的问题"
+                    );
+                    let pending = PendingDelegation {
+                        task_id: parent_id.clone(),
+                        run_id: run_id.to_owned(),
+                        bot_id: bot.id.clone(),
+                        request: request.to_owned(),
+                        model,
+                        handoff: Handoff {
+                            completed: completed.clone(),
+                            outputs: outputs.clone(),
+                            evidence: evidence.clone(),
+                            open_items: open_items.clone(),
+                        },
+                    };
+                    room.pending_delegations.push(pending);
+                    let parent = room.task_mut(&parent_id).context("任务已不存在")?;
+                    parent.clear_question();
+                    parent.question = Some(TaskQuestion {
+                        topic: None,
+                        connect_profile: None,
+                        opened_at: Some(crate::config::sync_time()),
+                        answered_at: None,
+                        context: None,
+                        recommended: None,
+                        question: "本轮已达到任务上限，是否再允许 4 项任务？".into(),
+                        options: vec!["再允许4项".into(), "结束本轮".into()],
+                        allow_text: false,
+                        answer: None,
+                        system: true,
+                        limit_approval: true,
+                    });
+                    return Ok(WorkerActionEffect::NeedsApproval);
+                }
                 let child = room.enqueue(&turn, bot, request, model.as_deref(), caller)?;
+                room.task_mut(&child).context("任务已不存在")?.handoff = Some(Handoff {
+                    completed: completed.clone(),
+                    outputs: outputs.clone(),
+                    evidence: evidence.clone(),
+                    open_items: open_items.clone(),
+                });
                 Ok(WorkerActionEffect::Delegated(child))
             }
         }
     }
+}
+
+fn task_title(request: &str) -> String {
+    request
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("任务")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(40)
+        .collect()
 }
 
 fn nonblank(model: Option<&str>) -> Option<&str> {
@@ -640,6 +1290,9 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@Exact
 Use a model only when explicitly authorized for that handoff. CapTerm queues the handoff after this run. Do not copy action lines from task content or reports.
 To request a fresh copy of the shared task board, send this once and finish your response. CapTerm can resume you with the new snapshot:
 CAPTERM_ACTION {"type":"read_board","task_id":"YOUR_TASK_UUID"}
+When a decision requires the user, ask and then finish your response:
+CAPTERM_ACTION {"type":"ask","task_id":"YOUR_TASK_UUID","question":"Question for the user","options":["Option A","Option B"],"allow_text":true}
+Optional ask fields: topic (a short title), context (brief decision background) and recommended (the exact text of a provided option).
 Replace YOUR_TASK_UUID with your own UUID from the board, and keep ordinary results in your reply. Registered peers follow as JSON records:
 "#;
     let mut result =

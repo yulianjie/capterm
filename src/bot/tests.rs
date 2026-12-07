@@ -65,6 +65,9 @@ fn definition(cli: BotCli) -> BotDefinition {
     BotDefinition {
         id: String::new(),
         name: cli.label().into(),
+        role: String::new(),
+        color: String::new(),
+        hidden: false,
         description: String::new(),
         default_model: String::new(),
         profile_id: profile().id,
@@ -200,6 +203,8 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
             status: BotRunStatus::Running,
             detail: String::new(),
             reply: String::new(),
+            events: Vec::new(),
+            finished_at: None,
             started_at: config::sync_time(),
         }));
 
@@ -363,6 +368,8 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
                 status: BotRunStatus::Succeeded,
                 detail: String::new(),
                 reply: String::new(),
+                events: Vec::new(),
+                finished_at: None,
                 started_at: 1,
             },
             conversation::MainTurn {
@@ -372,6 +379,8 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
                 status: BotRunStatus::Succeeded,
                 detail: String::new(),
                 reply: "Earlier local-only answer".to_owned(),
+                events: Vec::new(),
+                finished_at: None,
                 started_at: 2,
             },
             conversation::MainTurn {
@@ -381,6 +390,8 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
                 status: BotRunStatus::Succeeded,
                 detail: String::new(),
                 reply: "Current redundant answer".to_owned(),
+                events: Vec::new(),
+                finished_at: None,
                 started_at: 3,
             },
         ]
@@ -526,6 +537,8 @@ fn main_turn(store: &mut BotStore, room: &str) -> Result<String> {
             status: BotRunStatus::Running,
             detail: String::new(),
             reply: String::new(),
+            events: Vec::new(),
+            finished_at: None,
             started_at: config::sync_time(),
         }));
     Ok(id)
@@ -535,7 +548,11 @@ fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
     let mut bot = definition(BotCli::Codex);
     bot.profile_id = LOCAL_PROFILE.to_owned();
     bot.name = name.to_owned();
-    store.save_definition(bot)
+    let id = store.save_definition(bot)?;
+    for room in &mut store.conversations {
+        room.members.push(id.clone());
+    }
+    Ok(id)
 }
 
 fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
@@ -544,6 +561,10 @@ fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerActio
         assistant: assistant.to_owned(),
         request: request.to_owned(),
         model: None,
+        completed: None,
+        outputs: None,
+        evidence: None,
+        open_items: None,
     }
 }
 
@@ -552,6 +573,423 @@ fn delegated_id(effect: WorkerActionEffect) -> String {
         panic!("expected delegation, got {effect:?}")
     };
     id
+}
+
+#[test]
+fn task_numbers_dependencies_and_legacy_migration() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let a = store.enqueue_task(&room, &turn, &bot, "First\nmore", None, TaskCaller::User)?;
+    let b = store.enqueue_task(&room, &turn, &bot, "Second", None, TaskCaller::User)?;
+    assert_eq!(store.conversations[0].task(&a).unwrap().title, "First");
+    assert_eq!(store.conversations[0].task(&b).unwrap().seq, 2);
+    store.set_task_dependencies(&room, &b, vec![a.clone()])?;
+    assert!(
+        store
+            .set_task_dependencies(&room, &a, vec![b.clone()])
+            .is_err()
+    );
+    assert!(store.begin_task(&room, &b, None).is_err());
+    let invocation = store.begin_task(&room, &a, None)?;
+    store.finish_run(&room, &invocation.run_id, BotRunStatus::Succeeded, None);
+    assert!(store.begin_task(&room, &b, None).is_ok());
+    let mut json = serde_json::to_value(&store.conversations[0])?;
+    json.as_object_mut().unwrap().remove("next_task_seq");
+    for task in json["tasks"].as_array_mut().unwrap() {
+        task.as_object_mut().unwrap().remove("seq");
+        task.as_object_mut().unwrap().remove("title");
+    }
+    let mut old: BotConversation = serde_json::from_value(json)?;
+    old.migrate_tasks();
+    assert_eq!(old.task(&a).unwrap().seq, 1);
+    assert_eq!(old.task(&b).unwrap().seq, 2);
+    assert_eq!(old.next_task_seq, 3);
+    Ok(())
+}
+
+#[test]
+fn legacy_room_members_are_migrated_but_explicit_empty_is_preserved() -> Result<()> {
+    let mut store = BotStore::default();
+    let old = store.create_conversation("old")?;
+    let empty = store.create_conversation("empty")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let mut value = serde_json::to_value(&store)?;
+    let rooms = value["conversations"].as_array_mut().unwrap();
+    rooms[0].as_object_mut().unwrap().remove("members");
+    rooms[1]["members"] = serde_json::json!([]);
+    let tmp = tempfile::tempdir()?;
+    serde_json::to_writer(File::create(tmp.path().join(STATE_FILE))?, &value)?;
+    let (loaded, _guard) = BotStore::open_in(tmp.path())?;
+    assert_eq!(
+        loaded
+            .conversations
+            .iter()
+            .find(|room| room.id == old)
+            .unwrap()
+            .members,
+        [bot]
+    );
+    assert!(
+        loaded
+            .conversations
+            .iter()
+            .find(|room| room.id == empty)
+            .unwrap()
+            .members
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn answer_resumes_the_exact_task_session() -> Result<()> {
+    const SESSION: &str = "019220a0-1111-7222-8333-123456789abc";
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let id = store.enqueue_task(&room, &turn, &bot, "Migrate", None, TaskCaller::User)?;
+    let invocation = store.begin_task(&room, &id, None)?;
+    store.run_mut(&room, &invocation.run_id).unwrap().session_id = Some(SESSION.into());
+    store.run_mut(&room, &invocation.run_id).unwrap().activity = (0..200)
+        .map(|index| BotActivity {
+            at: index,
+            ..BotActivity::observed(ActivityKind::Note, format!("event {index}"))
+        })
+        .collect();
+    let action = WorkerAction::Ask {
+        topic: None,
+        context: Some("Read-only migration validation".into()),
+        recommended: Some("Yes".into()),
+        task_id: id.clone(),
+        question: "Proceed?".into(),
+        options: vec!["Yes".into(), "No".into()],
+        allow_text: false,
+    };
+    store.apply_worker_action(&room, &invocation.run_id, &action)?;
+    assert_eq!(
+        store.conversations[0].task(&id).unwrap().status,
+        TaskStatus::Running
+    );
+    store.finish_run(&room, &invocation.run_id, BotRunStatus::Succeeded, None);
+    assert_eq!(
+        store.conversations[0].task(&id).unwrap().status,
+        TaskStatus::WaitingUser
+    );
+    assert!(store.answer_task(&room, &id, "Maybe").is_err());
+    store.answer_task(&room, &id, "Yes")?;
+    let question = store.conversations[0]
+        .task(&id)
+        .unwrap()
+        .question
+        .as_ref()
+        .unwrap();
+    assert_eq!(question.recommended.as_deref(), Some("Yes"));
+    assert_eq!(
+        question.context.as_deref(),
+        Some("Read-only migration validation")
+    );
+    assert!(question.opened_at.is_some() && question.answered_at >= question.opened_at);
+    let next = store.begin_task(&room, &id, None)?;
+    assert!(
+        store.conversations[0]
+            .runs
+            .iter()
+            .find(|run| run.id == invocation.run_id)
+            .unwrap()
+            .activity
+            .is_empty()
+    );
+    assert_eq!(
+        store.conversations[0]
+            .runs
+            .iter()
+            .find(|run| run.id == next.run_id)
+            .unwrap()
+            .activity
+            .len(),
+        200
+    );
+    let followup = WorkerAction::Ask {
+        task_id: id.clone(),
+        topic: None,
+        question: "Next question?".into(),
+        context: None,
+        recommended: None,
+        options: vec!["Continue".into()],
+        allow_text: false,
+    };
+    store.apply_worker_action(&room, &next.run_id, &followup)?;
+    let row = store.conversations[0].task(&id).unwrap();
+    assert_eq!(row.answered_questions.len(), 1);
+    assert_eq!(row.answered_questions[0].answer.as_deref(), Some("Yes"));
+    let resumed = next.native.unwrap();
+    assert!(resumed.args.iter().any(|arg| arg == SESSION));
+    assert!(String::from_utf8(resumed.input)?.contains("Yes"));
+    assert_eq!(store.conversations[0].task(&id).unwrap().seq, 1);
+    Ok(())
+}
+
+#[test]
+fn retry_without_a_native_session_starts_fresh() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let id = store.enqueue_task(&room, &turn, &bot, "Build", None, TaskCaller::User)?;
+    let first = store.begin_task(&room, &id, None)?;
+    store.finish_run(&room, &first.run_id, BotRunStatus::Interrupted, None);
+    store.retry_task(&room, &id)?;
+    let resumed = store.begin_task(&room, &id, None)?.native.unwrap();
+    assert!(!resumed.args.iter().any(|arg| arg == "resume"));
+    assert!(String::from_utf8(resumed.input)?.contains("Build"));
+    Ok(())
+}
+
+#[test]
+fn reassign_and_cancel_preserve_task_history_and_dependencies() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let root = store.enqueue_task(&room, &turn, &alpha, "Build", None, TaskCaller::User)?;
+    let work = store.enqueue_task(&room, &turn, &alpha, "Test", None, TaskCaller::User)?;
+    store.set_task_dependencies(&room, &work, vec![root.clone()])?;
+    assert!(store.reassign_task(&room, &work, &alpha).is_err());
+    store.reassign_task(&room, &work, &beta)?;
+    let task = store.conversations[0].task(&work).unwrap();
+    assert_eq!(task.bot_id, beta);
+    assert_eq!(task.depends_on, [root.clone()]);
+    assert!(task.fresh_retry);
+    let running = store.begin_task(&room, &root, None)?;
+    store.apply_worker_action(
+        &room,
+        &running.run_id,
+        &WorkerAction::Ask {
+            topic: None,
+            context: None,
+            recommended: None,
+            task_id: root.clone(),
+            question: "Proceed?".into(),
+            options: vec!["Yes".into()],
+            allow_text: false,
+        },
+    )?;
+    store.finish_run(&room, &running.run_id, BotRunStatus::Succeeded, None);
+    store.reassign_task(&room, &root, &beta)?;
+    let task = store.conversations[0].task(&root).unwrap();
+    assert!(task.question.is_none() && task.run_id.is_none());
+    assert!(
+        store.conversations[0]
+            .runs
+            .iter()
+            .any(|run| run.id == running.run_id)
+    );
+    store.cancel_waiting_task(&room, &root)?;
+    assert_eq!(
+        store.conversations[0].task(&root).unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert!(store.cancel_waiting_task(&room, &root).is_err());
+    Ok(())
+}
+
+#[test]
+fn deleting_assistant_requires_resolving_tasks_and_removes_memberships() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    store.conversations[0].direct_bot_id = Some(alpha.clone());
+    let task = store.enqueue_task(&room, &turn, &alpha, "Build", None, TaskCaller::User)?;
+    assert!(store.delete_definition(&alpha).is_err());
+    let run = store.begin_task(&room, &task, None)?;
+    store.apply_worker_action(
+        &room,
+        &run.run_id,
+        &WorkerAction::Ask {
+            topic: None,
+            context: None,
+            recommended: None,
+            task_id: task.clone(),
+            question: "Proceed?".into(),
+            options: vec!["Yes".into()],
+            allow_text: false,
+        },
+    )?;
+    store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None);
+    assert!(store.delete_definition(&alpha).is_err());
+    store.reassign_task(&room, &task, &beta)?;
+    store.delete_definition(&alpha)?;
+    assert!(!store.conversations[0].members.contains(&alpha));
+    assert!(store.conversations[0].direct_bot_id.is_none());
+    assert_eq!(store.conversations[0].task(&task).unwrap().bot_id, beta);
+    assert!(
+        store.conversations[0]
+            .runs
+            .iter()
+            .any(|run| run.bot_id == alpha)
+    );
+    Ok(())
+}
+
+#[test]
+fn enqueue_keeps_shared_historical_tasks_and_sequence_monotonic() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let first = store.enqueue_task(&room, &turn, &bot, "First", None, TaskCaller::User)?;
+    let snapshot = store.clone();
+    let second = store.enqueue_task(&room, &turn, &bot, "Second", None, TaskCaller::User)?;
+    assert!(Arc::ptr_eq(
+        &store.conversations[0].tasks[0],
+        &snapshot.conversations[0].tasks[0]
+    ));
+    assert_eq!(store.conversations[0].task(&first).unwrap().seq, 1);
+    assert_eq!(store.conversations[0].task(&second).unwrap().seq, 2);
+    Ok(())
+}
+
+#[test]
+fn concurrent_cli_items_finish_the_correct_activity() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let task = store.enqueue_task(&room, &turn, &bot, "Inspect", None, TaskCaller::User)?;
+    let invocation = store.begin_task(&room, &task, None)?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    for (event, id, command, duration) in [
+        ("item.started", "a", "first", None),
+        ("item.started", "b", "second", None),
+        ("item.completed", "a", "first", Some(325)),
+    ] {
+        let mut line = serde_json::to_vec(
+            &serde_json::json!({"type":event,"item":{"id":id,"type":"command_execution","command":command,"duration_ms":duration}}),
+        )?;
+        line.push(b'\n');
+        parser.stdout(run, &line);
+    }
+    assert_eq!(run.activity.len(), 2);
+    assert_eq!(run.activity[0].kind, ActivityKind::Command);
+    assert_eq!(run.activity[0].duration_seconds, Some(0.325));
+    assert_eq!(run.activity[0].running, Some(false));
+    assert_eq!(run.activity[1].running, Some(true));
+    Ok(())
+}
+
+#[test]
+fn output_activity_keeps_last_200_real_events() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let id = store.enqueue_task(&room, &turn, &bot, "Inspect", None, TaskCaller::User)?;
+    let invocation = store.begin_task(&room, &id, None)?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    for i in 0..205 {
+        let line = format!(
+            "{{\"type\":\"item.started\",\"item\":{{\"type\":\"command_execution\",\"command\":\"echo {i}\"}}}}\n"
+        );
+        parser.stdout(run, line.as_bytes());
+    }
+    assert_eq!(run.activity.len(), 200);
+    assert_eq!(run.activity.first().unwrap().text, "命令：echo 5");
+    assert_eq!(run.activity.last().unwrap().text, "命令：echo 204");
+    Ok(())
+}
+
+#[test]
+fn structured_handoffs_are_persisted_and_bounded() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let id = store.enqueue_task(&room, &turn, &alpha, "Build", None, TaskCaller::User)?;
+    let invocation = store.begin_task(&room, &id, None)?;
+    let mut action = delegate_action(&id, "@Beta", "Verify");
+    if let WorkerAction::Delegate {
+        outputs,
+        evidence,
+        open_items,
+        ..
+    } = &mut action
+    {
+        *outputs = Some("artifact".into());
+        *evidence = Some("digest".into());
+        *open_items = Some("scan".into());
+    }
+    let child = delegated_id(store.apply_worker_action(&room, &invocation.run_id, &action)?);
+    let task = store.conversations[0].task(&child).unwrap();
+    assert_eq!(task.bot_id, beta);
+    assert_eq!(
+        task.handoff.as_ref().unwrap().evidence.as_deref(),
+        Some("digest")
+    );
+    if let WorkerAction::Delegate {
+        evidence, request, ..
+    } = &mut action
+    {
+        *evidence = Some("x".repeat(2049));
+        *request = "another".into();
+    }
+    assert!(
+        store
+            .apply_worker_action(&room, &invocation.run_id, &action)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn user_can_approve_pending_delegation_over_round_limit() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let root = store.enqueue_task(&room, &turn, &alpha, "Build", None, TaskCaller::User)?;
+    for index in 0..15 {
+        store.enqueue_task(
+            &room,
+            &turn,
+            &beta,
+            &format!("Task {index}"),
+            None,
+            TaskCaller::Coordinator,
+        )?;
+    }
+    let invocation = store.begin_task(&room, &root, None)?;
+    let action = delegate_action(&root, "@Beta", "Verify");
+    assert_eq!(
+        store.apply_worker_action(&room, &invocation.run_id, &action)?,
+        WorkerActionEffect::NeedsApproval
+    );
+    assert_eq!(store.conversations[0].tasks.len(), 16);
+    store.finish_run(&room, &invocation.run_id, BotRunStatus::Succeeded, None);
+    assert_eq!(
+        store.conversations[0].task(&root).unwrap().status,
+        TaskStatus::WaitingUser
+    );
+    let tmp = tempfile::tempdir()?;
+    serde_json::to_writer(File::create(tmp.path().join(STATE_FILE))?, &store)?;
+    let (reloaded, _guard) = BotStore::open_in(tmp.path())?;
+    store = reloaded;
+    let children = store.resolve_task_limit(&room, &root, "再允许4项")?;
+    assert_eq!(children.len(), 1);
+    assert_eq!(store.conversations[0].task(&children[0]).unwrap().seq, 17);
+    assert_eq!(store.conversations[0].task_limits[&turn], 20);
+    assert!(store.conversations[0].pending_delegations.is_empty());
+    assert!(store.resolve_task_limit(&room, &root, "再允许4项").is_err());
+    Ok(())
 }
 
 #[test]
@@ -586,6 +1024,14 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
     assert!(snapshot.contains(&root) && snapshot.contains(&alpha_invocation.run_id));
     assert!(snapshot.contains("@Beta Bot"));
     assert!(!snapshot.contains(&other_task));
+    let snapshot_lines = snapshot
+        .lines()
+        .skip_while(|line| !line.contains("\"kind\":\"task_board\""))
+        .take_while(|line| line.starts_with('{'))
+        .collect::<Vec<_>>();
+    let size = store.conversations[0].runs[0].board_snapshot_size.unwrap();
+    assert_eq!(size.tasks, 1);
+    assert_eq!(size.bytes, snapshot_lines.join("\n").len());
 
     let action = delegate_action(&root, "@Beta Bot", "Check edge cases");
     assert!(
@@ -888,6 +1334,10 @@ fn peer_models_require_user_authorization_and_inherit_the_turn_choice() -> Resul
         assistant: "@Beta".into(),
         request: "Check".into(),
         model: Some("unrequested-model".into()),
+        completed: None,
+        outputs: None,
+        evidence: None,
+        open_items: None,
     };
     assert!(
         store
@@ -946,6 +1396,10 @@ fn peer_models_require_user_authorization_and_inherit_the_turn_choice() -> Resul
         assistant: "@Beta".into(),
         request: "Separate second check".into(),
         model: Some("alternate-model".into()),
+        completed: None,
+        outputs: None,
+        evidence: None,
+        open_items: None,
     };
     let child = delegated_id(store.apply_worker_action(&room, &invocation.run_id, &explicit)?);
     assert_eq!(

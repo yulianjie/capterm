@@ -27,6 +27,17 @@ pub(super) enum CredentialTarget {
     NewTab,
     Test(Option<Rc<FormStatus>>),
     Reconnect(u64),
+    BotTask {
+        room: String,
+        task: String,
+        answer: String,
+        binding: String,
+    },
+    BotTerminal {
+        bot_id: String,
+        resume: Option<super::bots::BotResume>,
+        binding: String,
+    },
 }
 
 #[derive(Default)]
@@ -307,7 +318,12 @@ impl Workbench {
         }
         let can_remember = profile.auth == AuthMethod::Password
             && self.can_remember_password(&profile)
-            && !matches!(&action, CredentialTarget::Test(Some(_)));
+            && !matches!(
+                &action,
+                CredentialTarget::Test(Some(_))
+                    | CredentialTarget::BotTerminal { .. }
+                    | CredentialTarget::BotTask { .. }
+            );
         let remember = Rc::new(Cell::new(false));
         let focus_password = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -316,7 +332,10 @@ impl Workbench {
                 password_focus.focus(window, cx);
             }
             let (description, label) = match &action {
-                CredentialTarget::Connect | CredentialTarget::NewTab => ("连接到", "连接"),
+                CredentialTarget::Connect
+                | CredentialTarget::NewTab
+                | CredentialTarget::BotTask { .. }
+                | CredentialTarget::BotTerminal { .. } => ("连接到", "连接"),
                 CredentialTarget::Test(_) => ("测试连接到", "测试连接"),
                 CredentialTarget::Reconnect(_) => ("重新连接到", "重新连接"),
             };
@@ -380,6 +399,37 @@ impl Workbench {
                         }
                         CredentialTarget::NewTab => {
                             this.connect_new(profile.clone(), credential, window, cx)
+                        }
+                        CredentialTarget::BotTask {
+                            room,
+                            task,
+                            answer,
+                            binding,
+                        } => {
+                            if let Err(error) = this.connect_waiting_bot_task(
+                                room, task, answer, binding, &profile, credential, window, cx,
+                            ) {
+                                this.bot_problem = Some(format!("无法继续任务：{error:#}"));
+                                cx.notify();
+                            }
+                        }
+                        CredentialTarget::BotTerminal {
+                            bot_id,
+                            resume,
+                            binding,
+                        } => {
+                            if let Err(error) = this.resume_bot_terminal_with_password(
+                                bot_id,
+                                resume.clone(),
+                                binding,
+                                &profile,
+                                credential.unwrap(),
+                                window,
+                                cx,
+                            ) {
+                                this.bot_problem = Some(format!("无法打开助手终端：{error:#}"));
+                                cx.notify();
+                            }
                         }
                         CredentialTarget::Test(form) => {
                             this.request_test(profile.clone(), credential, form.clone(), window, cx)

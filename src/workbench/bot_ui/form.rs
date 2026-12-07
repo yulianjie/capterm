@@ -17,6 +17,9 @@ struct BotForm {
     host: Cell<usize>,
     cli: Cell<BotCli>,
     name: Entity<InputState>,
+    role: Entity<InputState>,
+    color: RefCell<String>,
+    hidden: bool,
     description: Entity<TextareaState>,
     default_model: Entity<InputState>,
     directory: RefCell<Option<String>>,
@@ -121,9 +124,23 @@ struct ModelPicker {
 }
 
 impl Workbench {
-    pub(super) fn open_bot_form(
+    pub(in crate::workbench) fn open_bot_form(
         &mut self,
         id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bot_form_impl(id, false, window, cx);
+    }
+
+    pub(super) fn open_bot_form_from_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_bot_form_impl(None, true, window, cx);
+    }
+
+    fn open_bot_form_impl(
+        &mut self,
+        id: Option<&str>,
+        from_room: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -181,6 +198,13 @@ impl Workbench {
                     .placeholder("例如 部署助手")
                     .default_value(definition.map_or("", |bot| &bot.name).to_owned())
             }),
+            role: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 发布验证")
+                    .default_value(definition.map_or("", |bot| &bot.role).to_owned())
+            }),
+            color: RefCell::new(definition.map(|bot| bot.color.clone()).unwrap_or_default()),
+            hidden: definition.is_some_and(|b| b.hidden),
             description: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 4)
@@ -203,8 +227,13 @@ impl Workbench {
         let p = Palette::new(self.settings.light);
         let view = cx.weak_entity();
         let focus = Cell::new(true);
+        let refresh_name =
+            cx.subscribe_in(&form.name, window, |_, _, _: &InputEvent, w, _| w.refresh());
+        let refresh_role =
+            cx.subscribe_in(&form.role, window, |_, _, _: &InputEvent, w, _| w.refresh());
         window.open_dialog(cx, move |dialog, window, cx| {
-            if focus.replace(false) {
+            let _keep = (&refresh_name, &refresh_role);
+            if focus.replace(false) && (form.editing.is_some() || from_room) {
                 form.name.focus_handle(cx).focus(window, cx);
             }
             let editing = form.editing.is_some();
@@ -218,195 +247,256 @@ impl Workbench {
             let model_form = form.clone();
             let model_view = view.clone();
             let cwd = form.directory.borrow().clone();
+            let wide = window.viewport_size().width >= px(760.);
             let fields = col()
+                .flex_1()
+                .min_w_0()
                 .id("bot-form-fields")
                 .min_h_0()
-                .gap(px(9.))
-                .p(px(14.))
+                .gap(px(15.))
+                .p(px(20.))
                 .max_h((window.viewport_size().height - px(145.)).max(px(170.)))
                 .overflow_y_scroll()
-                .child(form_field("助手名称", p, input(&form.name, "助手名称", p)))
-                .child(form_field(
-                    "运行位置",
-                    p,
-                    button("bot-form-host", form.host().label.clone(), p)
-                        .w_full()
-                        .min_w_0()
-                        .dropdown_caret(true)
-                        .icon(icon(
-                            if crate::bot::on_device(&form.host().id) {
-                                IconName::Monitor
-                            } else {
-                                IconName::Server
-                            },
-                            13.,
-                            p.accent,
-                        ))
-                        .dropdown_menu(move |mut menu, _, cx| {
-                            if let Some(view) = host_view.upgrade() {
-                                host_menu.include_distributions(&view.read(cx).wsl_names);
-                            }
-                            for (index, host) in host_menu.hosts.borrow().iter().enumerate() {
-                                let form = host_menu.clone();
-                                let label = if crate::bot::on_device(&host.id) {
-                                    host.label.clone()
+                .child(
+                    assistant_form_section("执行位置", p).child(form_field(
+                        "运行环境",
+                        p,
+                        button("bot-form-host", form.host().label.clone(), p)
+                            .w_full()
+                            .min_w_0()
+                            .dropdown_caret(true)
+                            .icon(icon(
+                                if crate::bot::on_device(&form.host().id) {
+                                    IconName::Laptop
                                 } else {
-                                    format!(
-                                        "{} · {}",
-                                        host.label,
-                                        if host.online {
-                                            "已连接"
-                                        } else {
-                                            "未连接"
-                                        }
+                                    IconName::Server
+                                },
+                                13.,
+                                p.accent,
+                            ))
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                if let Some(view) = host_view.upgrade() {
+                                    host_menu.include_distributions(&view.read(cx).wsl_names);
+                                }
+                                for (index, host) in host_menu.hosts.borrow().iter().enumerate() {
+                                    let form = host_menu.clone();
+                                    let label = if crate::bot::on_device(&host.id) {
+                                        host.label.clone()
+                                    } else {
+                                        format!(
+                                            "{} · {}",
+                                            host.label,
+                                            if host.online {
+                                                "已连接"
+                                            } else {
+                                                "未连接"
+                                            }
+                                        )
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .checked(form.host.get() == index)
+                                            .on_click(move |_, window, _| {
+                                                if form.host.replace(index) != index {
+                                                    form.directory.replace(None);
+                                                    form.error.replace(None);
+                                                    window.refresh();
+                                                }
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )),
+                )
+                .child(
+                    assistant_form_section("工作目录", p).child(form_field(
+                        "目录路径",
+                        p,
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .id("bot-form-directory")
+                                    .h(px(28.))
+                                    .flex_1()
+                                    .gap(px(5.))
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .bg(p.input)
+                                    .child(icon(IconName::Folder, 13., p.dim))
+                                    .child(
+                                        muted(cwd.as_deref().unwrap_or("选择并确认目录"), p)
+                                            .truncate()
+                                            .font_family(mono.clone()),
                                     )
-                                };
-                                menu = menu.item(
-                                    PopupMenuItem::new(label)
-                                        .checked(form.host.get() == index)
-                                        .on_click(move |_, window, _| {
-                                            if form.host.replace(index) != index {
-                                                form.directory.replace(None);
-                                                form.error.replace(None);
-                                                window.refresh();
+                                    .tooltip({
+                                        let path =
+                                            cwd.clone().unwrap_or_else(|| "尚未选择目录".into());
+                                        move |window, cx| {
+                                            Tooltip::new(path.clone()).build(window, cx)
+                                        }
+                                    }),
+                            )
+                            .child(
+                                button("bot-form-browse-directory", "浏览…", p)
+                                    .h(px(28.))
+                                    .on_click(move |_, window, cx| {
+                                        let form = browse_form.clone();
+                                        let _ = browse_view.update(cx, |view, cx| {
+                                            view.open_bot_folder_picker(form, window, cx)
+                                        });
+                                    }),
+                            ),
+                    )),
+                )
+                .child(
+                    assistant_form_section("CLI 与模型", p)
+                        .child(form_field(
+                            "CLI",
+                            p,
+                            button("bot-form-cli", cli.label(), p)
+                                .w_full()
+                                .dropdown_caret(true)
+                                .icon(icon(IconName::SquareTerminal, 13., p.accent))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for option in [
+                                        BotCli::Codex,
+                                        BotCli::Claude,
+                                        BotCli::OpenCode,
+                                        BotCli::Pi,
+                                        BotCli::Dsh,
+                                        BotCli::Custom,
+                                    ] {
+                                        let form = cli_menu.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(option.label())
+                                                .checked(cli == option)
+                                                .on_click(move |_, window, _| {
+                                                    form.cli.set(option);
+                                                    form.error.replace(None);
+                                                    window.refresh();
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ))
+                        .child(form_field(
+                            if cli == BotCli::Custom {
+                                "CLI 可执行文件"
+                            } else {
+                                "CLI 可执行文件（可选）"
+                            },
+                            p,
+                            input(&form.executable, "CLI 可执行文件", p).font_family(mono.clone()),
+                        ))
+                        .when(cli == BotCli::Custom, |el| {
+                            el.child(muted("指定模型可通过 CAPTERM_BOT_MODEL 读取。", p))
+                        })
+                        .child(form_field(
+                            "默认模型（可选）",
+                            p,
+                            row()
+                                .gap(px(6.))
+                                .child(
+                                    input(&form.default_model, "默认模型", p)
+                                        .font_family(mono)
+                                        .flex_1(),
+                                )
+                                .child(
+                                    button("bot-form-discover-models", "选择模型…", p)
+                                        .h(px(28.))
+                                        .disabled(cwd.is_none())
+                                        .on_click(move |_, window, cx| {
+                                            let Some(cwd) = model_form.directory.borrow().clone()
+                                            else {
+                                                return;
+                                            };
+                                            let target = ModelTarget {
+                                                profile: model_form.host().id.clone(),
+                                                cli: model_form.cli.get(),
+                                                executable: model_form
+                                                    .executable
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string(),
+                                                cwd,
+                                            };
+                                            let field = model_form.default_model.clone();
+                                            let _ = model_view.update(cx, |view, cx| {
+                                                view.open_bot_model_picker(
+                                                    target, field, window, cx,
+                                                )
+                                            });
+                                        }),
+                                ),
+                        ))
+                        .when(cli == BotCli::Dsh, |el| {
+                            el.child(muted("DeepSeek Harness 使用 provider/model 格式。", p))
+                        }),
+                )
+                .child(
+                    assistant_form_section("名称、角色与简介", p)
+                        .child(form_field("助手名称", p, input(&form.name, "助手名称", p)))
+                        .child(form_field("角色", p, input(&form.role, "角色", p)))
+                        .child(form_field(
+                            "头像",
+                            p,
+                            row()
+                                .gap(px(8.))
+                                .child(bot_avatar(
+                                    &form.name.read(cx).value(),
+                                    avatar_color(&form.color.borrow()),
+                                    32.,
+                                    p,
+                                ))
+                                .child(
+                                    button("bot-identity-color", "身份色", p)
+                                        .dropdown_caret(true)
+                                        .dropdown_menu({
+                                            let form = form.clone();
+                                            move |mut menu, _, _| {
+                                                for (key, label) in std::iter::once((
+                                                    "",
+                                                    "按名称分配",
+                                                ))
+                                                .chain(navigation::COLORS.into_iter().zip([
+                                                    "靛", "紫", "青绿", "沙", "珊瑚", "石板",
+                                                ])) {
+                                                    let form = form.clone();
+                                                    let selected =
+                                                        form.color.borrow().as_str() == key;
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(label)
+                                                            .checked(selected)
+                                                            .on_click(move |_, w, _| {
+                                                                form.color.replace(key.into());
+                                                                w.refresh();
+                                                            }),
+                                                    );
+                                                }
+                                                menu
                                             }
                                         }),
-                                );
-                            }
-                            menu
-                        }),
-                ))
-                .child(form_field(
-                    "工作目录",
-                    p,
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            row()
-                                .id("bot-form-directory")
-                                .h(px(28.))
-                                .flex_1()
-                                .gap(px(5.))
-                                .px(px(7.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(p.line)
+                                ),
+                        ))
+                        .child(form_field(
+                            "助手介绍（可选）",
+                            p,
+                            Textarea::new(&form.description)
+                                .aria_label("助手介绍")
+                                .w_full()
                                 .bg(p.input)
-                                .child(icon(IconName::Folder, 13., p.dim))
-                                .child(
-                                    muted(cwd.as_deref().unwrap_or("选择并确认目录"), p)
-                                        .truncate()
-                                        .font_family(mono.clone()),
-                                )
-                                .tooltip({
-                                    let path = cwd.clone().unwrap_or_else(|| "尚未选择目录".into());
-                                    move |window, cx| Tooltip::new(path.clone()).build(window, cx)
-                                }),
-                        )
-                        .child(
-                            button("bot-form-browse-directory", "浏览…", p)
-                                .h(px(28.))
-                                .on_click(move |_, window, cx| {
-                                    let form = browse_form.clone();
-                                    let _ = browse_view.update(cx, |view, cx| {
-                                        view.open_bot_folder_picker(form, window, cx)
-                                    });
-                                }),
-                        ),
-                ))
-                .child(form_field(
-                    "CLI",
-                    p,
-                    button("bot-form-cli", cli.label(), p)
-                        .w_full()
-                        .dropdown_caret(true)
-                        .icon(icon(IconName::SquareTerminal, 13., p.accent))
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for option in [
-                                BotCli::Codex,
-                                BotCli::Claude,
-                                BotCli::OpenCode,
-                                BotCli::Pi,
-                                BotCli::Dsh,
-                                BotCli::Custom,
-                            ] {
-                                let form = cli_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(option.label())
-                                        .checked(cli == option)
-                                        .on_click(move |_, window, _| {
-                                            form.cli.set(option);
-                                            form.error.replace(None);
-                                            window.refresh();
-                                        }),
-                                );
-                            }
-                            menu
+                                .border_color(p.line)
+                                .rounded(px(6.)),
+                        ))
+                        .when(!editing, |el| {
+                            el.child(muted("留空后会尝试根据工作目录里的 agent.md 生成介绍。", p))
                         }),
-                ))
-                .child(form_field(
-                    if cli == BotCli::Custom {
-                        "CLI 可执行文件"
-                    } else {
-                        "CLI 可执行文件（可选）"
-                    },
-                    p,
-                    input(&form.executable, "CLI 可执行文件", p).font_family(mono.clone()),
-                ))
-                .when(cli == BotCli::Custom, |el| {
-                    el.child(muted("指定模型可通过 CAPTERM_BOT_MODEL 读取。", p))
-                })
-                .child(form_field(
-                    "默认模型（可选）",
-                    p,
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            input(&form.default_model, "默认模型", p)
-                                .font_family(mono)
-                                .flex_1(),
-                        )
-                        .child(
-                            button("bot-form-discover-models", "选择模型…", p)
-                                .h(px(28.))
-                                .disabled(cwd.is_none())
-                                .on_click(move |_, window, cx| {
-                                    let Some(cwd) = model_form.directory.borrow().clone() else {
-                                        return;
-                                    };
-                                    let target = ModelTarget {
-                                        profile: model_form.host().id.clone(),
-                                        cli: model_form.cli.get(),
-                                        executable: model_form
-                                            .executable
-                                            .read(cx)
-                                            .value()
-                                            .to_string(),
-                                        cwd,
-                                    };
-                                    let field = model_form.default_model.clone();
-                                    let _ = model_view.update(cx, |view, cx| {
-                                        view.open_bot_model_picker(target, field, window, cx)
-                                    });
-                                }),
-                        ),
-                ))
-                .when(cli == BotCli::Dsh, |el| {
-                    el.child(muted("DeepSeek Harness 使用 provider/model 格式。", p))
-                })
-                .child(form_field(
-                    "助手介绍（可选）",
-                    p,
-                    Textarea::new(&form.description)
-                        .aria_label("助手介绍")
-                        .w_full()
-                        .bg(p.input)
-                        .border_color(p.line)
-                        .rounded(px(6.)),
-                ))
-                .when(!editing, |el| {
-                    el.child(muted("留空后会尝试根据工作目录里的 agent.md 生成介绍。", p))
-                })
+                )
                 .children(
                     form.error
                         .borrow()
@@ -435,6 +525,9 @@ impl Workbench {
                 let definition = BotDefinition {
                     id: submit_form.editing.clone().unwrap_or_default(),
                     name,
+                    role: submit_form.role.read(cx).value().trim().to_owned(),
+                    color: submit_form.color.borrow().clone(),
+                    hidden: submit_form.hidden,
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
                     cli: submit_form.cli.get(),
@@ -446,7 +539,7 @@ impl Workbench {
                     match view.save_bot_definition(definition, window, cx) {
                         Ok(_) => {
                             window.close_dialog(cx);
-                            if !view.bot_ui.roster_open {
+                            if !from_room {
                                 view.focus_bot_composer(window, cx);
                             }
                         }
@@ -467,7 +560,40 @@ impl Workbench {
                 window,
                 p,
             )
-            .child(fields)
+            .w(px(if wide { 650. } else { 448. }).min(window.viewport_size().width - px(30.)))
+            .child(row().items_start().child(fields).when(wide, |r| {
+                r.child(
+                    col()
+                        .w(px(178.))
+                        .flex_shrink_0()
+                        .gap(px(10.))
+                        .p(px(17.))
+                        .border_l_1()
+                        .border_color(p.line)
+                        .child(heading("预览"))
+                        .child(
+                            col()
+                                .gap(px(8.))
+                                .p(px(12.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.panel)
+                                .child(bot_avatar(
+                                    &form.name.read(cx).value(),
+                                    avatar_color(&form.color.borrow()),
+                                    40.,
+                                    p,
+                                ))
+                                .child(heading(form.name.read(cx).value().to_string()).truncate())
+                                .child(
+                                    muted(form.role.read(cx).value().to_string(), p).line_clamp(2),
+                                )
+                                .child(muted(form.host().label, p).line_clamp(2))
+                                .child(muted(form.cli.get().label(), p)),
+                        ),
+                )
+            }))
             .child(dialog_buttons(p).child(cancel_button(p)).child(submit))
         });
     }
@@ -1011,4 +1137,11 @@ fn model_page_controls(picker: &Rc<ModelPicker>, page: usize, pages: usize, p: P
                 window.refresh();
             }),
         )
+}
+
+fn assistant_form_section(label: &'static str, p: Palette) -> Div {
+    col()
+        .gap(px(7.))
+        .flex_shrink_0()
+        .child(heading(label).pb(px(5.)).border_b_1().border_color(p.line))
 }

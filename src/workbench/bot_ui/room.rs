@@ -1,0 +1,237 @@
+mod new_thread;
+
+use super::*;
+use crate::bot::BotStore;
+use crate::bot::board::TaskStatus;
+use anyhow::{Context as _, ensure};
+
+impl Workbench {
+    pub(in crate::workbench) fn open_bot_dm(
+        &mut self,
+        bot_id: &str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        let id = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|r| r.direct_bot_id.as_deref() == Some(bot_id))
+            .map(|r| r.id.clone());
+        let result = if let Some(id) = id {
+            Ok(id)
+        } else {
+            self.change_bot_store(
+                |s| {
+                    let name = s
+                        .bots
+                        .iter()
+                        .find(|b| b.id == bot_id)
+                        .context("助手已不存在")?
+                        .name
+                        .clone();
+                    let id = s.create_conversation(&name)?;
+                    let r = s.conversations.last_mut().context("创建私聊失败")?;
+                    r.direct_bot_id = Some(bot_id.into());
+                    r.members = vec![bot_id.into()];
+                    Ok(id)
+                },
+                c,
+            )
+        };
+        match result {
+            Ok(id) => {
+                self.select_bot_thread(id.clone(), w, c);
+                self.select_bot_profile_tab(bot_id, &id);
+            }
+            Err(e) => self.show_bot_ui_error(e, c),
+        }
+    }
+    pub(in crate::workbench) fn edit_bot_room(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut BotConversation),
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.change_bot_store(
+            |s| {
+                let r = s
+                    .conversations
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .context("会话已不存在")?;
+                edit(r);
+                Ok(())
+            },
+            cx,
+        ) {
+            self.show_bot_ui_error(e, cx);
+        }
+    }
+    pub(in crate::workbench) fn invite_bot_to_active(&mut self, bot: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.bot_ui.active.clone() else {
+            return;
+        };
+        if let Err(e) = self.change_bot_store(
+            |s: &mut BotStore| {
+                let r = s
+                    .conversations
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .context("会话已不存在")?;
+                ensure!(r.direct_bot_id.is_none(), "请先打开协作会话");
+                if !r.members.iter().any(|b| b == bot) {
+                    ensure!(r.members.len() < 8, "每个会话最多 8 位助手");
+                    r.members.push(bot.into());
+                }
+                Ok(())
+            },
+            cx,
+        ) {
+            self.show_bot_ui_error(e, cx);
+        }
+    }
+    pub(in crate::workbench) fn archive_bot_room(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_bot_room(id, |r| r.archived = !r.archived, cx);
+    }
+    pub(in crate::workbench) fn rename_bot_room(
+        &mut self,
+        id: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.bot_store.conversations.iter().find(|r| r.id == id) else {
+            return;
+        };
+        let title = cx.new(|c| InputState::new(w, c).default_value(r.title.clone()));
+        let id = id.to_owned();
+        let weak = cx.weak_entity();
+        let p = Palette::new(self.settings.light);
+        let focus = Cell::new(true);
+        w.open_dialog(cx, move |d, w, c| {
+            if focus.replace(false) {
+                title.focus_handle(c).focus(w, c);
+            }
+            let (weak, id, value) = (weak.clone(), id.clone(), title.clone());
+            bot_dialog(d, "重命名会话", w, p)
+                .child(div().p(px(14.)).child(input(&title, "标题", p)))
+                .child(dialog_buttons(p).child(cancel_button(p)).child(
+                    primary("save-room-title", "保存", p).on_click(move |_, w, c| {
+                        let text = value.read(c).value().trim().to_owned();
+                        if !text.is_empty()
+                            && text.len() <= 256
+                            && !text.chars().any(char::is_control)
+                        {
+                            let _ =
+                                weak.update(c, |v, c| v.edit_bot_room(&id, |r| r.title = text, c));
+                            w.close_dialog(c);
+                        }
+                    }),
+                ))
+        });
+    }
+    pub(in crate::workbench) fn export_bot_room(
+        &self,
+        id: &str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        use std::fmt::Write;
+        let Some(r) = self.bot_store.conversations.iter().find(|r| r.id == id) else {
+            return;
+        };
+        let mut md = format!("# {}\n", r.title);
+        for run in r.runs.iter().filter(|run| run.turn_id.is_none()) {
+            let _ = writeln!(
+                md,
+                "\n## {} · {}\n\n{}\n\n{}\n",
+                run.bot_name,
+                run.status.label(),
+                run.prompt,
+                run.output
+            );
+        }
+        for (i, t) in r.turns.iter().enumerate() {
+            let _ = writeln!(md, "\n## 第 {} 轮\n\n{}\n", i + 1, t.prompt);
+            for task in r.tasks.iter().filter(|task| task.turn_id == t.id) {
+                let _ = writeln!(
+                    md,
+                    "\n### #{} {} · {}\n\n{}\n",
+                    task.seq,
+                    task.bot_name,
+                    task.status.label(),
+                    task.request
+                );
+                for q in task.answered_questions.iter().chain(task.question.iter()) {
+                    let _ = writeln!(
+                        md,
+                        "{}\n\n{}\n",
+                        q.question,
+                        q.answer.as_deref().unwrap_or("等待你")
+                    );
+                }
+                for run in r
+                    .runs
+                    .iter()
+                    .filter(|run| run.task_id.as_deref() == Some(&task.id))
+                {
+                    let _ = writeln!(md, "{}\n", run.output);
+                }
+            }
+            for run in r
+                .runs
+                .iter()
+                .filter(|run| run.turn_id.as_deref() == Some(&t.id) && run.task_id.is_none())
+            {
+                let _ = writeln!(
+                    md,
+                    "\n### {}\n\n{}\n\n{}\n",
+                    run.bot_name, run.prompt, run.output
+                );
+            }
+            if !t.reply.is_empty() {
+                let _ = writeln!(md, "\n### 主助手\n\n{}", t.reply);
+            }
+        }
+        self.export_text(md, "capterm-bot.md", "协作会话", w, c);
+    }
+    pub(in crate::workbench) fn jump_bot_task(
+        &mut self,
+        room: &str,
+        id: &str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.set_bot_mode(true, w, c);
+        self.select_bot_thread(room.into(), w, c);
+        self.focus_bot_task_card(id, c);
+        self.dismiss_bot_overlay(c);
+    }
+    pub(in crate::workbench) fn next_bot_question(
+        &mut self,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        self.set_bot_mode(true, w, c);
+        let items: Vec<_> = self
+            .bot_store
+            .conversations
+            .iter()
+            .flat_map(|r| {
+                r.tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::WaitingUser)
+                    .map(move |t| (r.id.clone(), t.id.clone()))
+            })
+            .collect();
+        if !items.is_empty() {
+            let idx = items
+                .iter()
+                .position(|(_, id)| Some(id) == self.bot_ui.shell.wait_cursor.as_ref())
+                .map_or(0, |i| (i + 1) % items.len());
+            let (room, id) = &items[idx];
+            self.bot_ui.shell.wait_cursor = Some(id.clone());
+            self.jump_bot_task(room, id, w, c);
+        }
+    }
+}

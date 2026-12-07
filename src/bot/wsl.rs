@@ -521,6 +521,9 @@ mod tests {
         let bot = BotDefinition {
             id: "worker".into(),
             name: "WSL worker".into(),
+            role: String::new(),
+            color: String::new(),
+            hidden: false,
             profile_id: format!("wsl:{distro}"),
             working_dir: cwd.clone(),
             cli,

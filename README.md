@@ -2,94 +2,82 @@
 
 **简体中文** · [English](README.en.md)
 
-CapTerm 是用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建的原生 SSH 工作台。你可以在一个窗口里操作终端、浏览 SFTP 文件、编辑远程文本并查看主机状态。在同一标签栏中，macOS 和 Linux 可以打开本机默认 Shell，Windows 可以打开 PowerShell、命令提示符和 WSL。
+CapTerm 是一款原生 Bot 协作与 SSH 工作台。你可以把运行在本机、Windows 的 WSL 或 SSH 主机上的开发助手加入同一会话，由主助手拆解任务、分派给成员并汇总结果。终端、SFTP、远程文件编辑和主机监控也在同一个窗口中。
 
-[下载安装包](https://github.com/yulianjie/capterm/releases/latest) · [快速开始](#快速开始) · [构建与发布](#构建与发布)
+[Bot 协作](#bot-协作) · [用两个助手准备发布说明](#bot-快速开始) · [下载](#下载) · [终端与远程连接](#终端与远程连接)
 
-![CapTerm 深色工作台，左侧显示 SFTP 文件，中间是 SSH 终端，右侧显示会话与主机监控](docs/screenshots/ssh-workbench.jpg)
+![CapTerm 的 Bot 协作会话。左边是等待你和会话列表，中间是发布讨论，右边的调用图展示助手任务及其依赖](docs/screenshots/bot-collaboration.png)
 
-## 功能
+图中，镜像构建（`#22`）已经完成，部署（`#23`）还在等数据库迁移（`#21`）。从左侧「等待你」打开问题，选定迁移方式，数据库助手就能继续。截图取自 Windows 原生窗口，使用演示数据。
 
-- **Bot 工作台**。在一个会话中协调本机和 SSH 助手。每个助手绑定自己的目录、CLI 和模型。可用 `@` 派工，查看共享任务表、调用图和每个助手的会话记录。
-- **SSH、Telnet 与会话管理**。保存、分组和搜索会话，为各会话选择图标，并拖动标签调整顺序。下次启动会恢复标签顺序。SSH 航线逐跳显示握手与认证状态，支持多级跳板、连接测试、网络代理及 TCP 转发。Telnet 会话提供独立的终端。
-- **VNC 和 RDP**。VNC 在 CapTerm 标签页中显示远程桌面，支持键盘、鼠标、无认证和经典 VNC 密码。经典 VNC 流量未加密，可通过可信网络、VPN 或 SSH 本地转发使用。RDP 在独立客户端中打开并登录。Windows 使用系统自带的远程桌面连接，macOS 使用兼容 `rdp://` 的 Windows App，Linux 使用安装了 RDP 插件的 Remmina。
-- **界面字号**。在「设置 → 外观 → 界面字号」即时调整界面文字。终端内容的字号在「设置 → 终端」单独设置。
-- **OpenSSH 配置**。逐项预览导入结果，将配置文件链接为可同步的会话，或复制为本地会话。预览会列出跳过的配置和不适用的选项。本地会话可导出为 OpenSSH 配置片段。
-- **终端与发送栏**。滚动历史带逻辑行号、时间戳和命令块，支持普通和正则搜索。发送栏根据会话历史与常用命令提示补全，可用 Tab 或点击采纳。仍可逐行执行、整段粘贴及插入可复用的命令片段。后台终端的提醒可同时出现在应用内和系统通知中心。
-- **滚屏历史上限**。每个终端标签默认保留 10,000 行历史。可在「设置 → 终端 → 滚屏历史」调整，新打开的标签使用新上限。超出上限的旧行会被淘汰，无法再搜索或导出。
-- **SFTP 与文本编辑**。可拖入文件上传，并从状态栏查看、调整或关闭传输面板。文件编辑器支持拖动排列标签、`.bashrc` 等 Shell 配置高亮、手动刷新和只读日志跟随。日志跟随自动滚到末尾，最多读取 256 KiB 并显示最近 500 行。本地文件和 SFTP 文件均支持。覆盖保存远程编辑需要服务端支持 OpenSSH 的 `posix-rename@openssh.com` 扩展。
-- **本地文件**。在左侧面板浏览 PowerShell 和 CMD 的 Windows 文件，以及 WSL 发行版中的 Linux 文件。文件面板可以跟随终端目录，WSL 中的 Linux 文本以只读方式预览。
-- **主机监控与布局**。通过当前 SSH 连接查看 CPU、内存、磁盘、网络、负载和进程，无需在服务器安装采集程序。可用指标随远端系统而异。工作台提供深色和浅色主题、记住拖动宽度的可收起侧栏和专注模式。
+## Bot 协作
 
-![CapTerm 浅色远程编辑器，左侧是 SFTP 文件列表，右侧是进程监控](docs/screenshots/remote-editor.jpg)
+- **让助手分工。** 每位助手绑定自己的机器、工作目录、CLI 和默认模型。主助手按成员的介绍拆解请求。没有依赖的任务可以由不同助手同时执行，有依赖的任务等前置任务成功后再启动。
+- **看清工作交给了谁。** 会话里每项任务都有短编号。助手转派任务时，可以把产出、证据和待办交给下一位成员。右侧调用图用实线表示派工、虚线表示依赖，点任务即可查看请求、回复和 CLI 日志。
+- **在需要时介入。** 「等待你」汇总各会话待处理的问题。你可以选择答案或按提示补充说明，让助手带着回答在原 CLI 会话继续。需要亲自操作时，可从任务详情打开工作目录，或对支持原生恢复的任务选择「在终端中接管」。
 
-截图来自实际运行的 CapTerm，使用本机隔离的 SSH 演示环境。终端输出、远程文件和监控数据均为示例。更多场景见[设计说明和交互原型](design/README.md)。SSH 与 WSL 的终端文本高亮可通过 [Linux 高亮规则](docs/linux-highlights.md)自定义。
+## Bot 快速开始
+
+1. **准备 CLI。** 在本机安装并登录 Codex CLI、Claude Code、OpenCode 1.x 或 2.x、Pi、DeepSeek Harness 中的一种，确认它在终端可用。第一次可以让主助手和两位成员共用这个 CLI。
+2. **注册两位助手。** 在窗口顶部切到「Bot」，展开左栏的「新建…」菜单，选择「新建助手…」。创建「变更梳理」和「测试检查」，两位都可选本机、同一个 Git 仓库和同一个 CLI。分别在「助手介绍」中填写「查看 Git 变更并归纳用户可见的改动」和「检查仓库的测试入口并列出发布前的验证项」。主助手根据介绍自动派工。模型可留空，沿用 CLI 配置。
+3. **创建会话并发送任务。** 打开「新建协作会话」，勾选两位成员，在「主助手」中选用已登录的 CLI，点「创建会话」。发送下面这条消息，由主助手分派并汇总。
+
+   > 请让变更梳理查看最近 5 个提交，先通过「等待你」问我说明是给用户还是维护者看的，再按选定的读者梳理改动。同时让测试检查查看仓库文档和测试配置，列出发布前要跑的检查。等两位返回结果后，汇总成一份发布说明草稿。仅查看仓库内容，保留文件原样。
+
+4. **回答问题，查看草稿。** 当「变更梳理」询问目标读者时，在「等待你」里回答「给用户看」。从右侧「任务」面板查看两位助手的进度，右栏收起时可点会话头的「任务板」。两项任务完成后，在同一会话阅读主助手汇总的草稿。
+
+要指定负责人，可以在协作会话里发送 `@测试检查 列出发布前要跑的测试命令`。用 `@全体` 可把同一条请求发给每位执行助手。点左栏助手的名字可打开私聊，单独派工或查看它在其他会话中的任务。
+
+要让助手在远程主机或 WSL 中执行，在「新建助手」中选择已保存的 SSH 主机或本机已安装的 WSL 发行版，再选择对应的项目目录。每位成员使用执行环境中的 CLI 登录、权限和模型配置。SSH 登录 Shell 需支持 POSIX 语法，远端 CLI 未加入 PATH 时可在「CLI 可执行文件」中填写完整路径。模型配置和历史存储方式见 [Bot 工作台说明](docs/design/bot-mode.md)。
+
+## 终端与远程连接
+
+![CapTerm 的 SSH 工作台。左侧是 SFTP 文件，中间是 SSH 终端，右侧是会话和主机监控](docs/screenshots/ssh-workbench.jpg)
+
+按 `Ctrl+Shift+P`（macOS 上按 `⌘P`）打开命令面板。SSH 输入 `user@host[:port]`，Telnet 输入 `telnet://host[:port]`，VNC 输入 `vnc://host[:port]`，RDP 输入 `rdp://host[:port]`。也可以从右侧「新建会话」保存连接。首次连接 SSH 时，核对主机密钥指纹，再选择信任方式。断开后可以在终端按 `Enter` 重连。
+
+- **会话与转发。** 会话支持分组、搜索、标签排序和恢复，SSH 支持多级跳板、代理、TCP 转发以及逐跳查看握手与认证状态。OpenSSH 配置可以预览后链接同步、复制为本地会话或导出。目标主机可用密码认证，跳板使用私钥或 SSH Agent。
+- **终端与本地 Shell。** 终端历史支持文本和正则搜索，显示逻辑行号、时间戳与命令块。发送栏可以从历史和常用命令补全，也可复用命令片段。在标签栏的「＋」菜单中可打开本地终端。Windows 提供 PowerShell、CMD 和 WSL，macOS 与 Linux 使用本机默认 Shell。
+- **SFTP 与文件编辑。** 从左侧面板浏览本地和远程文件，拖入文件上传。在编辑器中预览 Markdown、编辑远程文本或跟随日志。覆盖保存远程编辑需要服务端支持 `posix-rename@openssh.com`。WSL 文件可只读预览。
+- **主机监控。** 通过 SSH 连接查看 CPU、内存、磁盘、网络、负载和进程。可用指标随远端系统而异，CapTerm 通过当前 SSH 会话读取这些数据。
+- **远程桌面。** VNC 在 CapTerm 标签内显示桌面，默认端口为 5900，支持键盘、鼠标和经典 VNC 密码。经典 VNC 使用明文传输，可通过 VPN 或 SSH 本地转发使用。RDP 默认端口为 3389，在系统的 RDP 客户端中打开。Windows 使用远程桌面连接，macOS 使用支持 `rdp://` 的 Windows App，Linux 使用安装了 RDP 插件的 Remmina。
+- **外观。** 支持浅色和深色主题、可收起侧栏和专注模式。「设置 → 外观 → 界面字号」与「设置 → 终端」中的字号可分别调整。
+
+更多界面和配置见[设计说明和交互原型](design/README.md)、[远程编辑器截图](docs/screenshots/remote-editor.jpg)和 [Linux 终端高亮规则](docs/linux-highlights.md)。
 
 ## 下载
 
-从 [GitHub Releases](https://github.com/yulianjie/capterm/releases/latest) 选择对应系统和架构的安装包。
+上方 Bot 界面对应当前源码，可按[构建与发布](#构建与发布)中的命令运行。已发布版本的安装包见 [GitHub Releases](https://github.com/yulianjie/capterm/releases/latest)。
 
 | 系统 | 文件与安装方式 |
 | --- | --- |
 | Windows x64 | 运行 `*-setup.exe`，或解压 `*-portable.zip` 后运行 `capterm.exe`。 |
 | macOS 15 及以上 | Apple Silicon 选择 `*-macos-arm64.dmg`，Intel 选择 `*-macos-x86_64.dmg`。打开磁盘映像，把 CapTerm 拖到「应用程序」。 |
-| Ubuntu 24.04 | x86-64 选择 `*-linux-amd64.deb`，ARM64 选择 `*-linux-arm64.deb`。使用 `sudo apt install ./<文件名>.deb` 安装，需要支持 Vulkan 的图形环境。 |
+| Ubuntu 24.04 | x86-64 选择 `*-linux-amd64.deb`，ARM64 选择 `*-linux-arm64.deb`。运行 `sudo apt install ./<文件名>.deb`，需要支持 Vulkan 的图形环境。 |
 
 Windows 包的校验值在 `SHA256SUMS.txt`，macOS 和 Linux 包的校验值在 `SHA256SUMS-unix.txt`。可分别用 `Get-FileHash -Algorithm SHA256`、`shasum -a 256` 或 `sha256sum` 核对。
 
-macOS 包使用临时签名，未经过 Apple 公证。首次打开时，系统可能要求在「系统设置 → 隐私与安全性」中选择「仍要打开」。PowerShell、CMD、WSL 和将 SFTP 文件拖出窗口的功能仅在 Windows 提供。
-
-## 快速开始
-
-1. 按 `Ctrl+Shift+P` 打开命令面板。SSH 输入 `user@host[:port]`，Telnet 输入 `telnet://host[:port]`，VNC 输入 `vnc://host[:port]`，RDP 输入 `rdp://host[:port]`。VNC 默认端口为 5900，RDP 默认端口为 3389。也可以从右侧「新建会话」保存连接。「设置 → SSH 与会话 → 单击打开方式」控制已保存的标签页会话如何打开。
-2. 首次连接 SSH 时，核对主机密钥指纹，再选择仅本次信任或保存到 CapTerm 的独立 `known_hosts`。替换已保存的密钥需要输入对应主机名。
-3. 连接后在终端运行命令，或从左侧 SFTP 面板打开远程文本。SSH 断开后，在终端按 `Enter` 即可在当前标签重连，也可以点击重连提示。按 `Ctrl+Shift+F` 搜索终端输出，按 `Ctrl+Shift+Enter` 切换专注模式。
-4. 从本地或 SFTP 文件面板打开 `.md` 或 `.markdown` 文件，点击编辑器工具栏的「Markdown 预览」即可查看排版，包括尚未保存的修改。大文件预览显示前 1 MiB。点击「返回源码」继续编辑。
-
-密码用于目标主机认证，跳板使用私钥或 SSH Agent。加密私钥可先加载到本机 SSH Agent。
-
-### 与本地助手和远程助手协作
-
-Bot 对话会直接排版消息中的 Markdown，包括标题、列表、表格和代码块。点击回复旁的复制按钮可以取得原始 Markdown。对话和文件预览都用占位图标显示图片，点击网页链接会在浏览器中打开。
-
-主会话标题栏的「主对话 CLI」可以选择运行环境和 CLI。默认按顺序自动查找，也可以固定使用 Codex、Claude Code、OpenCode、Pi 或 DeepSeek Harness。选择保存在当前会话中，并作为新会话的初始设置。「所选 CLI 的程序路径」可用于指定 PATH 以外的安装。
-
-Windows 会列出已安装的 WSL 发行版。可以在主对话菜单选择「WSL · 发行版」，也可以在新建助手时把该发行版选为运行位置。助手在发行版内浏览 Linux 目录、查询模型并执行任务，使用该发行版的登录和模型配置。自动生成简介时，会读取助手工作目录的说明，交给当前主对话选择的 CLI 摘要。
-
-1. 本机安装并登录一种受支持的 CLI。CapTerm 依次查找 Codex CLI、Claude Code、OpenCode 1.x 或 2.x、Pi 和 DeepSeek Harness。切到「Bot」，即可向本地助手发消息。
-2. 点击「新建助手」，选择本机或 SSH 主机、填写名称并选择 CLI。在目录浏览器中打开项目文件夹，确认后保存。简介留空时，本地助手会读取该目录的 `agent.md` 生成简介。
-3. 点击「选择模型」查看该机器上 CLI 报告的模型和来源，也可以保留 CLI 默认值。消息里的模型指定优先于助手默认模型，例如 `@校对 使用模型 lab/reviewer 检查发布说明`。
-4. 在主会话里描述任务或点名助手。助手可以回报自己的进度、把后续工作委派给另一位已注册助手，后者会收到任务表快照。展开「任务表」查看全局任务 ID、执行状态和助手报告，展开「调用图」查看每一轮的调用关系。点节点或从助手卡片打开会话记录，查看请求、回复和诊断。
-
-本地 Codex 沿用所选提供方和模型。若官方提供方明确拒绝配置中的模型，本地助手会用同一账户的默认模型重试一次，时间线会显示「账户默认模型」。本地 DeepSeek Harness 需要可运行且支持全局工具拦截的版本，并通过 `DEEPSEEK_API_KEY` 配置认证。
-
-远程 SSH 登录 Shell 需要支持 POSIX 语法。远程助手沿用目标机器上的 CLI 登录和权限。自定义 CLI 从标准输入读取任务，向标准输出返回回复，可通过 `CAPTERM_BOT_MODEL` 读取指定的模型。非交互 SSH 找不到可执行文件时，可以填写远端完整路径。[设计与任务分解](docs/design/bot-mode.md)
-
-在 macOS 和 Linux 上，从标签栏的「＋」菜单或命令面板选择「本地终端」，即可在 CapTerm 中打开本机默认 Shell。
+macOS 包使用临时签名，首次打开时，系统可能要求在「系统设置 → 隐私与安全性」中选择「仍要打开」。将 SFTP 文件拖出窗口的功能在 Windows 提供。
 
 ## 构建与发布
 
-在 Windows x64 上构建需要 Rust 1.95 或更高版本的 MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。
-macOS 构建需要 Rust 1.98 或更高版本和 Xcode 工具链。
+CapTerm 使用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建。Windows x64 需要 Rust 1.95 或更高版本的 MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。macOS 需要 Rust 1.98 或更高版本和 Xcode 工具链。Ubuntu 24.04 的系统依赖见 [Desktop release 工作流](.github/workflows/release.yml)。
 
-```powershell
+```sh
 cargo run --locked
 cargo test --locked
 ```
 
-本地打包需要 Inno Setup 6.3 或更高的 6.x 版本和 PowerShell 7。将 `-Version` 设为 `Cargo.toml` 中的版本号，生成的文件位于 `dist/`。
+Windows 本地打包需要 Inno Setup 6.3 或更高的 6.x 版本和 PowerShell 7。将 `-Version` 设为 `Cargo.toml` 中的版本号，生成的文件位于 `dist/`。
 
 ```powershell
 cargo build --release --locked
-./scripts/package-windows.ps1 -Version 0.1.0 -Executable target/release/capterm.exe
+$metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+$version = ($metadata.packages | Where-Object name -eq 'capterm').version
+./scripts/package-windows.ps1 -Version $version -Executable target/release/capterm.exe
 ```
 
-[Windows build](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) 在推送到 `main`、面向 `main` 的 PR 和手动运行时验证 Windows 构建。发布时更新 `Cargo.toml` 和 `Cargo.lock` 中的版本号，把提交推送到 `main`，再推送对应的 `vX.Y.Z` 标签。[Desktop release](https://github.com/yulianjie/capterm/actions/workflows/release.yml) 核对标签与项目版本，待 Windows、macOS 和 Linux 构建及验证通过后，将安装包和校验文件发布到 GitHub Releases。也可以从 `main` 手动运行该工作流，按已发布的标签补充 macOS 和 Linux 包。
-
-```powershell
-git tag -a v0.1.0 -m "CapTerm v0.1.0"
-git push origin v0.1.0
-```
+发布时更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，把提交推送到 `main`，再推送对应的 `vX.Y.Z` 标签。Windows 构建工作流验证 `main` 和目标为 `main` 的 PR。Desktop release 工作流验证标签和构建结果，并发布 Windows、macOS 和 Linux 安装包与校验文件，也可以按已发布的标签补充 macOS 和 Linux 包。[Windows build](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) · [Desktop release](https://github.com/yulianjie/capterm/actions/workflows/release.yml)
 
 ## 许可证
 

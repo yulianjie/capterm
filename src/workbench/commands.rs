@@ -11,7 +11,23 @@ use crate::shortcuts::ShortcutAction;
 type Invoke = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
 #[derive(Clone)]
+enum BotSearchText {
+    Turn(std::sync::Arc<crate::bot::conversation::MainTurn>, bool),
+    Run(std::sync::Arc<crate::bot::BotRun>),
+}
+impl BotSearchText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Turn(t, true) => &t.reply,
+            Self::Turn(t, false) => &t.prompt,
+            Self::Run(r) => &r.output,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Choice {
+    search_body: Option<BotSearchText>,
     title: String,
     detail: String,
     icon: IconName,
@@ -26,6 +42,7 @@ impl Choice {
         action: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
     ) -> Self {
         Self {
+            search_body: None,
             title: title.into(),
             detail: detail.into(),
             icon,
@@ -34,7 +51,16 @@ impl Choice {
     }
 
     fn matches(&self, words: &str) -> bool {
-        let text = format!("{} {}", self.title, self.detail).to_lowercase();
+        if words.trim().is_empty() {
+            return true;
+        }
+        let text = format!(
+            "{} {} {}",
+            self.title,
+            self.detail,
+            self.search_body.as_ref().map_or("", BotSearchText::as_str)
+        )
+        .to_lowercase();
         words.split_whitespace().all(|word| text.contains(word))
     }
 }
@@ -102,6 +128,7 @@ impl Picker {
             self.entries
                 .iter()
                 .filter(|item| item.matches(&words))
+                .take(150)
                 .cloned(),
         );
         items
@@ -281,24 +308,34 @@ impl Workbench {
     }
 
     fn shortcut(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let action = self.settings.shortcuts.action(key);
+        if action == Some(ShortcutAction::ToggleBot) {
+            self.set_bot_mode(!self.bot_mode, window, cx);
+            return true;
+        }
+        if action == Some(ShortcutAction::NextBotQuestion) {
+            self.next_bot_question(window, cx);
+            return true;
+        }
         if self.bot_mode {
-            match self.settings.shortcuts.action(key) {
+            if self.handle_composer_key(key, window, cx) {
+                return true;
+            }
+            if key.key == "escape" && !key.modifiers.modified() {
+                let handled = self.dismiss_bot_overlay(cx);
+                if handled {
+                    cx.notify();
+                }
+                return handled;
+            }
+            match action {
                 Some(ShortcutAction::ToggleTheme) => self.toggle_theme(window, cx),
                 Some(ShortcutAction::OpenSettings) => self.settings_dialog(window, cx),
                 Some(ShortcutAction::FocusSender) => self.focus_bot_composer(window, cx),
-                Some(ShortcutAction::Palette) => self.picker(
-                    "Bot 命令",
-                    "搜索命令",
-                    vec![
-                        Choice::new("切换到终端", "", IconName::Terminal, |v, w, c| {
-                            v.set_bot_mode(false, w, c)
-                        }),
-                        Choice::new("设置", "", IconName::Settings, Workbench::settings_dialog),
-                    ],
-                    false,
-                    window,
-                    cx,
-                ),
+                Some(ShortcutAction::Palette) => self.bot_palette(window, cx),
+                Some(ShortcutAction::NewSession) => self.open_new_bot_thread(window, cx),
+                Some(ShortcutAction::ToggleFiles) => self.toggle_bot_left(cx),
+                Some(ShortcutAction::ToggleSessions) => self.toggle_bot_right(cx),
                 _ => return false,
             }
             return true;
@@ -406,6 +443,144 @@ impl Workbench {
                 .rounded(px(10.))
                 .child(picker.clone())
         });
+    }
+
+    pub(super) fn invite_bot_members(&self, room: &str, w: &mut Window, c: &mut Context<Self>) {
+        let Some(r) = self.bot_store.conversations.iter().find(|r| r.id == room) else {
+            return;
+        };
+        let entries = self
+            .bot_store
+            .bots
+            .iter()
+            .filter(|b| !r.members.contains(&b.id))
+            .map(|b| {
+                let id = b.id.clone();
+                let room = room.to_owned();
+                Choice::new(
+                    b.name.clone(),
+                    b.role.clone(),
+                    IconName::UserPlus,
+                    move |v, w, c| {
+                        v.select_bot_thread(room.clone(), w, c);
+                        v.invite_bot_to_active(&id, c);
+                    },
+                )
+            })
+            .collect();
+        self.picker("邀请助手", "搜索可邀请的助手", entries, false, w, c);
+    }
+
+    pub(super) fn remove_bot_member(&mut self, room: &str, id: &str, c: &mut Context<Self>) {
+        self.edit_bot_room(room, |r| r.members.retain(|b| b != id), c);
+    }
+    pub(super) fn bot_dm_picker(&self, w: &mut Window, c: &mut Context<Self>) {
+        let entries = self
+            .bot_store
+            .bots
+            .iter()
+            .map(|b| {
+                let id = b.id.clone();
+                Choice::new(
+                    b.name.clone(),
+                    b.role.clone(),
+                    IconName::Bot,
+                    move |v, w, c| v.open_bot_dm(&id, w, c),
+                )
+            })
+            .collect();
+        self.picker("助手私聊", "搜索助手", entries, false, w, c);
+    }
+    pub(super) fn bot_palette(&self, w: &mut Window, c: &mut Context<Self>) {
+        let mut entries = vec![
+            Choice::new(
+                "新建协作会话",
+                "",
+                IconName::MessageSquarePlus,
+                Self::open_new_bot_thread,
+            ),
+            Choice::new("新建助手", "", IconName::UserPlus, |v, w, c| {
+                v.open_bot_form(None, w, c)
+            }),
+            Choice::new("切换到终端", "", IconName::Terminal, |v, w, c| {
+                v.set_bot_mode(false, w, c)
+            }),
+            Choice::new("设置", "", IconName::Settings, Self::settings_dialog),
+        ];
+        for r in self.bot_store.conversations.iter().rev() {
+            let rid = r.id.clone();
+            entries.push(Choice::new(
+                r.title.clone(),
+                if r.archived { "已归档" } else { "会话" },
+                IconName::MessageSquare,
+                move |v, w, c| v.select_bot_thread(rid.clone(), w, c),
+            ));
+            for t in &r.tasks {
+                let (rid, id) = (r.id.clone(), t.id.clone());
+                entries.push(Choice::new(
+                    format!("#{} {}", t.seq, t.title),
+                    format!("{} · {}", r.title, t.bot_name),
+                    IconName::ListChecks,
+                    move |v, w, c| v.jump_bot_task(&rid, &id, w, c),
+                ));
+            }
+            for turn in &r.turns {
+                for (reply, text) in [(false, &turn.prompt), (true, &turn.reply)]
+                    .into_iter()
+                    .filter(|(_, t)| !t.is_empty())
+                {
+                    let (rid, tid) = (r.id.clone(), turn.id.clone());
+                    let mut choice = Choice::new(
+                        text.chars().take(80).collect::<String>(),
+                        r.title.clone(),
+                        IconName::MessageSquare,
+                        move |v, w, c| {
+                            v.select_bot_thread(rid.clone(), w, c);
+                            v.focus_bot_round(&tid, c);
+                        },
+                    );
+                    choice.search_body = Some(BotSearchText::Turn(turn.clone(), reply));
+                    entries.push(choice);
+                }
+            }
+            for run in &r.runs {
+                if run.output.is_empty() {
+                    continue;
+                }
+                let (rid, id) = (r.id.clone(), run.task_id.clone());
+                let mut choice = Choice::new(
+                    run.output.chars().take(80).collect::<String>(),
+                    format!("{} · {}", r.title, run.bot_name),
+                    IconName::Bot,
+                    move |v, w, c| {
+                        if let Some(id) = &id {
+                            v.jump_bot_task(&rid, id, w, c)
+                        } else {
+                            v.select_bot_thread(rid.clone(), w, c)
+                        }
+                    },
+                );
+                choice.search_body = Some(BotSearchText::Run(run.clone()));
+                entries.push(choice);
+            }
+        }
+        entries.extend(self.bot_store.bots.iter().map(|b| {
+            let id = b.id.clone();
+            Choice::new(
+                b.name.clone(),
+                b.role.clone(),
+                IconName::Bot,
+                move |v, w, c| v.open_bot_dm(&id, w, c),
+            )
+        }));
+        self.picker(
+            "搜索 Bot 工作台",
+            "搜索会话、助手、任务和消息",
+            entries,
+            false,
+            w,
+            c,
+        );
     }
 
     pub(super) fn command_palette(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -930,6 +1105,8 @@ impl Workbench {
             .take(512)
             .collect::<String>();
         self.notifications.push_front(SessionNotice {
+            bot: None,
+            bot_wait: false,
             tab: id,
             label: label.clone(),
             message: message.clone(),
@@ -980,7 +1157,7 @@ impl Workbench {
         self.export_text(text, "capterm-ssh.conf", "SSH 配置片段", window, cx);
     }
 
-    fn export_text(
+    pub(super) fn export_text(
         &self,
         contents: String,
         filename: &'static str,

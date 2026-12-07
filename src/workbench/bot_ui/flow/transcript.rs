@@ -1,0 +1,1518 @@
+use super::*;
+use crate::bot::conversation::TurnEventKind;
+
+enum TurnEntry<'a> {
+    Work(&'a BoardTask, Option<&'a BotRun>),
+    Question(&'a BoardTask, Option<&'a BotRun>),
+    PreviousAnswer(&'a BoardTask, &'a crate::bot::board::TaskQuestion),
+    Handoff(&'a BoardTask),
+    System(&'a crate::bot::conversation::TurnEvent),
+    Run(&'a BotRun),
+    Reply,
+}
+
+impl Workbench {
+    pub(super) fn bot_transcript(
+        &self,
+        thread: Option<&BotConversation>,
+        width: f32,
+        mono: &SharedString,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let direct = thread.and_then(|room| room.direct_bot_id.as_deref());
+        let history = direct.and_then(|id| self.bot_dm_history(id, p, cx));
+        let avatar_size = if width < 640. { 24. } else { 28. };
+        if let Some(thread) = thread
+            .filter(|room| history.is_some() || !room.runs.is_empty() || !room.turns.is_empty())
+        {
+            let legacy = thread.runs.iter().filter(|run| run.turn_id.is_none());
+            let legacy_count = legacy.clone().count();
+            let count = legacy_count + thread.turns.len();
+            let pages = count.div_ceil(TRANSCRIPT_PAGE).max(1);
+            let page = self.bot_ui.history_page.min(pages - 1);
+            let end = count.saturating_sub(page * TRANSCRIPT_PAGE);
+            let start = end.saturating_sub(TRANSCRIPT_PAGE);
+            let legacy_start = start.min(legacy_count);
+            let legacy_end = end.min(legacy_count);
+            let turn_start = start.saturating_sub(legacy_count);
+            let turns = &thread.turns[turn_start..end.saturating_sub(legacy_count)];
+            return col()
+                .flex_1()
+                .min_h_0()
+                .when(pages > 1, |transcript| {
+                    transcript.child(self.bot_flow_pager(page, pages, p, cx))
+                })
+                .child(
+                    col()
+                        .when(page == 0, |element| {
+                            self.bot_ui.follow_transcript_end(element)
+                        })
+                        .id("bot-transcript")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.bot_ui.scroll)
+                        .child(
+                            col()
+                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(908.))
+                                .mx_auto()
+                                .gap(px(14.))
+                                .px(px(if width < 640. {
+                                    12.
+                                } else if width < 900. {
+                                    16.
+                                } else {
+                                    24.
+                                }))
+                                .pt(px(14.))
+                                .pb(px(20.))
+                                .children(history)
+                                .children(
+                                    legacy
+                                        .skip(legacy_start)
+                                        .take(legacy_end - legacy_start)
+                                        .map(|run| {
+                                            let target = bot_avatar(
+                                                &run.bot_name,
+                                                self.flow_avatar_color(&run.bot_id),
+                                                16.,
+                                                p,
+                                            );
+                                            col()
+                                                .gap(px(14.))
+                                                .flex_shrink_0()
+                                                .child(self.bot_user_message(
+                                                    format!("legacy-{}-prompt", run.id),
+                                                    &run.prompt,
+                                                    run.started_at,
+                                                    row().gap(px(4.)).child(target).child(muted(
+                                                        format!("@{}", run.bot_name),
+                                                        p,
+                                                    )),
+                                                    avatar_size,
+                                                    p,
+                                                    cx,
+                                                ))
+                                                .child(self.bot_transcript_run(
+                                                    run,
+                                                    avatar_size,
+                                                    p,
+                                                    cx,
+                                                ))
+                                        }),
+                                )
+                                .children(turns.iter().enumerate().map(|(index, turn)| {
+                                    let number = turn_start + index + 1;
+                                    self.bot_turn(thread, turn, number, width, mono, p, cx)
+                                })),
+                        ),
+                );
+        }
+
+        col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_center()
+            .gap(px(10.))
+            .px(px(16.))
+            .child(
+                row()
+                    .size(px(42.))
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(p.tint)
+                    .child(icon(IconName::MessageSquare, 22., p.accent)),
+            )
+            .child(
+                heading(
+                    direct
+                        .and_then(|id| self.bot_store.bots.iter().find(|bot| bot.id == id))
+                        .map_or_else(
+                            || "与主助手开始对话".to_owned(),
+                            |bot| format!("与 {} 开始私聊", bot.name),
+                        ),
+                )
+                .text_size(ui_text(16.)),
+            )
+            .child(muted(
+                if direct.is_some() {
+                    "消息将直接交给这位助手处理。"
+                } else {
+                    "主助手可以直接回答，也可以把任务交给会话成员。"
+                },
+                p,
+            ))
+    }
+
+    fn bot_flow_pager(&self, page: usize, pages: usize, p: Palette, cx: &Context<Self>) -> Div {
+        row()
+            .gap(px(7.))
+            .justify_between()
+            .px(px(12.))
+            .py(px(3.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                flow_link("bot-transcript-older", "较早消息", IconName::ChevronUp, p)
+                    .disabled(page + 1 >= pages)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.bot_ui.show_history_page(page + 1);
+                        view.bot_ui.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    })),
+            )
+            .child(muted(format!("{} / {pages}", page + 1), p))
+            .child(
+                flow_link("bot-transcript-newer", "较新消息", IconName::ChevronDown, p)
+                    .disabled(page == 0)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.bot_ui.show_history_page(page.saturating_sub(1));
+                        if page == 1 {
+                            view.bot_ui.scroll.scroll_to_bottom();
+                        } else {
+                            view.bot_ui.scroll.set_offset(point(px(0.), px(0.)));
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn bot_dm_history(&self, bot_id: &str, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let mut records: Vec<_> = self
+            .bot_store
+            .conversations
+            .iter()
+            .filter(|room| room.direct_bot_id.as_deref() != Some(bot_id))
+            .flat_map(|room| {
+                room.tasks
+                    .iter()
+                    .filter(move |task| task.bot_id == bot_id)
+                    .map(move |task| (room, task))
+            })
+            .collect();
+        if records.is_empty() {
+            return None;
+        }
+        records.sort_by_key(|(_, task)| {
+            std::cmp::Reverse(task.finished_at.unwrap_or(task.created_at))
+        });
+        let all = self.bot_ui.flow.dm_history_open;
+        let limit = if all { 12 } else { 2 };
+        let remaining = records.len() > 2;
+        Some(
+            col()
+                .gap(px(6.))
+                .child(flow_divider(muted("其他会话中的任务", p), p))
+                .children(records.into_iter().take(limit).rev().map(|(room, task)| {
+                    let room_id = room.id.clone();
+                    let task_id = task.id.clone();
+                    row()
+                        .px(px(6.))
+                        .gap(px(7.))
+                        .min_w_0()
+                        .h(px(23.))
+                        .child(icon(IconName::MessagesSquare, 14., p.muted))
+                        .child(
+                            muted(
+                                format!(
+                                    "在「{}」{} #{} {}",
+                                    room.title,
+                                    task.status.label(),
+                                    task.seq,
+                                    task.title
+                                ),
+                                p,
+                            )
+                            .min_w_0()
+                            .truncate(),
+                        )
+                        .children(
+                            flow_time(task.finished_at.unwrap_or(task.created_at), "%m-%d %H:%M")
+                                .map(|time| muted(time, p).flex_shrink_0()),
+                        )
+                        .child(
+                            flow_link(
+                                format!("bot-dm-history-{}", task.id),
+                                "打开",
+                                IconName::ArrowRight,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.select_bot_thread(room_id.clone(), window, cx);
+                                    view.focus_bot_task_card(&task_id, cx);
+                                },
+                            )),
+                        )
+                }))
+                .when(remaining, |history| {
+                    history.child(
+                        flow_link(
+                            "bot-dm-history-toggle",
+                            if all {
+                                "收起其他任务"
+                            } else {
+                                "更多相关任务"
+                            },
+                            IconName::Clock,
+                            p,
+                        )
+                        .self_start()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.bot_ui.flow.dm_history_open = !view.bot_ui.flow.dm_history_open;
+                            cx.notify();
+                        })),
+                    )
+                }),
+        )
+    }
+
+    fn bot_turn(
+        &self,
+        room: &BotConversation,
+        turn: &MainTurn,
+        number: usize,
+        width: f32,
+        _mono: &SharedString,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = format!("bot-turn-{}", turn.id);
+        let direct = room.direct_bot_id.is_some();
+        let newest = number == room.turns.len();
+        let round_key = format!("flow-round:{}", turn.id);
+        let process_key = format!("flow-process:{}", turn.id);
+        let expanded = self.flow_pref(&round_key, newest || direct);
+        let tasks: Vec<_> = room
+            .tasks
+            .iter()
+            .filter(|task| task.turn_id == turn.id)
+            .map(|task| task.as_ref())
+            .collect();
+        let active = turn.status.is_running()
+            || tasks
+                .iter()
+                .any(|task| task.status.is_active() || task.status == TaskStatus::WaitingUser);
+        let process = self.flow_pref(&process_key, active || direct);
+        let plan = !direct
+            && tasks.iter().any(|task| task.parent_task_id().is_none())
+            && tasks
+                .iter()
+                .any(|task| matches!(task.caller, TaskCaller::Coordinator));
+        let avatar_size = if width < 640. { 24. } else { 28. };
+        let inset = avatar_size + 10.;
+        let end = flow_turn_end(turn, &tasks);
+        let elapsed = end.map(|end| flow_long_elapsed(turn.started_at, Some(end)));
+        let done = tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Succeeded)
+            .count();
+        let waits = tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::WaitingUser)
+            .count();
+        let handoffs = tasks.iter().filter(|task| task.handoff.is_some()).count();
+        let answered = tasks
+            .iter()
+            .map(|task| {
+                task.answered_questions.len()
+                    + usize::from(task.question.as_ref().is_some_and(|q| q.answer.is_some()))
+            })
+            .sum::<usize>();
+        let summary = if active {
+            if waits == 0 {
+                format!("运行中 {}", flow_elapsed(turn.started_at, None))
+            } else {
+                format!(
+                    "运行中 {} · {waits} 项等待你",
+                    flow_elapsed(turn.started_at, None)
+                )
+            }
+        } else {
+            let tasks_done = if done == tasks.len() && done > 0 {
+                format!("{done} 项任务全部完成")
+            } else if done > 0 {
+                format!("{done} 项任务完成")
+            } else {
+                turn.status.label().to_owned()
+            };
+            elapsed.as_ref().map_or_else(
+                || tasks_done.clone(),
+                |elapsed| format!("{tasks_done} · 用时 {elapsed}"),
+            )
+        };
+        let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+        let fold_anchor = anchor.clone();
+        let pending = self.bot_ui.flow.pending_round.as_deref() == Some(turn.id.as_str());
+        let pending_id = turn.id.clone();
+        let weak = cx.weak_entity();
+        let fold = cx.listener(move |view, _, window, cx| {
+            fold_anchor.scroll_to(window, cx);
+            view.set_flow_pref(&round_key, !expanded, cx);
+        });
+        let attached_anchor = anchor.clone();
+        let anchor_id = self.bot_ui.flow.pending_summary.as_deref() == Some(turn.id.as_str());
+        let mut entry = col()
+            .id(id.clone())
+            .anchor_scroll(Some(anchor))
+            .gap(px(14.))
+            .flex_shrink_0()
+            .when(pending, |entry| {
+                entry.child(
+                    canvas(
+                        move |_, window, cx| {
+                            attached_anchor.scroll_to(window, cx);
+                            let _ = weak.update(cx, |view, _| {
+                                if view.bot_ui.flow.pending_round.as_deref()
+                                    == Some(pending_id.as_str())
+                                {
+                                    view.bot_ui.flow.pending_round = None;
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            });
+        if !expanded {
+            return entry.child(
+                flow_card(p).child(
+                    row()
+                        .id(format!("{id}-round"))
+                        .min_h(px(31.))
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(fold)
+                        .child(flow_chevron(false, p))
+                        .child(heading(format!("第 {number} 轮")).flex_shrink_0())
+                        .child(
+                            muted(format!("你：{}", preview(&turn.prompt, 120)), p)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .when(width >= 640., |line| {
+                            line.child(self.flow_participant_avatars(&tasks, p))
+                        })
+                        .child(
+                            muted(summary, p)
+                                .max_w(px(if width < 640. { 112. } else { 240. }))
+                                .truncate(),
+                        ),
+                ),
+            );
+        }
+        let show_date = if direct {
+            let stamp = flow_time(turn.started_at, "%Y-%m-%d");
+            number
+                .checked_sub(2)
+                .and_then(|index| room.turns.get(index))
+                .and_then(|earlier| flow_time(earlier.started_at, "%Y-%m-%d"))
+                != stamp
+        } else {
+            true
+        };
+        entry = entry
+            .when(show_date, |entry| {
+                if direct {
+                    let now = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let day = if flow_time(turn.started_at, "%Y-%m-%d").as_deref()
+                        == Some(now.as_str())
+                    {
+                        "今天".to_owned()
+                    } else {
+                        flow_time(turn.started_at, "%m-%d").unwrap_or_default()
+                    };
+                    entry.child(flow_divider(muted(day, p), p))
+                } else {
+                    entry.child(flow_divider(
+                        Button::new(format!("{id}-round"))
+                            .ghost()
+                            .h(px(22.))
+                            .px(px(5.))
+                            .text_color(p.muted)
+                            .text_size(ui_text(11.5))
+                            .icon(flow_chevron(true, p))
+                            .label(format!(
+                                "第 {number} 轮 · {}",
+                                flow_time(turn.started_at, "%H:%M").unwrap_or_default()
+                            ))
+                            .on_click(fold),
+                        p,
+                    ))
+                }
+            })
+            .child(self.bot_user_message(
+                format!("{id}-prompt"),
+                &turn.prompt,
+                turn.started_at,
+                self.flow_recipients(Some(room), &turn.prompt, p),
+                avatar_size,
+                p,
+                cx,
+            ));
+        if !active && !direct && !tasks.is_empty() {
+            let mut details = vec![format!("{} 项任务", tasks.len())];
+            if plan {
+                details.insert(0, "派工计划".to_owned());
+            }
+            if handoffs > 0 {
+                details.push(format!("{handoffs} 次交接"));
+            }
+            if answered > 0 {
+                details.push(format!("你回答了 {answered} 个问题"));
+            }
+            let process_anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+            let attached = process_anchor.clone();
+            entry = entry.child(
+                flow_card(p).border_dashed().bg(p.base).ml(px(inset)).child(
+                    row()
+                        .id(format!("{id}-process"))
+                        .anchor_scroll(Some(attached))
+                        .min_h(px(31.))
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            process_anchor.scroll_to(window, cx);
+                            view.set_flow_pref(&process_key, !process, cx);
+                        }))
+                        .child(flow_chevron(process, p))
+                        .child(heading("执行过程").flex_shrink_0())
+                        .when(width >= 640., |head| {
+                            head.child(self.flow_participant_avatars(&tasks, p))
+                        })
+                        .child(muted(details.join(" · "), p).flex_1().min_w_0().truncate())
+                        .when_some(elapsed.as_ref(), |head, elapsed| {
+                            head.child(muted(format!("用时 {elapsed}"), p).flex_shrink_0())
+                        }),
+                ),
+            );
+        }
+        if process && plan {
+            entry = entry.child(
+                row()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(navigation::coordinator_avatar(avatar_size, p))
+                    .child(
+                        self.bot_flow_plan(room, turn, &tasks, width, p, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            );
+        }
+        let mut events = Vec::new();
+        if process {
+            for task in &tasks {
+                let run = self.flow_task_run(room, task);
+                if task.status != TaskStatus::Queued || !plan {
+                    events.push((
+                        run.map_or(task.created_at, |run| run.started_at),
+                        TurnEntry::Work(task, run),
+                    ));
+                }
+                if task.handoff.is_some() {
+                    events.push((task.created_at, TurnEntry::Handoff(task)));
+                }
+                for answer in &task.answered_questions {
+                    events.push((
+                        answer
+                            .answered_at
+                            .or(answer.opened_at)
+                            .unwrap_or(task.created_at),
+                        TurnEntry::PreviousAnswer(task, answer),
+                    ));
+                }
+                if let Some(question) = &task.question {
+                    let recorded = question
+                        .opened_at
+                        .or_else(|| run.and_then(|run| run.finished_at));
+                    let at = recorded.unwrap_or_else(|| {
+                        if question.answer.is_none() {
+                            u64::MAX
+                        } else {
+                            task.created_at
+                        }
+                    });
+                    events.push((at, TurnEntry::Question(task, run)));
+                }
+            }
+            for run in room.runs.iter().filter(|run| {
+                run.turn_id.as_deref() == Some(turn.id.as_str()) && run.task_id.is_none()
+            }) {
+                events.push((run.started_at, TurnEntry::Run(run)));
+            }
+        }
+        for event in turn
+            .events
+            .iter()
+            .filter(|event| event.kind == TurnEventKind::System)
+        {
+            events.push((event.at, TurnEntry::System(event)));
+        }
+        if !turn.reply.trim().is_empty() {
+            let at = if active {
+                turn.finished_at.unwrap_or(turn.started_at)
+            } else {
+                end.unwrap_or(u64::MAX)
+            };
+            events.push((at, TurnEntry::Reply));
+        }
+        events.sort_by_key(|(t, event)| {
+            (
+                *t,
+                match event {
+                    TurnEntry::Handoff(_) => 0,
+                    TurnEntry::Work(_, _) | TurnEntry::Run(_) => 1,
+                    TurnEntry::Question(_, _) | TurnEntry::PreviousAnswer(_, _) => 2,
+                    TurnEntry::System(_) => 3,
+                    TurnEntry::Reply => 4,
+                },
+            )
+        });
+        let last_handoff = tasks
+            .iter()
+            .rev()
+            .find(|task| task.handoff.is_some())
+            .map(|task| task.id.as_str());
+        let mut previous: Option<(&str, u64)> = None;
+        for (at, event) in events {
+            let author = match event {
+                TurnEntry::Work(task, _) | TurnEntry::Question(task, _) => {
+                    Some(task.bot_id.as_str())
+                }
+                TurnEntry::Handoff(task) => match &task.caller {
+                    TaskCaller::Assistant { bot_id, .. } => Some(bot_id.as_str()),
+                    _ => Some("coordinator"),
+                },
+                TurnEntry::Run(run) => Some(run.bot_id.as_str()),
+                TurnEntry::Reply => Some("coordinator"),
+                TurnEntry::System(_) | TurnEntry::PreviousAnswer(_, _) => None,
+            };
+            let continuation = author
+                .zip(previous)
+                .is_some_and(|(author, (previous, time))| {
+                    author == previous && at.saturating_sub(time) <= 120
+                });
+            previous = author.map(|author| (author, at));
+            entry = match event {
+                TurnEntry::Work(task, run) => {
+                    // A paused task without any output or activity is represented by its question.
+                    if task.status == TaskStatus::WaitingUser
+                        && run.is_none_or(|run| run.output.is_empty() && run.activity.is_empty())
+                        && task.question.as_ref().is_some_and(|q| q.answer.is_none())
+                    {
+                        previous = None;
+                        entry
+                    } else {
+                        entry.child(
+                            self.bot_task_post(
+                                room,
+                                task,
+                                "work",
+                                at,
+                                continuation,
+                                avatar_size,
+                                p,
+                                cx,
+                                col()
+                                    .gap(px(4.))
+                                    .when_some(
+                                        run.filter(|run| !run.output.is_empty()),
+                                        |body, run| {
+                                            body.child(self.bot_markdown(
+                                                format!("task-{}-reply", task.id),
+                                                &run.output,
+                                                p,
+                                                cx,
+                                            ))
+                                        },
+                                    )
+                                    .child(self.bot_flow_work_card(room, task, run, width, p, cx)),
+                            ),
+                        )
+                    }
+                }
+                TurnEntry::PreviousAnswer(task, question) => entry.child(
+                    self.bot_flow_question(room, task, question, None, width < 640., p, cx)
+                        .ml(px(inset)),
+                ),
+                TurnEntry::Question(task, run) => entry.child(self.bot_task_post(
+                    room,
+                    task,
+                    "question",
+                    at,
+                    continuation,
+                    avatar_size,
+                    p,
+                    cx,
+                    self.bot_flow_question(
+                        room,
+                        task,
+                        task.question.as_ref().expect("question entry"),
+                        run,
+                        width < 640.,
+                        p,
+                        cx,
+                    ),
+                )),
+                TurnEntry::Handoff(task) => {
+                    let parent = task.parent_task_id().and_then(|id| room.task(id));
+                    let card = self.bot_flow_handoff(
+                        room,
+                        task,
+                        width,
+                        last_handoff == Some(task.id.as_str()),
+                        p,
+                        cx,
+                    );
+                    if let Some(parent) = parent {
+                        entry.child(self.bot_task_post(
+                            room,
+                            parent,
+                            "handoff",
+                            at,
+                            continuation,
+                            avatar_size,
+                            p,
+                            cx,
+                            card,
+                        ))
+                    } else {
+                        entry.child(
+                            row()
+                                .items_start()
+                                .gap(px(10.))
+                                .child(navigation::coordinator_avatar(avatar_size, p))
+                                .child(
+                                    col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(4.))
+                                        .child(flow_message_header("主助手", at, p))
+                                        .child(card),
+                                ),
+                        )
+                    }
+                }
+                TurnEntry::Run(run) => {
+                    entry.child(self.bot_transcript_run(run, avatar_size, p, cx))
+                }
+                TurnEntry::System(event) => {
+                    entry.child(self.bot_turn_system_event(room, event, inset, p, cx))
+                }
+                TurnEntry::Reply => entry.child(self.bot_turn_reply(
+                    room,
+                    turn,
+                    &tasks,
+                    number,
+                    active,
+                    at,
+                    avatar_size,
+                    anchor_id,
+                    &summary,
+                    p,
+                    cx,
+                )),
+            };
+        }
+        entry.when(
+            !turn.detail.is_empty()
+                && turn.status != BotRunStatus::Succeeded
+                && turn.events.is_empty(),
+            |entry| {
+                entry.child(
+                    row()
+                        .ml(px(inset))
+                        .gap(px(8.))
+                        .child(icon(IconName::Info, 14., p.muted))
+                        .child(message_text(
+                            turn.detail.clone(),
+                            bot_status_color(turn.status, p),
+                        )),
+                )
+            },
+        )
+    }
+
+    fn flow_participant_avatars(&self, tasks: &[&BoardTask], p: Palette) -> Div {
+        let mut shown = std::collections::HashSet::new();
+        row().gap(px(1.)).flex_shrink_0().children(
+            tasks
+                .iter()
+                .filter_map(|task| {
+                    shown
+                        .insert(task.bot_id.as_str())
+                        .then(|| self.flow_task_avatar(task, 16., p))
+                })
+                .take(5),
+        )
+    }
+
+    fn bot_user_message(
+        &self,
+        id: String,
+        text: &str,
+        at: u64,
+        recipients: impl IntoElement,
+        avatar_size: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        row()
+            .items_start()
+            .gap(px(10.))
+            .child(
+                row()
+                    .size(px(avatar_size))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(p.hover)
+                    .text_color(p.muted)
+                    .text_size(ui_text(12.))
+                    .child("你"),
+            )
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .gap(px(7.))
+                            .h(px(22.))
+                            .child(heading("你").text_size(ui_text(13.)).flex_shrink_0())
+                            .child(icon(IconName::ArrowRight, 12., p.muted))
+                            .child(recipients)
+                            .children(
+                                flow_time(at, "%H:%M:%S")
+                                    .map(|time| muted(time, p).flex_shrink_0()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(8.))
+                            .bg(p
+                                .accent
+                                .opacity(if self.settings.light { 0.10 } else { 0.17 }))
+                            .px(px(12.))
+                            .pt(px(7.))
+                            .pb(px(8.))
+                            .child(self.bot_markdown(id, text, p, cx)),
+                    ),
+            )
+    }
+
+    pub(super) fn flow_recipients(
+        &self,
+        room: Option<&BotConversation>,
+        text: &str,
+        p: Palette,
+    ) -> Div {
+        if let Some(bot) = room
+            .and_then(|room| room.direct_bot_id.as_ref())
+            .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+        {
+            return row()
+                .gap(px(4.))
+                .min_w_0()
+                .child(bot_avatar(&bot.name, avatar_color(&bot.color), 16., p))
+                .child(muted(format!("@{}", bot.name), p).truncate());
+        }
+        if let Ok(addressed) = parse_message(text, None, &self.bot_store.bots) {
+            if addressed.everyone {
+                return row()
+                    .gap(px(4.))
+                    .child(icon(IconName::Users, 13., p.muted))
+                    .child(muted("@全体", p));
+            }
+            if !addressed.assistants.is_empty() {
+                let caption = addressed
+                    .assistants
+                    .iter()
+                    .filter_map(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+                    .map(|bot| format!("@{}", bot.name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return row()
+                    .min_w_0()
+                    .child(muted(caption, p).min_w_0().truncate());
+            }
+        }
+        row()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(navigation::coordinator_avatar(16., p))
+            .child(muted("主助手", p))
+    }
+
+    fn bot_task_post(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        kind: &'static str,
+        at: u64,
+        continuation: bool,
+        avatar_size: f32,
+        p: Palette,
+        cx: &Context<Self>,
+        body: Div,
+    ) -> impl IntoElement {
+        let id = format!("post-{kind}-{}", task.id);
+        let focusable =
+            kind == "question" || task.question.as_ref().is_none_or(|q| q.answer.is_some());
+        let pending = focusable
+            && kind != "handoff"
+            && self.bot_ui.flow.pending_scroll.as_deref() == Some(task.id.as_str());
+        let highlighted = focusable
+            && kind != "handoff"
+            && self.bot_ui.flow.highlight.as_deref() == Some(task.id.as_str());
+        let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+        row()
+            .id(id.clone())
+            .group(id.clone())
+            .anchor_scroll(Some(anchor.clone()))
+            .relative()
+            .items_start()
+            .gap(px(10.))
+            .when(continuation, |row| row.mt(px(-9.)))
+            .when(pending, |row| {
+                row.child(self.flow_task_scroll_canvas(task.id.clone(), anchor, cx))
+            })
+            .child(if continuation {
+                div().w(px(avatar_size)).flex_shrink_0()
+            } else {
+                self.flow_task_avatar(task, avatar_size, p)
+            })
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .when(!continuation, |content| {
+                        content.child(
+                            row()
+                                .h(px(22.))
+                                .min_w_0()
+                                .gap(px(8.))
+                                .child(
+                                    heading(task.bot_name.clone())
+                                        .text_size(ui_text(13.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(self.flow_task_chip(room, task, kind, p, cx))
+                                .when(at != u64::MAX, |header| {
+                                    header.children(
+                                        flow_time(at, "%H:%M:%S")
+                                            .map(|time| muted(time, p).flex_shrink_0()),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(body.when(highlighted, |body| {
+                        body.rounded(px(8.)).border_1().border_color(p.warn)
+                    })),
+            )
+            .child(self.bot_task_hover_actions(room, task, id, p, cx))
+    }
+
+    fn bot_task_hover_actions(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        id: String,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let reply_room = room.id.clone();
+        let reply_task = task.id.clone();
+        let reply_name = task.bot_name.clone();
+        let logs_room = room.id.clone();
+        let logs_task = task.id.clone();
+        let logs_bot = task.bot_id.clone();
+        let takeover_room = room.id.clone();
+        let takeover_task = task.id.clone();
+        let task_uuid = task.id.clone();
+        let copy = self
+            .flow_task_run(room, task)
+            .filter(|run| !run.output.is_empty())
+            .map_or_else(
+                || {
+                    task.question.as_ref().map_or_else(
+                        || task.request.to_string(),
+                        |question| question.question.clone(),
+                    )
+                },
+                |run| run.output.clone(),
+            );
+        let weak = cx.weak_entity();
+        let choices = room
+            .members
+            .iter()
+            .filter(|bot| *bot != &task.bot_id)
+            .filter_map(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+            .map(|bot| (bot.id.clone(), bot.name.clone()))
+            .collect::<Vec<_>>();
+        let reassign_room = room.id.clone();
+        let reassign_task = task.id.clone();
+        let can_reassign = task.status == TaskStatus::WaitingUser
+            && task
+                .question
+                .as_ref()
+                .is_some_and(|q| q.system && !q.limit_approval);
+        row()
+            .absolute()
+            .right_0()
+            .top(px(-3.))
+            .gap(px(1.))
+            .p(px(2.))
+            .rounded(px(6.))
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.line)
+            .invisible()
+            .group_hover(id.clone(), |style| style.visible())
+            .child(
+                icon_tool(format!("{id}-reply"), IconName::Reply, "回复", p).on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        view.bot_ui.flow.reply =
+                            Some((reply_room.clone(), reply_task.clone(), reply_name.clone()));
+                        view.focus_bot_composer(window, cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                icon_tool(format!("{id}-copy"), IconName::Copy, "复制", p).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    },
+                ),
+            )
+            .child(
+                icon_tool(
+                    format!("{id}-logs"),
+                    IconName::ScrollText,
+                    "查看 CLI 日志",
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.open_bot_task_logs(&logs_bot, &logs_room, &logs_task, window, cx);
+                })),
+            )
+            .child(
+                icon_tool(format!("{id}-more"), IconName::Ellipsis, "更多任务操作", p)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let task_id = task_uuid.clone();
+                        let room = takeover_room.clone();
+                        let task = takeover_task.clone();
+                        menu = menu
+                            .item(menu_action("复制任务 ID", &weak, move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(task_id.clone()));
+                            }))
+                            .item(menu_action(
+                                "在终端中打开目录",
+                                &weak,
+                                move |view, window, cx| {
+                                    if let Err(error) =
+                                        view.open_bot_task_directory(&room, &task, window, cx)
+                                    {
+                                        view.show_bot_ui_error(error, cx);
+                                    }
+                                },
+                            ));
+                        if can_reassign {
+                            for (bot, name) in &choices {
+                                let room = reassign_room.clone();
+                                let task = reassign_task.clone();
+                                let bot = bot.clone();
+                                menu = menu.item(menu_action(
+                                    format!("改派给 {name}"),
+                                    &weak,
+                                    move |view, window, cx| {
+                                        if let Err(error) =
+                                            view.reassign_bot_task(&room, &task, &bot, window, cx)
+                                        {
+                                            view.show_bot_ui_error(error, cx);
+                                        }
+                                    },
+                                ));
+                            }
+                        }
+                        menu
+                    }),
+            )
+    }
+
+    fn bot_turn_reply(
+        &self,
+        room: &BotConversation,
+        turn: &MainTurn,
+        tasks: &[&BoardTask],
+        number: usize,
+        active: bool,
+        at: u64,
+        avatar_size: f32,
+        pending: bool,
+        summary: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = format!("synth-{}", turn.id);
+        let weak = cx.weak_entity();
+        let pending_id = turn.id.clone();
+        let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+        let attached = anchor.clone();
+        let time = if at == u64::MAX { turn.started_at } else { at };
+        let (text, steps) = if active || tasks.is_empty() {
+            (turn.reply.as_str(), Vec::new())
+        } else {
+            summary_steps(&turn.reply)
+        };
+        let inside = self.bot_markdown(id.clone(), text, p, cx);
+        let raw_reply = turn.reply.clone();
+        let mut ordered_tasks = tasks.to_vec();
+        ordered_tasks.sort_by_key(|task| task.created_at);
+        let status_color = bot_status_color(turn.status, p);
+        row()
+            .id(id.clone())
+            .group(id.clone())
+            .anchor_scroll(Some(anchor))
+            .relative()
+            .items_start()
+            .gap(px(10.))
+            .when(pending, |row| {
+                row.child(
+                    canvas(
+                        move |_, window, cx| {
+                            attached.scroll_to(window, cx);
+                            let _ = weak.update(cx, |view, _| {
+                                if view.bot_ui.flow.pending_summary.as_deref()
+                                    == Some(pending_id.as_str())
+                                {
+                                    view.bot_ui.flow.pending_summary = None;
+                                }
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
+            .child(navigation::coordinator_avatar(avatar_size, p))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(flow_message_header("主助手", time, p))
+                    .child(if active || tasks.is_empty() {
+                        col().child(inside)
+                    } else {
+                        flow_card(p)
+                            .border_color(status_color.opacity(0.40))
+                            .child(
+                                flow_card_header()
+                                    .child(flow_task_status(
+                                        TaskStatus::from(turn.status),
+                                        false,
+                                        p,
+                                    ))
+                                    .child(
+                                        heading(format!("第 {number} 轮汇总"))
+                                            .text_color(status_color),
+                                    )
+                                    .child(muted(summary.to_owned(), p).min_w_0().truncate()),
+                            )
+                            .child(
+                                col()
+                                    .px(px(12.))
+                                    .pb(px(6.))
+                                    .gap(px(3.))
+                                    .child(inside)
+                                    .children(ordered_tasks.iter().map(|task| {
+                                        let room_id = room.id.clone();
+                                        let task_id = task.id.clone();
+                                        let bot = task.bot_id.clone();
+                                        let result = task
+                                            .progress
+                                            .as_deref()
+                                            .or_else(|| task.detail.as_deref())
+                                            .or_else(|| {
+                                                self.flow_task_run(room, task).and_then(|run| {
+                                                    run.output
+                                                        .lines()
+                                                        .find(|line| !line.trim().is_empty())
+                                                })
+                                            })
+                                            .unwrap_or(&task.title);
+                                        row()
+                                            .min_h(px(20.))
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(flow_task_status(task.status, false, p))
+                                            .child(
+                                                Button::new(format!("result-{task_id}"))
+                                                    .ghost()
+                                                    .h(px(19.))
+                                                    .px(px(0.))
+                                                    .accessibility_label(format!(
+                                                        "打开 #{} {}",
+                                                        task.seq, task.title
+                                                    ))
+                                                    .tooltip(task.title.clone())
+                                                    .child(flow_id(task.seq, p, cx))
+                                                    .flex_shrink_0()
+                                                    .on_click(cx.listener(
+                                                        move |view, _, window, cx| {
+                                                            view.open_bot_inspector(
+                                                                &bot,
+                                                                Some(&room_id),
+                                                                Some(&task_id),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(ui_text(12.5))
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(excerpt(result, 160)),
+                                            )
+                                    })),
+                            )
+                            .when(!steps.is_empty(), |card| {
+                                card.child(
+                                    row()
+                                        .gap(px(6.))
+                                        .flex_wrap()
+                                        .border_t_1()
+                                        .border_color(p.line)
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .child(muted("下一步", p))
+                                        .children(steps.into_iter().enumerate().map(
+                                            |(index, step)| {
+                                                let step = step.to_owned();
+                                                button(
+                                                    format!("{id}-step-{index}"),
+                                                    step.clone(),
+                                                    p,
+                                                )
+                                                .h(px(22.))
+                                                .max_w(px(260.))
+                                                .tooltip("填入输入栏")
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.bot_ui.composer.update(
+                                                            cx,
+                                                            |input, cx| {
+                                                                let draft = input.value();
+                                                                let value =
+                                                                    if draft.trim().is_empty() {
+                                                                        step.clone()
+                                                                    } else {
+                                                                        format!("{draft}\n{step}")
+                                                                    };
+                                                                input.set_value(value, window, cx);
+                                                            },
+                                                        );
+                                                        view.focus_bot_composer(window, cx);
+                                                    },
+                                                ))
+                                            },
+                                        )),
+                                )
+                            })
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .rounded(px(6.))
+                    .bg(p.raised)
+                    .invisible()
+                    .group_hover(id.clone(), |style| style.visible())
+                    .child(
+                        icon_tool(format!("{id}-copy"), IconName::Copy, "复制回复原文", p)
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(raw_reply.clone()))
+                            }),
+                    ),
+            )
+    }
+
+    fn bot_turn_system_event(
+        &self,
+        room: &BotConversation,
+        event: &crate::bot::conversation::TurnEvent,
+        inset: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let room_id = room.id.clone();
+        row()
+            .ml(px(inset))
+            .gap(px(8.))
+            .h(px(18.))
+            .min_w_0()
+            .child(icon(IconName::Info, 14., p.muted))
+            .child(
+                muted(event.message.clone(), p)
+                    .text_size(ui_text(12.))
+                    .min_w_0()
+                    .truncate(),
+            )
+            .when_some(
+                event
+                    .task_id
+                    .as_ref()
+                    .and_then(|id| room.task(id))
+                    .filter(|task| task.status == TaskStatus::Interrupted),
+                |row, task| {
+                    let task_id = task.id.clone();
+                    row.child(
+                        flow_link(
+                            format!("retry-system-{task_id}"),
+                            "重新运行",
+                            IconName::RotateCcw,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                if let Err(error) =
+                                    view.retry_bot_task(&room_id, &task_id, window, cx)
+                                {
+                                    view.show_bot_ui_error(error, cx);
+                                }
+                            },
+                        )),
+                    )
+                },
+            )
+    }
+
+    fn bot_transcript_run(
+        &self,
+        run: &BotRun,
+        avatar_size: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        row()
+            .items_start()
+            .gap(px(10.))
+            .child(bot_avatar(
+                &run.bot_name,
+                self.flow_avatar_color(&run.bot_id),
+                avatar_size,
+                p,
+            ))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(flow_message_header(run.bot_name.clone(), run.started_at, p))
+                    .when(!run.output.is_empty(), |body| {
+                        body.child(self.bot_markdown(
+                            format!("run-{}-reply", run.id),
+                            &run.output,
+                            p,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        flow_card(p).child(
+                            flow_card_header()
+                                .child(flow_task_status(TaskStatus::from(run.status), true, p))
+                                .child(muted(
+                                    format!(
+                                        "用时 {}",
+                                        flow_long_elapsed(run.started_at, run.finished_at)
+                                    ),
+                                    p,
+                                ))
+                                .children(
+                                    run.detail.as_ref().map(|detail| {
+                                        muted(detail.clone(), p).min_w_0().truncate()
+                                    }),
+                                ),
+                        ),
+                    ),
+            )
+    }
+
+    pub(super) fn bot_markdown(
+        &self,
+        id: String,
+        text: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let line_count = text.lines().count();
+        let long = text.len() > LONG_MESSAGE_BYTES || line_count > 24;
+        let expanded = self.flow_pref(&format!("flow-message:{id}"), false);
+        let short;
+        let display = if long && !expanded {
+            short = text.lines().take(12).collect::<Vec<_>>().join("\n");
+            if short.len() > 4096 {
+                &short[..short.floor_char_boundary(4096)]
+            } else {
+                &short
+            }
+        } else {
+            text
+        };
+        let mut content = col().min_w_0().gap(px(3.));
+        if long && !expanded {
+            content = content.child(markdown::render(id.clone(), display.to_owned()));
+        } else {
+            for (index, (segment, fold)) in flow_markdown_blocks(display).into_iter().enumerate() {
+                let block_id = format!("{id}-block-{index}");
+                if let Some((preview, remaining)) = fold {
+                    let open = self.flow_pref(&format!("flow-message:{block_id}"), false);
+                    content = content.child(
+                        col()
+                            .min_w_0()
+                            .child(markdown::render(
+                                block_id.clone(),
+                                if open { segment } else { &preview }.to_owned(),
+                            ))
+                            .child(self.flow_expand_link(block_id, open, remaining, p, cx)),
+                    );
+                } else if !segment.trim().is_empty() {
+                    content = content.child(markdown::render(block_id, segment.to_owned()));
+                }
+            }
+        }
+        content
+            .when(long, |body| {
+                body.child(self.flow_expand_link(
+                    id,
+                    expanded,
+                    line_count.saturating_sub(12),
+                    p,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn flow_expand_link(
+        &self,
+        id: String,
+        open: bool,
+        remaining: usize,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Button {
+        let label = if open {
+            "收起全文".to_owned()
+        } else if remaining == 0 {
+            "展开全文".to_owned()
+        } else {
+            format!("展开全文（还有 {remaining} 行）")
+        };
+        flow_link(
+            format!("{id}-toggle"),
+            label,
+            if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            },
+            p,
+        )
+        .self_start()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.set_flow_pref(&format!("flow-message:{id}"), !open, cx);
+        }))
+    }
+}
+
+fn flow_divider(label: impl IntoElement, p: Palette) -> Div {
+    row()
+        .h(px(22.))
+        .gap(px(9.))
+        .child(div().h(px(1.)).flex_1().bg(p.line))
+        .child(label)
+        .child(div().h(px(1.)).flex_1().bg(p.line))
+}
+
+pub(super) fn flow_turn_end(turn: &MainTurn, tasks: &[&BoardTask]) -> Option<u64> {
+    turn.finished_at
+        .into_iter()
+        .chain(tasks.iter().filter_map(|task| task.finished_at))
+        .max()
+}
+
+fn flow_markdown_blocks(text: &str) -> Vec<(&str, Option<(String, usize)>)> {
+    let mut cursor = 0;
+    let mut paragraph = 0;
+    let mut fence = None;
+    let mut blocks = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let marker = line.trim_start_matches(' ').chars().next();
+        let count = marker.map_or(0, |marker| {
+            line.trim_start_matches(' ')
+                .chars()
+                .take_while(|ch| *ch == marker)
+                .count()
+        });
+        if let Some((opening, symbol, length, code)) = fence {
+            if marker == Some(symbol)
+                && count >= length
+                && line.trim().trim_matches(symbol).is_empty()
+            {
+                let body: &str = &text[code..cursor];
+                let lines = body.lines().count();
+                if lines > 20 {
+                    let end = cursor + line.len();
+                    let prefix = body.split_inclusive('\n').take(10).collect::<String>();
+                    let preview = format!("{}{}{}", &text[opening..code], prefix, line);
+                    blocks.push((&text[paragraph..opening], None));
+                    blocks.push((&text[opening..end], Some((preview, lines - 10))));
+                    paragraph = end;
+                }
+                fence = None;
+            }
+        } else if matches!(marker, Some('`' | '~'))
+            && count >= 3
+            && line.len() - line.trim_start_matches(' ').len() < 4
+        {
+            fence = Some((
+                cursor,
+                marker.expect("fence marker"),
+                count,
+                cursor + line.len(),
+            ));
+        }
+        cursor += line.len();
+    }
+    blocks.push((&text[paragraph..], None));
+    blocks
+}

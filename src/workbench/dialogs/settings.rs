@@ -1078,6 +1078,12 @@ fn terminal_settings(
             palette,
         ))
         .child(setting_line(
+            "Bot 协作完成通知",
+            "在终端模式或后台收到本轮完成提醒。",
+            toggle_setting("bot-completion-notifications",settings.bot_completion_notifications,view,|s,value|s.bot_completion_notifications=value),
+            palette,
+        ))
+        .child(setting_line(
             "粘贴多行内容时确认",
             "直接粘贴到未启用括号粘贴的终端时生效。",
             toggle_setting(

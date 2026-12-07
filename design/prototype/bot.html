@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CapTerm Bot 协作工作台 · 原型</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="bot.css">
+<script src="icons.js"></script>
+<script src="bot-icons.js"></script>
+<script src="bot-data.js" defer></script>
+<script src="bot.js" defer></script>
+</head>
+<body>
+<!--
+  场景：?scene=group|task|dm|done|new  主题：&theme=light|dark
+  面板形态（默认按窗口宽度自动决定）：&left=open|rail|hidden  &right=docked|rail|overlay|closed
+  其他：&tab=tasks|members|detail  &strip=open|closed  &static=1（关闭动画，导出画板用）
+-->
+<div class="bapp" id="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="bws" id="ws">
+    <aside class="nav" id="nav" aria-label="协作会话与助手"></aside>
+    <div class="splitter" data-split="nav" role="separator" aria-orientation="vertical" aria-label="调整左栏宽度" tabindex="0"></div>
+    <main class="flow" id="flow">
+      <div class="flow-head" id="flow-head"></div>
+      <div class="strip" id="strip"></div>
+      <div class="thread-scroll" id="thread-scroll"><div class="thread" id="thread"></div></div>
+      <div class="composer-wrap" id="composer"></div>
+    </main>
+    <div class="splitter" data-split="panel" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="0"></div>
+    <aside class="panel" id="panel" aria-label="协作面板"></aside>
+    <nav class="prail" id="prail" aria-label="收起的协作面板"></nav>
+    <div class="scrim" id="scrim"></div>
+  </div>
+</div>
+<div class="layer" id="layer"></div>
+<div class="size-tip" id="size-tip" hidden></div>
+</body>
+</html>

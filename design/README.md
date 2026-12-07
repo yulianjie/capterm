@@ -6,6 +6,7 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | --- | --- |
 | 全部画板与设计要点 | [`index.html`](index.html) |
 | 可点击的交互原型 | [`prototype/index.html`](prototype/index.html) |
+| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [画板 12–19](bot.md#14-画板) |
 | 导出的 PNG 画板（2 倍图） | [`exports/`](exports/) |
 | 默认应用图标「破浪船艏」 | [SVG 源稿](icon/capterm.svg) · [512 px PNG](icon/capterm.png) · [Windows ICO](icon/capterm.ico) |
 | 新图标「舵轮」：黄铜舵轮，轮毂是终端屏幕 | [设计说明](icon/helm/README.md) · [SVG 源稿](icon/helm/capterm-helm.svg) · [预览](icon/helm/preview.png) · [Windows ICO](icon/helm/capterm-helm.ico) |
@@ -13,19 +14,23 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | 原船长帽图标 | [SVG 源稿](icon/archive/captain-cap.svg) · [512 px PNG](icon/archive/captain-cap.png) · [Windows ICO](icon/archive/captain-cap.ico) |
 | gpui-kit 主题（深色 / 浅色） | [`theme/capterm.theme.json`](theme/capterm.theme.json) |
 | 终端配色（ANSI 16 色、行号列等） | [`theme/terminal-colors.json`](theme/terminal-colors.json) |
-| 重新导出画板 | `node design/tools/export.mjs`（需要本机装有 Chrome 或 Edge） |
+| 重新导出画板 | `node design/tools/export.mjs`（需要本机装有 Chrome 或 Edge）；只导出 Bot 画板：`node design/tools/export.mjs bot` |
 
 原型直接双击打开即可，不需要服务器。用 URL 参数切换场景：`prototype/index.html?scene=agent&theme=light`。可选场景：`workbench`、`search`、`agent`、`tui`、`editor`、`upload`、`session`、`import`、`connect`、`settings`。浏览器会占用部分 Ctrl+Shift 组合键（如 Ctrl+Shift+N/T/W），原型里这几个快捷键无法演示。
+
+Bot 原型同样用 URL 参数切换：`prototype/bot.html?scene=group&theme=dark`，可选场景 `group`、`task`、`dm`、`done`、`new`；直接拖动浏览器窗口宽度可以看到五档布局，详见 [bot.md](bot.md)。
 
 ```
 design/
 ├── README.md              设计说明（本文件）
+├── bot.md                 Bot 协作工作台设计说明
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
-├── exports/               11 张 PNG 画板
+│                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
+├── exports/               19 张 PNG 画板（12–19 为 Bot）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
-└── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标
+└── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标
 ```
 
 ---
@@ -410,6 +415,7 @@ vte 0.15 对 OSC 7 / 9 / 133 / 777 不做处理。做法是在字节流交给解
 | 09 | 首次连接 · 深色 | 逐跳连接日志、航线条进度、主机密钥确认 |
 | 10 | 设置 · 浅色 | 主题（深色 / 浅色 / 跟随系统）、字体、行号与时间设置 |
 | 11 | 窄窗口 · 深色 | 右栏收成图标栏 |
+| 12–19 | Bot 协作工作台 | 协作会话、任务详情、私聊、本轮完成、四档窗口宽度、新建协作会话，见 [bot.md 第 14 节](bot.md#14-画板) |
 
 ![01 主界面 · 深色](exports/01-workbench-dark.png)
 ![02 主界面 · 浅色 · 终端搜索](exports/02-workbench-light-search.png)

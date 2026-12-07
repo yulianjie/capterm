@@ -21,10 +21,12 @@ pub enum ShortcutAction {
     SaveFile,
     OpenSettings,
     SenderHistory,
+    ToggleBot,
+    NextBotQuestion,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Palette,
         Self::NewSession,
         Self::DuplicateTab,
@@ -41,6 +43,8 @@ impl ShortcutAction {
         Self::SaveFile,
         Self::OpenSettings,
         Self::SenderHistory,
+        Self::ToggleBot,
+        Self::NextBotQuestion,
     ];
 
     fn id(self) -> &'static str {
@@ -61,6 +65,8 @@ impl ShortcutAction {
             Self::SaveFile => "save_file",
             Self::OpenSettings => "open_settings",
             Self::SenderHistory => "sender_history",
+            Self::ToggleBot => "toggle_bot",
+            Self::NextBotQuestion => "next_bot_question",
         }
     }
 
@@ -82,6 +88,8 @@ impl ShortcutAction {
             Self::SaveFile => "保存文件",
             Self::OpenSettings => "设置",
             Self::SenderHistory => "命令历史",
+            Self::ToggleBot => "切换终端 / Bot",
+            Self::NextBotQuestion => "下一项等待你",
         }
     }
 
@@ -128,6 +136,18 @@ impl ShortcutAction {
             Self::SaveFile => ("s", primary),
             Self::OpenSettings => (",", primary),
             Self::SenderHistory => ("r", primary),
+            Self::ToggleBot => (
+                "m",
+                if mac {
+                    Modifiers {
+                        shift: true,
+                        ..application
+                    }
+                } else {
+                    application
+                },
+            ),
+            Self::NextBotQuestion => ("j", application),
         };
         Chord {
             key: key.into(),

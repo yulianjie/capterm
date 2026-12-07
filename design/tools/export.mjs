@@ -1,6 +1,6 @@
 // 用无头 Chrome / Edge 把原型的各个场景导出为 PNG 画板（2 倍分辨率）。
-// 用法：node design/tools/export.mjs [场景名…]
-// 不带参数时导出全部画板到 design/exports/。
+// 用法：node design/tools/export.mjs [场景名…]，例如 `bot` 只导出 Bot 画板（12–19）。
+// 不带参数时导出全部画板到 design/exports/。画板默认取 prototype/index.html，page 字段可指定其他原型页。
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const designDir = resolve(here, '..');
 const outDir = join(designDir, 'exports');
-const page = pathToFileURL(join(designDir, 'prototype', 'index.html')).href;
+const pageUrl = (name) => pathToFileURL(join(designDir, 'prototype', name)).href;
 
 export const boards = [
   { file: '01-workbench-dark', query: 'scene=workbench&theme=dark&hover=cpu:40' },
@@ -22,7 +22,16 @@ export const boards = [
   { file: '08-import-ssh-config-light', query: 'scene=import&theme=light' },
   { file: '09-first-connect-dark', query: 'scene=connect&theme=dark' },
   { file: '10-settings-light', query: 'scene=settings&theme=light' },
-  { file: '11-compact-dark', query: 'scene=workbench&theme=dark', size: [1120, 760] }
+  { file: '11-compact-dark', query: 'scene=workbench&theme=dark', size: [1120, 760] },
+  // Bot 协作工作台（design/bot.md 第 14 节）
+  { file: '12-bot-group-light', page: 'bot.html', query: 'scene=group&theme=light' },
+  { file: '13-bot-task-dark', page: 'bot.html', query: 'scene=task&theme=dark' },
+  { file: '14-bot-dm-light', page: 'bot.html', query: 'scene=dm&theme=light' },
+  { file: '15-bot-done-standard-dark', page: 'bot.html', query: 'scene=done&theme=dark&tab=members', size: [1280, 800] },
+  { file: '16-bot-compact-light', page: 'bot.html', query: 'scene=group&theme=light', size: [1024, 720] },
+  { file: '17-bot-narrow-dark', page: 'bot.html', query: 'scene=group&theme=dark&right=overlay', size: [820, 640] },
+  { file: '18-bot-minimal-light', page: 'bot.html', query: 'scene=group&theme=light', size: [560, 760] },
+  { file: '19-bot-new-dark', page: 'bot.html', query: 'scene=new&theme=dark' }
 ];
 
 const candidates = [
@@ -48,7 +57,7 @@ for (const b of boards.filter((x) => !only.length || only.some((o) => x.file.inc
     '--headless=new', '--disable-gpu', '--hide-scrollbars',
     '--force-device-scale-factor=2', `--window-size=${w},${h}`,
     '--virtual-time-budget=4000', `--screenshot=${out}`,
-    `${page}?${b.query}&static=1`
+    `${pageUrl(b.page || 'index.html')}?${b.query}&static=1`
   ], { stdio: 'ignore' });
   console.log(`${b.file}.png  ${Math.round(statSync(out).size / 1024)} KB`);
 }

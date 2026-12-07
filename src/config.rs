@@ -427,9 +427,24 @@ pub enum SessionIcon {
 pub const DEFAULT_UI_FONT_SIZE: f32 = 13.;
 pub const UI_FONT_SIZE_RANGE: std::ops::RangeInclusive<u8> = 11..=18;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotLayout {
+    pub left_width: Option<f32>,
+    pub right_width: Option<f32>,
+    pub graph_height: Option<f32>,
+    pub composer_height: Option<f32>,
+    pub left_mode: [Option<u8>; 5],
+    pub right_open: [Option<bool>; 5],
+    pub collapsed_groups: BTreeMap<String, bool>,
+    pub pinned_bots: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub bot_layout: BotLayout,
+    pub bot_completion_notifications: bool,
     pub profiles: Vec<ConnectionProfile>,
     pub config_path: String,
     pub light: bool,
@@ -484,6 +499,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            bot_layout: Default::default(),
+            bot_completion_notifications: true,
             profiles: Vec::new(),
             config_path: "~/.ssh/config".into(),
             light: false,

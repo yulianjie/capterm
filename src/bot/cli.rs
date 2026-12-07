@@ -79,6 +79,20 @@ impl BotCli {
         }
     }
 
+    pub(crate) fn resume_args(self, session_id: &str) -> Result<Vec<String>> {
+        let id = self
+            .session_id(session_id)
+            .context("CLI 会话 ID 无效或此 CLI 不支持恢复")?;
+        let flag = match self {
+            Self::Codex => "resume",
+            Self::Claude => "--resume",
+            Self::OpenCode | Self::Pi => "--session",
+            Self::Dsh => "--session-id",
+            Self::Custom => unreachable!(),
+        };
+        Ok(vec![flag.to_owned(), id])
+    }
+
     pub(crate) fn invocation(
         self,
         executable: &str,

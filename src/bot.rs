@@ -62,6 +62,12 @@ pub(crate) struct BotDefinition {
     pub(crate) id: String,
     pub(crate) name: String,
     #[serde(default)]
+    pub(crate) role: String,
+    #[serde(default)]
+    pub(crate) color: String,
+    #[serde(default)]
+    pub(crate) hidden: bool,
+    #[serde(default)]
     pub(crate) description: String,
     #[serde(default)]
     pub(crate) default_model: String,
@@ -189,6 +195,10 @@ pub(crate) struct BotRun {
     pub(crate) output: String,
     #[serde(default)]
     pub(crate) diagnostics: String,
+    #[serde(default)]
+    pub(crate) activity: Vec<BotActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) board_snapshot_size: Option<BoardSnapshotSize>,
     pub(crate) status: BotRunStatus,
     pub(crate) started_at: u64,
     #[serde(default)]
@@ -201,24 +211,181 @@ pub(crate) struct BotRun {
     session_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActivityKind {
+    #[default]
+    Note,
+    Command,
+    File,
+    Tool,
+    Report,
+    Handoff,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotActivity {
+    #[serde(default)]
+    pub(crate) kind: ActivityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) duration_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) running: Option<bool>,
+    #[serde(skip)]
+    source_id: Option<String>,
+    pub(crate) at: u64,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct BoardSnapshotSize {
+    pub(crate) tasks: usize,
+    pub(crate) bytes: usize,
+}
+
+impl BotActivity {
+    fn observed(kind: ActivityKind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            at: config::sync_time(),
+            duration_seconds: None,
+            running: None,
+            source_id: None,
+        }
+    }
+    fn append(entries: &mut Vec<Self>, entry: Self) {
+        entries.push(entry);
+        if entries.len() > 200 {
+            entries.drain(..entries.len() - 200);
+        }
+    }
+}
+
 impl BotRun {
+    pub(crate) fn cli_issue(&self) -> Option<&'static str> {
+        if self.status != BotRunStatus::Failed {
+            return None;
+        }
+        let detail = self.detail.as_deref().unwrap_or_default();
+        let diagnostics = self.diagnostics.to_ascii_lowercase();
+        let failure = detail.to_ascii_lowercase();
+        if [
+            "未登录",
+            "请登录",
+            "not logged in",
+            "authentication needed",
+            "authentication required",
+            "status 401",
+        ]
+        .iter()
+        .any(|hint| failure.contains(hint) || diagnostics.contains(hint))
+        {
+            Some("CLI 未登录")
+        } else if detail.starts_with("找不到本机可执行文件")
+            || detail.starts_with("无法启动本机 CLI")
+            || matches!(detail, "CLI 退出码 126" | "CLI 退出码 127")
+        {
+            Some("CLI 不可用")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn native_session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub(crate) fn matches_binding(
+        &self,
+        bot: &BotDefinition,
+        profile: Option<&ConnectionProfile>,
+    ) -> Result<bool> {
+        Ok(self.bot_id == bot.id
+            && !self.execution_scope.is_empty()
+            && self.execution_scope == bot.binding_scope(profile)?)
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "StoredBotConversation")]
 pub(crate) struct BotConversation {
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
     pub(crate) id: String,
     pub(crate) title: String,
     #[serde(default)]
+    pub(crate) members: Vec<String>,
+    #[serde(default)]
+    pub(crate) direct_bot_id: Option<String>,
+    #[serde(default)]
+    pub(crate) pinned: bool,
+    #[serde(default)]
+    pub(crate) archived: bool,
+    #[serde(default)]
+    pub(crate) next_task_seq: u64,
+    #[serde(default)]
+    pub(crate) task_limits: HashMap<String, usize>,
+    #[serde(default)]
+    pub(crate) pending_delegations: Vec<board::PendingDelegation>,
+    #[serde(default)]
     pub(crate) runs: Vec<Arc<BotRun>>,
     #[serde(default)]
     pub(crate) turns: Vec<Arc<conversation::MainTurn>>,
     #[serde(default)]
     pub(crate) tasks: Vec<Arc<board::BoardTask>>,
+    #[serde(skip)]
+    legacy_members_missing: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredBotConversation {
+    #[serde(default)]
+    coordinator: CoordinatorChoice,
+    id: String,
+    title: String,
+    #[serde(default)]
+    members: Option<Vec<String>>,
+    #[serde(default)]
+    direct_bot_id: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    next_task_seq: u64,
+    #[serde(default)]
+    task_limits: HashMap<String, usize>,
+    #[serde(default)]
+    pending_delegations: Vec<board::PendingDelegation>,
+    #[serde(default)]
+    runs: Vec<Arc<BotRun>>,
+    #[serde(default)]
+    turns: Vec<Arc<conversation::MainTurn>>,
+    #[serde(default)]
+    tasks: Vec<Arc<board::BoardTask>>,
+}
+
+impl From<StoredBotConversation> for BotConversation {
+    fn from(stored: StoredBotConversation) -> Self {
+        let legacy_members_missing = stored.members.is_none();
+        Self {
+            coordinator: stored.coordinator,
+            id: stored.id,
+            title: stored.title,
+            members: stored.members.unwrap_or_default(),
+            direct_bot_id: stored.direct_bot_id,
+            pinned: stored.pinned,
+            archived: stored.archived,
+            next_task_seq: stored.next_task_seq,
+            task_limits: stored.task_limits,
+            pending_delegations: stored.pending_delegations,
+            runs: stored.runs,
+            turns: stored.turns,
+            tasks: stored.tasks,
+            legacy_members_missing,
+        }
+    }
 }
 
 impl BotConversation {
@@ -396,6 +563,38 @@ impl BotStore {
         Ok(())
     }
 
+    // The terminal-mode badge is visible before anyone opens Bot. Load only task
+    // states, without allocating run output, taking the writer lease or starting workers.
+    pub(crate) fn saved_waiting_count() -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Index {
+            #[serde(default)]
+            conversations: Vec<Room>,
+        }
+        #[derive(Deserialize)]
+        struct Room {
+            #[serde(default)]
+            tasks: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            status: board::TaskStatus,
+        }
+        let path = config::settings_path()?.with_file_name(STATE_FILE);
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let index: Index = serde_json::from_reader(std::io::BufReader::new(file))?;
+        Ok(index
+            .conversations
+            .into_iter()
+            .flat_map(|r| r.tasks)
+            .filter(|t| t.status == board::TaskStatus::WaitingUser)
+            .count())
+    }
+
     /// Keep the returned file open while this store is in use.
     pub(crate) fn open() -> Result<(Self, File)> {
         let settings = config::settings_path()?;
@@ -435,8 +634,31 @@ impl BotStore {
         };
         let mut store: Self = serde_json::from_reader(std::io::BufReader::new(file))
             .with_context(|| format!("读取 {}", path.display()))?;
+        let legacy_members: Vec<_> = store.bots.iter().map(|bot| bot.id.clone()).collect();
         let interrupted_detail = "CapTerm 已重新启动，远端任务状态未知。";
         for room in &mut store.conversations {
+            if room.legacy_members_missing {
+                room.members = legacy_members.clone();
+                room.legacy_members_missing = false;
+            }
+            room.migrate_tasks();
+            let mut task_activity: HashMap<String, Vec<BotActivity>> = HashMap::new();
+            for run in &mut room.runs {
+                let run = Arc::make_mut(run);
+                if let Some(id) = &run.task_id {
+                    let events = task_activity.entry(id.clone()).or_default();
+                    events.append(&mut run.activity);
+                    if events.len() > 200 {
+                        events.drain(..events.len() - 200);
+                    }
+                }
+            }
+            for run in room.runs.iter_mut().rev() {
+                let run = Arc::make_mut(run);
+                if let Some(events) = run.task_id.as_ref().and_then(|id| task_activity.remove(id)) {
+                    run.activity = events;
+                }
+            }
             let requests: HashMap<_, _> = room
                 .tasks
                 .iter()
@@ -444,6 +666,9 @@ impl BotStore {
                 .collect();
             for run in &mut room.runs {
                 let run = Arc::make_mut(run);
+                if run.activity.len() > 200 {
+                    run.activity.drain(..run.activity.len() - 200);
+                }
                 if let Some(request) = run.task_id.as_deref().and_then(|id| requests.get(id))
                     && request.as_ref() == run.prompt.as_ref()
                 {
@@ -478,6 +703,11 @@ impl BotStore {
 
     pub(crate) fn save_definition(&mut self, mut bot: BotDefinition) -> Result<String> {
         bot.name = bot.name.trim().to_owned();
+        bot.role = bot.role.trim().to_owned();
+        ensure!(
+            bot.role.len() <= 256 && !bot.role.chars().any(char::is_control),
+            "助手角色无效"
+        );
         bot.description = bot.description.trim().to_owned();
         bot.default_model = bot.default_model.trim().to_owned();
         bot.working_dir = bot.working_dir.trim().to_owned();
@@ -519,12 +749,40 @@ impl BotStore {
                 .any(|run| run.bot_id == bot_id && run.status.is_running()),
             "请先结束此机器人的任务"
         );
+        ensure!(
+            !self
+                .conversations
+                .iter()
+                .flat_map(|room| &room.tasks)
+                .any(|task| task.bot_id == bot_id
+                    && matches!(
+                        task.status,
+                        board::TaskStatus::Queued
+                            | board::TaskStatus::Running
+                            | board::TaskStatus::WaitingUser
+                    )),
+            "请先停止或改派此助手尚未结束的任务"
+        );
+        ensure!(
+            !self
+                .conversations
+                .iter()
+                .flat_map(|room| &room.pending_delegations)
+                .any(|pending| pending.bot_id == bot_id),
+            "请先处理等待批准的派工"
+        );
         let index = self
             .bots
             .iter()
             .position(|bot| bot.id == bot_id)
             .context("机器人已不存在")?;
         self.bots.remove(index);
+        for room in &mut self.conversations {
+            room.members.retain(|member| member != bot_id);
+            if room.direct_bot_id.as_deref() == Some(bot_id) {
+                room.direct_bot_id = None;
+            }
+        }
         Ok(())
     }
 
@@ -542,6 +800,14 @@ impl BotStore {
             coordinator: self.default_coordinator.clone(),
             id: id.clone(),
             title: title.to_owned(),
+            members: Vec::new(),
+            direct_bot_id: None,
+            pinned: false,
+            archived: false,
+            next_task_seq: 1,
+            task_limits: HashMap::new(),
+            pending_delegations: Vec::new(),
+            legacy_members_missing: false,
             runs: Vec::new(),
             turns: Vec::new(),
             tasks: Vec::new(),
@@ -604,12 +870,17 @@ impl BotStore {
             task.status == board::TaskStatus::Queued,
             "任务不在等待队列中"
         );
+        ensure!(room.dependencies_ready(&task), "任务仍在等待依赖完成");
         room.ensure_live_turn(&task.turn_id)?;
         self.begin_run(
             conversation_id,
             RunRequest {
                 bot_id: &task.bot_id,
-                prompt: Arc::clone(&task.request),
+                prompt: task
+                    .continuation
+                    .as_deref()
+                    .map(Arc::from)
+                    .unwrap_or_else(|| Arc::clone(&task.request)),
                 profile,
                 turn_id: Some(&task.turn_id),
                 task_id: Some(task_id),
@@ -667,17 +938,38 @@ impl BotStore {
             "此机器人在当前会话中已有任务运行"
         );
 
+        let continuation_run = task_id
+            .and_then(|id| conversation.task(id))
+            .filter(|task| task.continuation.is_some())
+            .and_then(|task| task.run_id.as_deref());
+        let fresh_retry = task_id
+            .and_then(|id| conversation.task(id))
+            .is_some_and(|task| {
+                task.fresh_retry
+                    || task
+                        .question
+                        .as_ref()
+                        .is_some_and(|question| question.system && question.answer.is_some())
+            })
+            && continuation_run.is_none();
         let resume = bot_runs
             .find(|(_, run)| {
-                run.execution_scope == execution_scope && run.model.as_deref() == model
+                !fresh_retry
+                    && run.execution_scope == execution_scope
+                    && run.model.as_deref() == model
+                    && continuation_run.is_none_or(|id| run.id == id)
             })
             .and_then(|(index, run)| {
-                if run.status != BotRunStatus::Succeeded {
+                if continuation_run.is_none() && run.status != BotRunStatus::Succeeded {
                     return None;
                 }
                 let id = bot.cli.session_id(run.native_session_id()?)?;
                 Some((index, id))
             });
+        ensure!(
+            continuation_run.is_none() || resume.is_some(),
+            "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
+        );
         let run_id = Uuid::new_v4().to_string();
         let mut input = conversation.input(
             &prompt,
@@ -685,7 +977,7 @@ impl BotStore {
             turn_id,
             resume.as_ref().map(|(index, _)| *index),
         );
-        if let Some(task_id) = task_id {
+        let board_snapshot_size = if let Some(task_id) = task_id {
             let snapshot = conversation.launch_snapshot(turn_id, task_id, &run_id);
             let user_scope = conversation
                 .turns
@@ -693,8 +985,20 @@ impl BotStore {
                 .find(|turn| Some(turn.id.as_str()) == turn_id)
                 .map(|turn| turn.prompt.as_str())
                 .filter(|scope| *scope != prompt.as_ref());
-            input = board::worker_input(&snapshot, &self.bots, bot, user_scope, input);
-        }
+            let peers: Vec<_> = self
+                .bots
+                .iter()
+                .filter(|peer| conversation.members.contains(&peer.id))
+                .cloned()
+                .collect();
+            input = board::worker_input(&snapshot, &peers, bot, user_scope, input);
+            Some(BoardSnapshotSize {
+                tasks: snapshot.lines().count().saturating_sub(1),
+                bytes: snapshot.len(),
+            })
+        } else {
+            None
+        };
         let invocation = bot.cli.invocation(
             bot.effective_executable(),
             resume.as_ref().map(|(_, id)| id.as_str()),
@@ -730,7 +1034,22 @@ impl BotStore {
             let task = conversation.task_mut(task_id).context("任务已不存在")?;
             task.run_id = Some(run_id.clone());
             task.status = board::TaskStatus::Running;
+            task.continuation = None;
+            task.fresh_retry = false;
             task.model = model.map(str::to_owned);
+        }
+        let mut activity = Vec::new();
+        if let Some(task_id) = task_id {
+            for prior in conversation
+                .runs
+                .iter_mut()
+                .filter(|run| run.task_id.as_deref() == Some(task_id))
+            {
+                activity.append(&mut Arc::make_mut(prior).activity);
+            }
+            if activity.len() > 200 {
+                activity.drain(..activity.len() - 200);
+            }
         }
         conversation.runs.push(Arc::new(BotRun {
             id: run_id.clone(),
@@ -750,12 +1069,14 @@ impl BotStore {
             prompt,
             output: String::new(),
             diagnostics: String::new(),
+            activity,
+            board_snapshot_size,
             status: BotRunStatus::Running,
             started_at: config::sync_time(),
             finished_at: None,
             detail: None,
             execution_scope,
-            session_id: None,
+            session_id: resume.as_ref().map(|(_, id)| id.clone()),
         }));
         Ok(BotInvocation {
             run_id,
@@ -790,19 +1111,58 @@ impl BotStore {
             return false;
         }
         run.status = status;
+        for entry in &mut run.activity {
+            if entry.running == Some(true) {
+                entry.running = Some(false);
+            }
+            entry.source_id = None;
+        }
         run.detail = detail.map(|detail| excerpt_head(&detail, MAX_DIAGNOSTICS_BYTES).into_owned());
         run.finished_at = Some(config::sync_time());
         if let Some(id) = run.task_id.clone() {
             let detail = run.detail.clone();
-            if let Some(task) = self
+            if let Some(conversation) = self
                 .conversations
                 .iter_mut()
                 .find(|room| room.id == conversation_id)
-                .and_then(|room| room.task_mut(&id))
-                && task.run_id.as_deref() == Some(run_id)
-                && task.status == board::TaskStatus::Running
             {
-                task.finish(status.into(), detail);
+                if status != BotRunStatus::Succeeded {
+                    conversation
+                        .pending_delegations
+                        .retain(|pending| pending.run_id != run_id);
+                }
+                if let Some(task) = conversation.task_mut(&id)
+                    && task.run_id.as_deref() == Some(run_id)
+                    && task.status == board::TaskStatus::Running
+                {
+                    let interrupted = status == BotRunStatus::Interrupted;
+                    let event = interrupted.then(|| {
+                        (
+                            task.turn_id.clone(),
+                            format!(
+                                "{} · #{} 已中断",
+                                detail.as_deref().unwrap_or("执行连接中断"),
+                                task.seq
+                            ),
+                        )
+                    });
+                    if status == BotRunStatus::Succeeded
+                        && task.question.as_ref().is_some_and(|q| q.answer.is_none())
+                    {
+                        task.status = board::TaskStatus::WaitingUser;
+                        task.detail = None;
+                    } else {
+                        if task.question.as_ref().is_some_and(|q| q.limit_approval) {
+                            task.clear_question();
+                        }
+                        task.finish(status.into(), detail);
+                    }
+                    if let Some((turn_id, message)) = event
+                        && let Some(turn) = conversation.turn_mut(&turn_id)
+                    {
+                        turn.record_event(message, Some(id));
+                    }
+                }
             }
         }
         true

@@ -14,12 +14,46 @@ pub(crate) struct MainTurn {
     #[serde(default)]
     pub reply: String,
     pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TurnEvent>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnEventKind {
+    #[default]
+    System,
+    Plan,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TurnEvent {
+    #[serde(default)]
+    pub kind: TurnEventKind,
+    pub at: u64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+impl MainTurn {
+    pub(crate) fn record_event(&mut self, message: String, task_id: Option<String>) {
+        self.events.push(TurnEvent {
+            kind: TurnEventKind::System,
+            at: crate::config::sync_time(),
+            message,
+            task_id,
+        });
+    }
 }
 
 pub(crate) struct AddressedMessage {
     pub text: String,
     pub model: Option<String>,
     pub assistants: Vec<String>,
+    pub everyone: bool,
 }
 
 pub(crate) fn mention(name: &str) -> String {
@@ -47,6 +81,7 @@ pub(crate) fn parse_message(
         "请输入非空文本，消息上限为 64 KiB。"
     );
     let mut addressed = Vec::new();
+    let mut everyone = false;
     let mut first_mention_end = None;
     let mut directive = None;
     let mut code_ticks = 0;
@@ -84,6 +119,16 @@ pub(crate) fn parse_message(
                 .is_some_and(|c| c.is_ascii_alphanumeric() || "._-+\\/".contains(c))
         {
             let tail = &rest[1..];
+            if let Some(remaining) = tail.strip_prefix("全体")
+                && !remaining
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                everyone = true;
+                i += "@全体".len();
+                continue;
+            }
             // Scoped package names such as @openai/codex are literal text.
             let token = tail
                 .split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c)))
@@ -162,6 +207,7 @@ pub(crate) fn parse_message(
         text: body.to_owned(),
         model: field.or(inline).or(natural_model).map(str::to_owned),
         assistants: addressed,
+        everyone,
     })
 }
 
@@ -288,6 +334,9 @@ mod tests {
         BotDefinition {
             id: name.into(),
             name: name.into(),
+            role: String::new(),
+            color: String::new(),
+            hidden: false,
             profile_id: "test".into(),
             description: "review".into(),
             default_model: String::new(),

@@ -2,32 +2,52 @@
 
 [简体中文](README.md) · **English**
 
-CapTerm is a native SSH workbench built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Use the terminal, browse SFTP files, edit remote text, and monitor the host in one window. Run your default shell on macOS and Linux or open PowerShell, Command Prompt, and WSL on Windows in the same tab bar.
+CapTerm brings coding assistants and SSH sessions into one native desktop app. In the Bot workspace, a lead assistant breaks down your request, assigns tasks to assistants running locally, in WSL on Windows, or on SSH hosts, and combines their results. You can follow the conversation, open a terminal, edit files over SFTP, and monitor the hosts from the same window.
 
-[Download CapTerm](https://github.com/yulianjie/capterm/releases/latest) · [Quick start](#quick-start) · [Build and release](#build-and-release)
+[Bot collaboration](#bot-collaboration) · [Draft release notes with two assistants](#bot-quick-start) · [Download](#download) · [Terminal and remote connections](#terminal-and-remote-connections)
 
-![CapTerm in dark mode with SFTP files on the left, an SSH terminal in the center, and sessions and host monitoring on the right](docs/screenshots/ssh-workbench.jpg)
+![CapTerm's Bot workspace with pending questions and conversations on the left, a release discussion in the center, and a graph of assistant tasks and dependencies on the right](docs/screenshots/bot-collaboration.png)
 
-## Features
+In this Windows screenshot with demo data, the image build (`#22`) is complete and deployment (`#23`) is waiting for the database migration (`#21`). Open **Waiting for you (等待你)** on the left and choose how to run the migration so the database assistant can continue.
 
-- **Bot workspace.** Coordinate local and SSH assistants in one conversation. Bind each assistant to its own directory, CLI and model. Follow assignments in the shared task table, call graph, or an individual assistant’s transcript.
-- **SSH, Telnet, and sessions.** Save, group, and search sessions, choose a distinct icon for each one, and drag tabs to reorder them. CapTerm restores the tab order on startup. SSH supports jump hosts, connection tests, network proxies, and TCP forwarding. Telnet sessions have their own terminals.
-- **VNC and RDP.** VNC displays the remote desktop in a CapTerm tab with keyboard and mouse control. It supports no authentication and classic VNC passwords. Classic VNC traffic is unencrypted. Use a trusted network, VPN, or SSH local forward. RDP opens in an external client for login. Windows uses Remote Desktop Connection, macOS uses Windows App with `rdp://` support, and Linux uses Remmina with its RDP plugin.
-- **Interface text size.** Change the interface text size immediately in Settings → Appearance → Interface Text Size. Terminal text size has its own setting under Terminal.
-- **OpenSSH configuration.** Preview the import, then link the configuration file for future sync or copy its hosts as local sessions. The preview flags skipped entries and unsupported options. Export local sessions as OpenSSH configuration snippets.
-- **Terminal and send bar.** Scrollback includes logical line numbers, timestamps, and command blocks. Search by text or regular expression. The send bar suggests completions from session history and common commands. Press Tab or click to accept a suggestion. The send bar also supports line-by-line execution, whole-draft paste, and reusable snippets. Background terminal alerts can appear in both CapTerm and the system notification center.
-- **Scrollback limit.** Each terminal tab keeps 10,000 history rows by default. Adjust the limit under Settings → Terminal → Scrollback History. The change applies to newly opened tabs. Rows beyond the limit are discarded and cannot be searched or exported.
-- **SFTP and text editing.** Drag files into the SFTP pane to upload. Open, resize, or close the transfer panel from the status bar and panel controls. Drag editor tabs to reorder them. The editor highlights shell configuration such as `.bashrc` and offers manual refresh and read-only log following for local and SFTP files. Log following scrolls to the end and shows up to the last 500 lines from a 256 KiB read. Overwriting a remote file from the editor requires the server's OpenSSH `posix-rename@openssh.com` extension.
-- **Local files.** Browse Windows files from PowerShell and Command Prompt tabs, and Linux files from the WSL distribution, in the left file pane. The pane can follow the terminal directory, and Linux text files in WSL open in a read-only preview.
-- **Host monitoring and layout.** View CPU, memory, disk, network, load, and process data through the current SSH connection without installing a collector on the server. Available metrics vary by remote operating system. The workbench has dark and light themes, collapsible sidebars that remember resized widths, and a focus mode.
+## Bot collaboration
 
-![CapTerm's light-theme remote editor with SFTP files on the left and process monitoring on the right](docs/screenshots/remote-editor.jpg)
+- **Split work across assistants.** Each assistant has its own execution environment, working directory, CLI, and default model. The lead assistant uses member descriptions to plan and assign work. Different assistants can run independent tasks in parallel. Tasks with dependencies start after their prerequisites succeed.
+- **Follow assignments and handoffs.** Each task has a short ID within the conversation. Assistants can pass outputs, evidence, and open items to the next assignee. The call graph on the right uses solid lines for assignments and dashed lines for dependencies. Select a task to see its request, reply, and CLI logs.
+- **Step in when an assistant needs you.** **Waiting for you (等待你)** gathers open questions across conversations. Choose an answer or add details as prompted so the assistant can continue in the original CLI session. To work in the terminal yourself, open the working directory from the task details or choose **Take over in terminal (在终端中接管)** when the task has a resumable native CLI session.
 
-The screenshots show CapTerm's Chinese interface running against an isolated local SSH demo host with sample terminal output, remote files, and metrics. See the [design notes and interactive prototype](design/README.md) for more scenarios. Customize SSH and WSL terminal text highlighting with the [Linux highlight rules](docs/linux-highlights.md).
+## Bot quick start
+
+1. **Set up a CLI.** Install and sign in to Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, or DeepSeek Harness on your computer. Confirm it works in your terminal. The lead assistant and both members can share the same CLI for this walkthrough.
+2. **Register two assistants.** Switch to **Bot** at the top of the window. Open the **New (新建…)** dropdown on the left and choose **New Assistant (新建助手…)**. Create `ChangeReview` and `TestCheck`, both set to use this computer, the same Git repository, and the same CLI. In **Assistant Description (助手介绍)**, give `ChangeReview` the description “Review Git changes and summarize user-visible changes” and `TestCheck` the description “Find the repository's test commands and list the checks to run before release.” The lead assistant uses these descriptions to assign work. Leave the model blank to use the CLI's configuration.
+3. **Create a conversation and send the request.** Open **New Collaboration Conversation (新建协作会话)**, select both members, choose the authenticated CLI under **Lead Assistant (主助手)**, and click **Create Conversation (创建会话)**. Send the following message to have the lead assistant assign the two tasks and combine the results.
+
+   > Have ChangeReview ask me who the release notes are for (Users or Maintainers), then summarize the last five commits for that audience. In parallel, have TestCheck read the docs and test configuration and list the checks to run before release. Combine their findings into a release notes draft. Keep the review read-only.
+
+4. **Answer the question and read the draft.** When `ChangeReview` asks about the audience, choose “Users” in **Waiting for you (等待你)**. Follow both assistants in the **Tasks (任务)** panel on the right. If the sidebar is collapsed, open it with **Task Board (任务板)** in the conversation header. Once both tasks finish, read the lead assistant's draft in the same conversation.
+
+To assign a task directly, send `@TestCheck List the test commands to run before release` in the collaboration conversation. Use `@全体` to send the same request to every member assistant. Select an assistant in the left sidebar to open a direct conversation, assign it work, or see its tasks from other conversations.
+
+To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant, then choose the project directory in that environment. Each member uses the CLI credentials, permissions, and model settings of its own environment. The SSH login shell must support POSIX syntax. If the remote CLI is outside the shell's PATH, enter its full path in **CLI Executable (CLI 可执行文件)**. See the [Bot workspace guide](docs/design/bot-mode.md) for model configuration and history storage.
+
+## Terminal and remote connections
+
+![CapTerm's SSH workbench with SFTP files on the left, an SSH terminal in the center, and sessions and host monitoring on the right](docs/screenshots/ssh-workbench.jpg)
+
+Press `Ctrl+Shift+P` (`⌘P` on macOS) to open the command palette. Enter `user@host[:port]` for SSH, `telnet://host[:port]` for Telnet, `vnc://host[:port]` for VNC, or `rdp://host[:port]` for RDP. Use **New Session (新建会话)** on the right to save a connection. On your first SSH connection, verify the host key fingerprint and choose how to trust it. After a disconnect, press `Enter` in the terminal to reconnect.
+
+- **Sessions and forwarding.** Group and search saved sessions, reorder tabs, and restore their order on startup. SSH supports multiple jump hosts, proxies, TCP forwarding, and per-hop handshake and authentication status. Preview OpenSSH configuration before linking it for sync or copying its hosts into CapTerm. You can also export saved sessions as OpenSSH configuration. You can authenticate to the destination host with a password. Jump hosts use private keys or an SSH agent.
+- **Terminal and local shells.** Search scrollback by text or regular expression and view logical line numbers, timestamps, and command blocks. The send bar offers completions from command history and common commands, plus reusable snippets. Open a local terminal from the tab bar's **+** menu. Windows offers PowerShell, Command Prompt, and WSL. macOS and Linux use your default shell.
+- **SFTP and file editing.** Browse local and remote files from the left panel, and drag files into it to upload them. Preview Markdown, edit remote text, or follow logs in the editor. Overwriting a remote file from the editor requires the server's `posix-rename@openssh.com` extension. WSL files can be opened in a read-only preview.
+- **Host monitoring.** Track CPU, memory, disk, network, load, and process data through the current SSH connection. Available metrics depend on the remote operating system.
+- **Remote desktop.** VNC opens in a CapTerm tab, defaults to port 5900, and supports keyboard and mouse control and classic VNC passwords. Classic VNC traffic is unencrypted. A VPN or an SSH local forward can carry the connection. RDP defaults to port 3389 and opens in a system client. Use Remote Desktop Connection on Windows, Windows App with `rdp://` support on macOS, or Remmina with its RDP plugin on Linux.
+- **Appearance.** Choose a light or dark theme, collapse the sidebars, or enter focus mode. Set the interface and terminal text sizes independently under **Settings → Appearance → Interface Text Size (界面字号)** and **Settings → Terminal (终端)**.
+
+See the [design notes and interactive prototype](design/README.md), the [remote editor screenshot](docs/screenshots/remote-editor.jpg), and the [Linux terminal highlight rules](docs/linux-highlights.md).
 
 ## Download
 
-Choose the package for your operating system and architecture on [GitHub Releases](https://github.com/yulianjie/capterm/releases/latest).
+The Bot interface above is from the current source tree. To run it, see [Build and release](#build-and-release). Published installers are available on [GitHub Releases](https://github.com/yulianjie/capterm/releases/latest).
 
 | System | File and installation |
 | --- | --- |
@@ -35,61 +55,29 @@ Choose the package for your operating system and architecture on [GitHub Release
 | macOS 15 or later | Choose `*-macos-arm64.dmg` for Apple Silicon or `*-macos-x86_64.dmg` for Intel. Open the disk image and drag CapTerm into Applications. |
 | Ubuntu 24.04 | Choose `*-linux-amd64.deb` for x86-64 or `*-linux-arm64.deb` for ARM64. Install with `sudo apt install ./<filename>.deb`. CapTerm needs a desktop session with Vulkan support. |
 
-Windows checksums are in `SHA256SUMS.txt`. macOS and Linux checksums are in `SHA256SUMS-unix.txt`. Use `Get-FileHash -Algorithm SHA256`, `shasum -a 256`, or `sha256sum` to verify downloads.
+Windows checksums are in `SHA256SUMS.txt`. macOS and Linux checksums are in `SHA256SUMS-unix.txt`. To verify a package, use `Get-FileHash -Algorithm SHA256` on Windows, `shasum -a 256` on macOS, or `sha256sum` on Linux.
 
-The macOS app uses an ad hoc signature and has no Apple notarization. On first launch, macOS may require Open Anyway under System Settings → Privacy & Security. Local PowerShell, Command Prompt, WSL, and dragging SFTP downloads out of the window are Windows features.
-
-## Quick start
-
-1. Press `Ctrl+Shift+P` to open the command palette. Enter `user@host[:port]` for SSH, `telnet://host[:port]` for Telnet, `vnc://host[:port]` for VNC, or `rdp://host[:port]` for RDP. VNC defaults to port 5900, and RDP defaults to port 3389. Use New Session on the right to save a connection. In Settings → SSH & Sessions, choose how a click opens a saved session that runs in a CapTerm tab.
-2. On the first SSH connection, verify the host key fingerprint and choose whether to trust it for this connection or save it in CapTerm's own `known_hosts` file. To replace a saved key, enter the corresponding hostname.
-3. Run commands in the terminal or open a remote text file from the SFTP pane on the left. After SSH disconnects, press `Enter` in the terminal or click the reconnect prompt to reconnect in the current tab. Press `Ctrl+Shift+F` to search terminal output and `Ctrl+Shift+Enter` to toggle focus mode.
-4. Open a `.md` or `.markdown` file from the local or SFTP file pane and click **Markdown 预览** in the editor toolbar. The preview includes unsaved edits and shows up to the first 1 MiB. Click **返回源码** to resume editing.
-
-Password authentication is available for the target host. Jump hosts use a private key or SSH agent. Load encrypted private keys into your local SSH agent.
-
-### Work with local and remote assistants
-
-Bot conversations render Markdown headings, lists, tables and code blocks. Use the copy button beside a reply to copy its Markdown source. Both chat and file previews show placeholders for images and open web links in your browser when clicked.
-
-Use **主对话 CLI** in the conversation header to choose the coordinator environment and CLI. Keep automatic discovery or pin Codex, Claude Code, OpenCode, Pi or DeepSeek Harness. Each conversation remembers its choice, and new conversations inherit the last selection. You can specify an executable outside the environment’s PATH.
-
-On Windows, installed WSL distributions appear in the coordinator menu and in the assistant location picker. A WSL assistant browses Linux directories and queries and runs the CLI inside that distribution using its own account and configuration.
-
-1. Install and sign in to a supported CLI on your computer. CapTerm looks for Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, and DeepSeek Harness in that order. Switch to Bot to chat with the local assistant.
-2. Choose New Assistant (新建助手). Select this computer or an SSH host, name the assistant and choose its CLI. Open a project in the directory browser and confirm the folder. Leave the description blank to generate one from the folder’s `agent.md`.
-3. Use Choose Model (选择模型) to query the CLI on that machine, or keep its default. A model specified in a message takes precedence over the assistant default, for example `@Proofreader use model lab/reviewer to check the release notes`.
-4. Describe work in the main conversation or address an assistant with `@`. An assistant can report progress and delegate follow-up work to a registered peer, who receives the shared task board. Expand the task table for global task IDs and statuses, or the call graph for parent and child assignments. Open a node or an assistant’s history to inspect requests, replies and diagnostics.
-
-Local Codex uses its configured provider and model. If OpenAI explicitly rejects that model, the local assistant retries once with the same account's default model and labels the result in the timeline. Local DeepSeek Harness needs a working version with a global tool guard and authentication through `DEEPSEEK_API_KEY`.
-
-The remote SSH login shell must support POSIX syntax. Remote assistants use the credentials and permissions configured for each CLI on its host. A custom executable reads a task from stdin, writes its reply to stdout, and can read the requested model from `CAPTERM_BOT_MODEL`. Supply an absolute path if the noninteractive SSH session cannot find the executable. [Design and implementation notes](docs/design/bot-mode.md)
-
-On macOS and Linux, choose Local Terminal (本地终端) from the tab bar's plus menu or the command palette to open your default shell in CapTerm.
+The macOS package uses an ad hoc signature. On first launch, macOS may require **Open Anyway** under **System Settings → Privacy & Security**. Windows supports dragging SFTP files out of the CapTerm window.
 
 ## Build and release
 
-Building on Windows x64 requires Rust 1.95 or later with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK.
-Building on macOS requires Rust 1.98 or later and the Xcode toolchain.
+CapTerm is built with Rust and [GPUI Kit](https://github.com/longbridge/gpui-kit). Windows x64 requires Rust 1.95 or later with the MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. macOS requires Rust 1.98 or later and the Xcode toolchain. The [Desktop release workflow](.github/workflows/release.yml) lists the system dependencies for Ubuntu 24.04.
 
-```powershell
+```sh
 cargo run --locked
 cargo test --locked
 ```
 
-Local packaging requires Inno Setup 6.3 or later in the 6.x series and PowerShell 7. Set `-Version` to the version in `Cargo.toml`. Packages are written to `dist/`.
+Local Windows packaging requires Inno Setup 6.3 or a later 6.x version and PowerShell 7. Set `-Version` to the version in `Cargo.toml`. Packages are written to `dist/`.
 
 ```powershell
 cargo build --release --locked
-./scripts/package-windows.ps1 -Version 0.1.0 -Executable target/release/capterm.exe
+$metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+$version = ($metadata.packages | Where-Object name -eq 'capterm').version
+./scripts/package-windows.ps1 -Version $version -Executable target/release/capterm.exe
 ```
 
-The [Windows build workflow](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) verifies the Windows build on pushes to `main`, pull requests targeting `main`, and manual dispatch. To release, update the version in `Cargo.toml` and `Cargo.lock`, push the commit to `main`, and push the matching `vX.Y.Z` tag. The [Desktop release workflow](https://github.com/yulianjie/capterm/actions/workflows/release.yml) checks the version and publishes packages and checksums after the Windows, macOS, and Linux builds pass. You can also dispatch it from `main` to add macOS and Linux packages to an existing release using its tag.
-
-```powershell
-git tag -a v0.1.0 -m "CapTerm v0.1.0"
-git push origin v0.1.0
-```
+To release, update the version in `Cargo.toml` and `Cargo.lock`, push the commit to `main`, and push the matching `vX.Y.Z` tag. The Windows build workflow checks `main` and pull requests targeting it. The Desktop release workflow checks the tag and build results, then publishes Windows, macOS, and Linux packages and checksums. It can also add macOS and Linux packages to an existing release using its tag. [Windows build workflow](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) · [Desktop release workflow](https://github.com/yulianjie/capterm/actions/workflows/release.yml)
 
 ## License
 

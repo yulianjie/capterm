@@ -1,0 +1,1047 @@
+use super::*;
+use crate::bot::board::TaskQuestion;
+use crate::bot::conversation::TurnEventKind;
+
+impl Workbench {
+    pub(super) fn bot_flow_plan(
+        &self,
+        room: &BotConversation,
+        turn: &MainTurn,
+        tasks: &[&BoardTask],
+        width: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let roots: Vec<_> = tasks
+            .iter()
+            .copied()
+            .filter(|task| task.parent_task_id().is_none())
+            .collect();
+        let dependencies = roots
+            .iter()
+            .map(|task| task.depends_on.len())
+            .sum::<usize>();
+        let plan = turn
+            .events
+            .iter()
+            .find(|event| event.kind == TurnEventKind::Plan);
+        let start = plan
+            .map(|event| event.at)
+            .or_else(|| roots.first().map(|task| task.created_at))
+            .unwrap_or(turn.started_at);
+        col()
+            .gap(px(4.))
+            .child(flow_message_header("主助手", start, p))
+            .children(plan.map(|event| {
+                self.bot_markdown(format!("plan-{}-narrative", turn.id), &event.message, p, cx)
+            }))
+            .child(
+                flow_card(p)
+                    .child(
+                        flow_card_header()
+                            .child(icon(IconName::ListChecks, 14., p.muted))
+                            .child(heading("派工计划"))
+                            .child(muted(
+                                if dependencies > 0 {
+                                    format!("{} 项 · {dependencies} 个依赖", roots.len())
+                                } else {
+                                    format!("{} 项", roots.len())
+                                },
+                                p,
+                            )),
+                    )
+                    .children(roots.into_iter().map(|task| {
+                        let room_id = room.id.clone();
+                        let task_id = task.id.clone();
+                        let bot = task.bot_id.clone();
+                        let blocked = flow_dependencies(room, task);
+                        let queued = task.status == TaskStatus::Queued;
+                        let focus = queued
+                            && self.bot_ui.flow.pending_scroll.as_deref() == Some(task.id.as_str());
+                        let highlight = queued
+                            && self.bot_ui.flow.highlight.as_deref() == Some(task.id.as_str());
+                        let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+                        row()
+                            .id(format!("plan-task-{}", task.id))
+                            .anchor_scroll(Some(anchor.clone()))
+                            .relative()
+                            .h(px(32.))
+                            .min_w_0()
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .border_t_1()
+                            .border_color(p.line)
+                            .when(highlight, |row| row.bg(p.tint).border_color(p.accent))
+                            .when(focus, |row| {
+                                row.child(self.flow_task_scroll_canvas(task.id.clone(), anchor, cx))
+                            })
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_bot_inspector(
+                                    &bot,
+                                    Some(&room_id),
+                                    Some(&task_id),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(flow_id(task.seq, p, cx).w(px(29.)))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .when(width >= 640., |owner| owner.w(px(100.)))
+                                    .child(self.flow_task_avatar(task, 20., p))
+                                    .when(width >= 640., |owner| {
+                                        owner.child(muted(task.bot_name.clone(), p).truncate())
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(ui_text(12.5))
+                                            .truncate()
+                                            .child(task.title.clone()),
+                                    )
+                                    .when_some(blocked, |title, note| {
+                                        title.child(muted(note, p).min_w_0().truncate())
+                                    }),
+                            )
+                            .child(flow_task_status(task.status, true, p).w(px(68.)))
+                            .when(width >= 900., |task_row| {
+                                task_row.child(
+                                    muted(
+                                        flow_task_elapsed(task, self.flow_task_run(room, task)),
+                                        p,
+                                    )
+                                    .text_right()
+                                    .w(px(38.))
+                                    .flex_shrink_0(),
+                                )
+                            })
+                    })),
+            )
+    }
+
+    pub(super) fn bot_flow_handoff(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        width: f32,
+        initially_open: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let open = self
+            .bot_ui
+            .flow
+            .handoffs
+            .get(&task.id)
+            .copied()
+            .unwrap_or(initially_open);
+        let task_id = task.id.clone();
+        let (from, color) = match &task.caller {
+            TaskCaller::Assistant {
+                bot_id, bot_name, ..
+            } => (bot_name.as_str(), self.flow_avatar_color(bot_id)),
+            _ => ("主助手", None),
+        };
+        let Some(handoff) = &task.handoff else {
+            return div();
+        };
+        let fields = [
+            ("产出", handoff.outputs.as_deref()),
+            ("已完成", handoff.completed.as_deref()),
+            ("证据", handoff.evidence.as_deref()),
+            ("待办", handoff.open_items.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)));
+        flow_card(p)
+            .child(
+                flow_card_header()
+                    .id(format!("handoff-{}", task.id))
+                    .h(px(34.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.bot_ui.flow.handoffs.insert(task_id.clone(), !open);
+                        cx.notify();
+                    }))
+                    .child(icon(IconName::ArrowRightLeft, 14., p.muted))
+                    .child(heading("交接").flex_shrink_0())
+                    .when(width >= 640., |header| {
+                        header.child(
+                            row()
+                                .gap(px(5.))
+                                .min_w_0()
+                                .child(bot_avatar(from, color, 18., p))
+                                .child(muted(from.to_owned(), p).truncate())
+                                .child(icon(IconName::ArrowRight, 11., p.muted))
+                                .child(self.flow_task_avatar(task, 18., p))
+                                .child(muted(task.bot_name.clone(), p).truncate()),
+                        )
+                    })
+                    .child(self.flow_task_chip(room, task, "handoff-task", p, cx))
+                    .child(div().flex_1().min_w_0())
+                    .child(flow_task_status(task.status, width >= 640., p))
+                    .child(flow_chevron(open, p)),
+            )
+            .when(open, |card| {
+                card.child(
+                    col()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(6.))
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(flow_handoff_field("请求", task.request.as_ref(), p))
+                        .children(if width >= 900. {
+                            let items = fields.collect::<Vec<_>>();
+                            items
+                                .chunks(2)
+                                .map(|pair| {
+                                    row()
+                                        .items_start()
+                                        .gap(px(12.))
+                                        .children(pair.iter().map(|(name, value)| {
+                                            flow_handoff_field(name, value, p)
+                                        }))
+                                        .when(pair.len() == 1, |row| row.child(div().flex_1()))
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            fields
+                                .map(|(name, value)| flow_handoff_field(name, value, p))
+                                .collect()
+                        }),
+                )
+            })
+    }
+
+    pub(super) fn bot_flow_work_card(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        run: Option<&BotRun>,
+        width: f32,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let running = task.status == TaskStatus::Running;
+        let waiting = task.status == TaskStatus::WaitingUser;
+        let live = running || waiting;
+        let show_all = self
+            .bot_ui
+            .flow
+            .activity
+            .get(&task.id)
+            .copied()
+            .unwrap_or(false);
+        let entries = run.map_or(&[][..], |run| run.activity.as_slice());
+        let last = entries.last();
+        let commands = entries
+            .iter()
+            .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
+            .count();
+        let files = entries
+            .iter()
+            .filter(|event| flow_activity_kind(event) == ActivityKind::File)
+            .map(|event| event.text.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let started = run.map_or(task.created_at, |run| run.started_at);
+        let elapsed = if live {
+            flow_task_elapsed(task, run)
+        } else {
+            flow_long_elapsed(
+                started,
+                task.finished_at
+                    .or_else(|| run.and_then(|run| run.finished_at)),
+            )
+        };
+        let detail = task
+            .detail
+            .as_deref()
+            .or_else(|| run.and_then(|run| run.detail.as_deref()));
+        let task_id = task.id.clone();
+        let toggle_all = cx.listener(move |view, _, _, cx| {
+            view.bot_ui.flow.activity.insert(task_id.clone(), !show_all);
+            cx.notify();
+        });
+        let card_id = format!("work-card-{}", task.id);
+        if !live {
+            let mut summary = vec![format!("用时 {elapsed}")];
+            if commands > 0 {
+                summary.push(format!("{commands} 条命令"));
+            }
+            if files > 0 {
+                summary.push(format!("修改 {files} 个文件"));
+            }
+            if commands == 0 && files == 0 && !entries.is_empty() {
+                summary.push(format!("{} 条动态", entries.len()));
+            }
+            return flow_card(p)
+                .when(self.bot_panel_task_selected(&task.id), |card| {
+                    card.border_color(p.accent)
+                })
+                .child(
+                    flow_card_header()
+                        .id(format!("{card_id}-fold"))
+                        .min_h(px(30.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(toggle_all)
+                        .child(flow_task_status(task.status, true, p))
+                        .child(muted(summary.join(" · "), p).flex_shrink_0())
+                        .when_some(detail, |head, text| {
+                            head.child(muted(text.to_owned(), p).min_w_0().truncate())
+                        })
+                        .child(div().flex_1())
+                        .child(flow_chevron(show_all, p)),
+                )
+                .when(show_all, |card| {
+                    card.child(flow_activity_lines(entries.iter().collect(), true, p, cx))
+                });
+        }
+        let (now, command) = if waiting {
+            ("等待你回答", false)
+        } else if let Some(activity) = last {
+            (
+                flow_activity_text(activity),
+                flow_activity_kind(activity) == ActivityKind::Command,
+            )
+        } else {
+            (task.progress.as_deref().unwrap_or("运行中"), false)
+        };
+        let waiting_id = task.id.clone();
+        let stop_id = run
+            .filter(|run| run.status.is_running())
+            .map(|run| run.id.clone());
+        let takeover_room = room.id.clone();
+        let takeover_id = task.id.clone();
+        flow_card(p)
+            .when(waiting, |card| card.border_color(p.warn.opacity(0.55)))
+            .when(
+                self.bot_panel_task_selected(&task.id)
+                    || self.bot_ui.flow.highlight.as_deref() == Some(task.id.as_str()),
+                |card| card.border_color(p.accent),
+            )
+            .child(
+                flow_card_header()
+                    .child(flow_task_status(task.status, false, p))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if waiting { p.warn } else { p.ink })
+                            .when(command, |label| {
+                                label.font_family(Theme::global(cx).mono_font_family.clone())
+                            })
+                            .child(now.to_owned()),
+                    )
+                    .when(waiting, |head| {
+                        head.child(
+                            flow_link(
+                                format!("{card_id}-question"),
+                                "跳到问题",
+                                IconName::ArrowDown,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| view.focus_bot_task_card(&waiting_id, cx),
+                            )),
+                        )
+                    })
+                    .child(div().flex_1().min_w_0())
+                    .when(width >= 640., |head| {
+                        head.children(
+                            run.filter(|run| !run.target.is_empty() || !run.working_dir.is_empty())
+                                .map(|run| {
+                                    muted(
+                                        match self
+                                            .bot_store
+                                            .bots
+                                            .iter()
+                                            .find(|bot| bot.id == task.bot_id)
+                                        {
+                                            Some(bot) => format!(
+                                                "{}:{}",
+                                                self.bot_host_label(bot),
+                                                run.working_dir
+                                            ),
+                                            None if run.target.is_empty() => {
+                                                run.working_dir.clone()
+                                            }
+                                            None => format!("{}:{}", run.target, run.working_dir),
+                                        },
+                                        p,
+                                    )
+                                    .font_family(Theme::global(cx).mono_font_family.clone())
+                                    .max_w(px(180.))
+                                    .min_w_0()
+                                    .truncate()
+                                }),
+                        )
+                    })
+                    .child(muted(elapsed, p).flex_shrink_0()),
+            )
+            .when(!entries.is_empty(), |card| {
+                card.child(flow_activity_lines(
+                    flow_work_entries(run, entries, show_all),
+                    show_all,
+                    p,
+                    cx,
+                ))
+            })
+            .child(
+                row()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .when(entries.len() > 3, |footer| {
+                        footer.child(
+                            Button::new(format!("{card_id}-toggle"))
+                                .ghost()
+                                .h(px(22.))
+                                .px(px(3.))
+                                .text_size(ui_text(11.5))
+                                .text_color(p.muted)
+                                .icon(flow_chevron(show_all, p))
+                                .label(if show_all {
+                                    "只看最近 3 条".to_owned()
+                                } else {
+                                    format!("展开全部动态（{} 条）", entries.len())
+                                })
+                                .on_click(toggle_all),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when_some(stop_id, |footer, cancel| {
+                        footer.child(
+                            flow_link(format!("{card_id}-stop"), "停止", IconName::CircleStop, p)
+                                .text_color(p.muted)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.cancel_bot_task(&cancel, cx)
+                                })),
+                        )
+                    })
+                    .when(run.is_some(), |footer| {
+                        footer.child(
+                            button(format!("{card_id}-takeover"), "在终端中接管", p)
+                                .icon(icon(IconName::SquareTerminal, 13., p.muted))
+                                .bg(p.raised)
+                                .h(px(22.))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if let Err(error) = view.takeover_bot_task(
+                                        &takeover_room,
+                                        &takeover_id,
+                                        window,
+                                        cx,
+                                    ) {
+                                        view.show_bot_ui_error(error, cx);
+                                    }
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    pub(super) fn bot_flow_question(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        question: &TaskQuestion,
+        run: Option<&BotRun>,
+        minimal: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        if let Some(answer) = &question.answer {
+            return row()
+                .gap(px(8.))
+                .min_h(px(30.))
+                .py(px(5.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(p.line_strong)
+                .child(icon(IconName::CircleCheck, 14., p.green))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui_text(12.))
+                        .child(format!("你选择了：{answer}")),
+                )
+                .children(
+                    question
+                        .answered_at
+                        .and_then(|at| flow_time(at, "%H:%M"))
+                        .map(|time| muted(time, p)),
+                );
+        }
+
+        let room_id = room.id.clone();
+        let task_id = task.id.clone();
+        let bot_id = task.bot_id.clone();
+        let logs_room = room.id.clone();
+        let logs_task = task.id.clone();
+        let terminal_room = room.id.clone();
+        let terminal_task = task.id.clone();
+        let system = question.system;
+        let id = format!("ask-{}", task.id);
+        let recent = run.and_then(|run| run.activity.last());
+        let context = question
+            .context
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        let (context, provided_trace) = context.map_or((None, None), |text| {
+            split_question_context(text).map_or((Some(text), None), |(body, command)| {
+                ((!body.is_empty()).then_some(body), Some(command))
+            })
+        });
+        let log_excerpt = run.and_then(|run| {
+            system
+                .then(|| {
+                    run.diagnostics
+                        .lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                })
+                .flatten()
+        });
+        let trace = provided_trace.or(log_excerpt).or_else(|| {
+            recent
+                .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
+                .map(flow_activity_text)
+        });
+        let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
+        let (location, directory) = bot.map_or_else(
+            || {
+                run.map_or((String::new(), ""), |run| {
+                    (run.target.clone(), run.working_dir.as_str())
+                })
+            },
+            |bot| (self.flow_bot_location(bot), bot.working_dir.as_str()),
+        );
+        let route = bot.map_or_else(
+            || {
+                row()
+                    .gap(px(6.))
+                    .child(icon(IconName::Server, 13., p.muted))
+                    .child(muted(location.clone(), p).min_w_0().truncate())
+            },
+            |bot| self.bot_route_line(bot, p),
+        );
+        let waiting_since = question
+            .opened_at
+            .or_else(|| run.and_then(|run| run.finished_at));
+        let field = self
+            .bot_ui
+            .flow
+            .answers
+            .get(&task.id)
+            .map(|(field, _)| field.clone());
+        let headline = if system {
+            "等待你处理"
+        } else {
+            "等待你决定"
+        };
+        let notice_border = if self.settings.light {
+            rgb(0xc98500).into()
+        } else {
+            p.warn
+        };
+        flow_card(p)
+            .border_color(p.warn.opacity(0.55))
+            .bg(p
+                .warn
+                .opacity(if self.settings.light { 0.09 } else { 0.13 }))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(3.))
+                    .bg(notice_border),
+            )
+            .child(
+                flow_card_header()
+                    .min_h(px(34.))
+                    .px(px(12.))
+                    .child(flow_task_status(TaskStatus::WaitingUser, false, p))
+                    .child(heading(headline).text_color(p.warn))
+                    .children(
+                        question
+                            .topic
+                            .as_ref()
+                            .map(|topic| muted(format!("· {topic}"), p).min_w_0().truncate()),
+                    )
+                    .child(div().flex_1())
+                    .children(
+                        waiting_since
+                            .map(|at| muted(format!("等待 {}", flow_long_elapsed(at, None)), p)),
+                    ),
+            )
+            .child(
+                message_text(question.question.clone(), p.ink)
+                    .px(px(12.))
+                    .text_size(ui_text(13.5))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when_some(context, |card, text| {
+                card.child(div().mx(px(12.)).mt(px(4.)).child(self.bot_markdown(
+                    format!("{id}-context"),
+                    text,
+                    p,
+                    cx,
+                )))
+            })
+            .when(!location.is_empty() || trace.is_some(), |card| {
+                card.child(
+                    flow_card(p)
+                        .mx(px(12.))
+                        .mt(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.base)
+                        .when(!location.is_empty(), |context| {
+                            context.child(
+                                row()
+                                    .min_h(px(26.))
+                                    .gap(px(6.))
+                                    .py(px(3.))
+                                    .px(px(9.))
+                                    .child(route)
+                                    .child(div().flex_1())
+                                    .child(
+                                        muted(directory.to_owned(), p)
+                                            .font_family(Theme::global(cx).mono_font_family.clone())
+                                            .min_w_0()
+                                            .truncate(),
+                                    ),
+                            )
+                        })
+                        .when_some(trace, |body, trace| {
+                            body.child(
+                                col()
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_t_1()
+                                    .border_color(p.line)
+                                    .when(
+                                        provided_trace.is_none() && log_excerpt.is_some(),
+                                        |trace| trace.child(muted("CLI 日志", p)),
+                                    )
+                                    .children(excerpt(trace, 900).lines().enumerate().map(
+                                        |(index, line)| {
+                                            let note = index == 0
+                                                && (line.starts_with("-- ")
+                                                    || line.starts_with("CLI 日志"));
+                                            message_text(
+                                                line.to_owned(),
+                                                if note { p.muted } else { p.ink },
+                                            )
+                                            .when(!note, |line| {
+                                                line.font_family(
+                                                    Theme::global(cx).mono_font_family.clone(),
+                                                )
+                                            })
+                                            .text_size(ui_text(if note { 11.5 } else { 12. }))
+                                            .line_height(ui_text(18.))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
+            .child(self.bot_flow_question_options(room, task, question, p, cx))
+            .when_some(field, |card, field| {
+                let empty = field.read(cx).value().trim().is_empty();
+                card.child(
+                    row()
+                        .gap(px(6.))
+                        .mt(px(8.))
+                        .mx(px(12.))
+                        .child(
+                            input(&field, "补充说明（可选）", p)
+                                .prefix(icon(IconName::MessageSquareText, 13., p.muted))
+                                .h(px(30.))
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            button(format!("{id}-submit-answer"), "回复", p)
+                                .bg(p.raised)
+                                .border_color(p.line_strong)
+                                .h(px(30.))
+                                .disabled(empty)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    let text = field.read(cx).value();
+                                    if let Err(error) =
+                                        view.answer_bot_task(&room_id, &task_id, &text, window, cx)
+                                    {
+                                        view.show_bot_ui_error(error, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .child(
+                row()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(9.))
+                    .flex_wrap()
+                    .child(
+                        flow_link(
+                            format!("{id}-terminal"),
+                            if system {
+                                "在终端中打开目录"
+                            } else {
+                                "在终端中接管"
+                            },
+                            IconName::SquareTerminal,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                let result = if system {
+                                    view.open_bot_task_directory(
+                                        &terminal_room,
+                                        &terminal_task,
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    view.takeover_bot_task(
+                                        &terminal_room,
+                                        &terminal_task,
+                                        window,
+                                        cx,
+                                    )
+                                };
+                                if let Err(error) = result {
+                                    view.show_bot_ui_error(error, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .when(!minimal || system, |footer| {
+                        footer.child(
+                            flow_link(
+                                format!("{id}-logs"),
+                                "查看 CLI 日志",
+                                IconName::ScrollText,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.open_bot_task_logs(
+                                        &bot_id, &logs_room, &logs_task, window, cx,
+                                    );
+                                },
+                            )),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(
+                        !system && run.is_some_and(|run| run.native_session_id().is_some()),
+                        |footer| {
+                            footer.child(muted(
+                                format!("回答后 #{} 在同一原生会话中继续", task.seq),
+                                p,
+                            ))
+                        },
+                    ),
+            )
+    }
+
+    fn bot_flow_question_options(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        question: &TaskQuestion,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut options: Vec<_> = question
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| {
+                !question.system
+                    || question.limit_approval
+                    || (!option.contains("改派") && !option.contains("取消"))
+            })
+            .collect();
+        options.sort_by_key(|(_, option)| question.recommended.as_ref() != Some(*option));
+        let id = format!("ask-{}", task.id);
+        row()
+            .gap(px(6.))
+            .px(px(12.))
+            .pt(px(8.))
+            .flex_wrap()
+            .children(options.into_iter().map(|(index, option)| {
+                let room = room.id.clone();
+                let task = task.id.clone();
+                let answer = option.clone();
+                let option_id = format!("{id}-answer-{index}");
+                let recommended = question.recommended.as_ref() == Some(option);
+                let button = if recommended {
+                    primary(option_id, option.clone(), p).child(
+                        div()
+                            .rounded(px(4.))
+                            .px(px(4.))
+                            .bg(p.primary_text.opacity(0.2))
+                            .text_size(ui_text(10.))
+                            .child("推荐"),
+                    )
+                } else if index == 0 && question.system {
+                    primary(option_id, option.clone(), p)
+                } else {
+                    button(option_id, option.clone(), p)
+                        .bg(p.raised)
+                        .border_color(p.line_strong)
+                };
+                button
+                    .h(px(30.))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Err(error) = view.answer_bot_task(&room, &task, &answer, window, cx)
+                        {
+                            view.show_bot_ui_error(error, cx);
+                        }
+                    }))
+            }))
+            .when(question.system && !question.limit_approval, |actions| {
+                let choices: Vec<_> = room
+                    .members
+                    .iter()
+                    .filter(|id| *id != &task.bot_id)
+                    .filter_map(|id| {
+                        self.bot_store
+                            .bots
+                            .iter()
+                            .find(|bot| &bot.id == id)
+                            .map(|bot| (bot.id.clone(), bot.name.clone()))
+                    })
+                    .collect();
+                let weak = cx.weak_entity();
+                let reassign_room = room.id.clone();
+                let reassign_task = task.id.clone();
+                let cancel_room = room.id.clone();
+                let cancel_task = task.id.clone();
+                actions
+                    .when(!choices.is_empty(), |actions| {
+                        actions.child(
+                            button(format!("{id}-reassign"), "改派给…", p)
+                                .bg(p.raised)
+                                .h(px(30.))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (bot_id, name) in &choices {
+                                        let room = reassign_room.clone();
+                                        let task = reassign_task.clone();
+                                        let bot = bot_id.clone();
+                                        menu = menu.item(menu_action(
+                                            name.clone(),
+                                            &weak,
+                                            move |view, window, cx| {
+                                                if let Err(error) = view.reassign_bot_task(
+                                                    &room, &task, &bot, window, cx,
+                                                ) {
+                                                    view.show_bot_ui_error(error, cx);
+                                                }
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new(format!("{id}-cancel-waiting"))
+                            .ghost()
+                            .label("取消任务")
+                            .h(px(30.))
+                            .text_size(ui_text(12.))
+                            .text_color(p.muted)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Err(error) = view.cancel_waiting_bot_task(
+                                    &cancel_room,
+                                    &cancel_task,
+                                    window,
+                                    cx,
+                                ) {
+                                    view.show_bot_ui_error(error, cx);
+                                }
+                            })),
+                    )
+            })
+    }
+}
+
+fn split_question_context(text: &str) -> Option<(&str, &str)> {
+    let mut offset = 0;
+    let mut opening = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some((start, content, marker, length)) = opening {
+            if trimmed.starts_with(marker)
+                && trimmed.chars().filter(|ch| *ch == marker).count() >= length
+                && trimmed.chars().all(|ch| ch == marker)
+                && text.get(offset + line.len()..)?.trim().is_empty()
+            {
+                return Some((text[..start].trim(), text[content..offset].trim_end()));
+            }
+        } else if let Some(marker) = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~')) {
+            let length = trimmed.chars().take_while(|ch| *ch == marker).count();
+            if length >= 3 {
+                opening = Some((offset, offset + line.len(), marker, length));
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn flow_handoff_field(name: &'static str, value: &str, p: Palette) -> Div {
+    row()
+        .items_start()
+        .flex_1()
+        .min_w_0()
+        .gap(px(8.))
+        .child(
+            muted(name, p)
+                .text_size(ui_text(12.))
+                .w(px(44.))
+                .flex_shrink_0(),
+        )
+        .child(
+            message_text(value.to_owned(), p.ink)
+                .flex_1()
+                .text_size(ui_text(12.5))
+                .line_height(ui_text(19.)),
+        )
+}
+
+fn flow_work_entries<'a>(
+    run: Option<&'a BotRun>,
+    entries: &'a [BotActivity],
+    timeline: bool,
+) -> Vec<&'a BotActivity> {
+    if timeline {
+        return entries.iter().collect();
+    }
+    if let Some(active) = run.and_then(flow_running_command) {
+        let mut preview = entries
+            .iter()
+            .rev()
+            .filter(|event| event.running != Some(true))
+            .filter(|event| {
+                event.duration_seconds.is_some()
+                    || matches!(
+                        flow_activity_kind(event),
+                        ActivityKind::Command | ActivityKind::File | ActivityKind::Tool
+                    )
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        for event in entries
+            .iter()
+            .rev()
+            .filter(|event| event.running != Some(true))
+        {
+            if preview.len() == 2 {
+                break;
+            }
+            if !preview.iter().any(|shown| std::ptr::eq(*shown, event)) {
+                preview.push(event);
+            }
+        }
+        preview.sort_by_key(|event| event.at);
+        preview.push(active);
+        return preview;
+    }
+    entries[entries.len().saturating_sub(3)..].iter().collect()
+}
+
+fn flow_activity_lines(
+    entries: Vec<&BotActivity>,
+    timeline: bool,
+    p: Palette,
+    cx: &Context<Workbench>,
+) -> Div {
+    col()
+        .border_t_1()
+        .border_color(p.line)
+        .bg(p.base.opacity(0.5))
+        .py(px(3.))
+        .children(entries.into_iter().map(|event| {
+            let kind = flow_activity_kind(event);
+            let running = event.running == Some(true);
+            let icon_name = if running {
+                IconName::LoaderCircle
+            } else {
+                match kind {
+                    ActivityKind::Command => IconName::Terminal,
+                    ActivityKind::File => IconName::FileText,
+                    ActivityKind::Tool => IconName::Wrench,
+                    ActivityKind::Report => IconName::MessageSquareText,
+                    ActivityKind::Handoff => IconName::ArrowRightLeft,
+                    ActivityKind::Note => IconName::Info,
+                }
+            };
+            let duration = event
+                .duration_seconds
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.)
+                .map(|seconds| {
+                    if running {
+                        format!("{:02}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+                    } else if seconds < 1. {
+                        format!("{seconds:.1} 秒")
+                    } else {
+                        flow_long_elapsed(0, Some(seconds as u64))
+                    }
+                })
+                .or_else(|| running.then(|| flow_elapsed(event.at, None)));
+            row()
+                .px(px(10.))
+                .gap(px(8.))
+                .min_h(px(24.))
+                .when(timeline, |row| {
+                    row.child(
+                        muted(flow_time(event.at, "%H:%M:%S").unwrap_or_default(), p)
+                            .w(px(52.))
+                            .flex_shrink_0(),
+                    )
+                })
+                .child(bot_state_icon(
+                    icon_name,
+                    13.,
+                    if running { p.accent } else { p.muted },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(ui_text(12.))
+                        .text_color(if running { p.ink } else { p.muted })
+                        .when(kind == ActivityKind::Command, |text| {
+                            text.font_family(Theme::global(cx).mono_font_family.clone())
+                        })
+                        .when(!timeline, |text| text.truncate())
+                        .child(flow_activity_text(event).to_owned()),
+                )
+                .children(duration.map(|time| muted(time, p).flex_shrink_0()))
+        }))
+}

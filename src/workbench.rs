@@ -125,6 +125,8 @@ enum SendTarget {
 }
 
 struct SessionNotice {
+    bot: Option<(String, Option<String>)>,
+    bot_wait: bool,
     tab: u64,
     label: String,
     message: String,
@@ -161,6 +163,16 @@ enum ShellInput {
 }
 
 impl TerminalLink {
+    fn send_input(&self, bytes: Vec<u8>) -> bool {
+        self.send_command(ShellCommand::Input(bytes))
+    }
+    fn send_command(&self, command: ShellCommand) -> bool {
+        match self.commands.borrow().as_ref() {
+            Some(ShellInput::Remote(commands)) => commands.send(command).is_ok(),
+            Some(ShellInput::Local(commands)) => commands.send(command).is_ok(),
+            None => false,
+        }
+    }
     fn forward(&self, command: TerminalCommand) {
         let command = match command {
             TerminalCommand::Data(bytes) => ShellCommand::Input(bytes),
@@ -172,15 +184,7 @@ impl TerminalLink {
                 }
             }
         };
-        match self.commands.borrow().as_ref() {
-            Some(ShellInput::Remote(commands)) => {
-                let _ = commands.send(command);
-            }
-            Some(ShellInput::Local(commands)) => {
-                let _ = commands.send(command);
-            }
-            None => {}
-        }
+        self.send_command(command);
     }
 }
 
@@ -357,6 +361,7 @@ struct Workbench {
     bot_ui: bot_ui::BotWorkspaceUi,
     bot_problem: Option<String>,
     bot_runs: HashMap<String, bots::ActiveRun>,
+    bot_handoffs: HashSet<String>,
     main_turns: HashMap<String, bot_chat::LiveTurn>,
     bot_summaries: HashMap<String, bot_profiles::SummaryJob>,
     bot_discovery: bot_discovery::DiscoveryState,
@@ -465,6 +470,7 @@ impl Workbench {
             bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
             bot_problem: None,
             bot_runs: HashMap::new(),
+            bot_handoffs: HashSet::new(),
             main_turns: HashMap::new(),
             bot_summaries: HashMap::new(),
             bot_discovery: Default::default(),
@@ -519,6 +525,7 @@ impl Workbench {
             ],
             runtime,
         };
+        this.restore_bot_badge(cx);
         this.start_linked_config_sync(window, cx);
         this._subscriptions.push(cx.on_release(|view, _| {
             if view.bot_store_lock.is_some()
@@ -1673,7 +1680,7 @@ impl Workbench {
                     tab.monitor = Some(monitor.abort_handle());
                 }
                 self.list(id, ".".into(), cx);
-                self.resume_chat_assignments(cx);
+                self.resume_chat_assignments(window, cx);
                 self.wake_bot_discovery();
                 self.resume_bot_summaries(cx);
                 cx.notify();
@@ -1692,13 +1699,13 @@ impl Workbench {
                 }
             }
             Event::StartFailed(operation_id, error) => {
-                self.finish_tab(operation_id, Phase::Failed, &error, cx);
+                self.finish_tab(operation_id, Phase::Failed, &error, window, cx);
             }
             Event::PasswordRejected(operation_id, error) => {
                 if let Some(tab) = self.tab_mut_for_operation(operation_id) {
                     tab.ssh_password_rejected = true;
                 }
-                self.finish_tab(operation_id, Phase::Failed, &error, cx);
+                self.finish_tab(operation_id, Phase::Failed, &error, window, cx);
             }
             Event::TestFinished(id, result) => {
                 if let Some(test) = self.tests.remove(&id) {
@@ -1802,10 +1809,10 @@ impl Workbench {
                     (Session::Telnet(_), _) => "Telnet 连接已关闭".into(),
                     (Session::Vnc(_), _) => return,
                 };
-                self.finish_tab(operation_id, Phase::Disconnected, &reason, cx);
+                self.finish_tab(operation_id, Phase::Disconnected, &reason, window, cx);
             }
             Event::ShellError(operation_id, error) => {
-                self.finish_tab(operation_id, Phase::Failed, &error, cx);
+                self.finish_tab(operation_id, Phase::Failed, &error, window, cx);
             }
             Event::Sample(operation_id, sample) => {
                 if let Some(tab) = self
@@ -1833,6 +1840,7 @@ impl Workbench {
         operation_id: u64,
         phase: Phase,
         reason: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self
@@ -1868,7 +1876,10 @@ impl Workbench {
                 self.bot_problem = Some(notice.clone());
             }
             if !self.bot_online(&profile_id) && !self.bot_connecting(&profile_id) {
-                self.fail_waiting_chat(&profile_id, &notice, cx);
+                self.fail_waiting_chat(&profile_id, &notice, window, cx);
+                if !self.main_turns.is_empty() {
+                    self.sync_bot_notices(window, cx);
+                }
                 self.fail_waiting_summaries(&profile_id, &notice, cx);
                 self.fail_bot_discovery(&profile_id, &notice);
             }

@@ -104,6 +104,42 @@
     .bd-nav { display: none; }
     .hero-route .host small { display: none; }
   }
+  /* Bot 协作 */
+  .lnk { color: var(--accent); }
+  .lnk:hover { text-decoration: underline; }
+  .bot-actions { display: flex; gap: 8px; margin: -8px 0 28px; }
+  .sub-h { margin: 0 0 12px; font-size: 15px; line-height: 22px; font-weight: 600; }
+  .tiers { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; }
+  .tier b { display: block; margin-top: 10px; font-size: 13px; font-weight: 600; }
+  .tier b small { font: 500 11.5px var(--font-mono); color: var(--muted); margin-left: 6px; }
+  .tier span { display: block; margin-top: 2px; font-size: 12px; line-height: 19px; color: var(--text-2); }
+  .tw { position: relative; height: 96px; display: grid; gap: 2px; padding: 14px 2px 2px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--line-strong); overflow: hidden; }
+  .tw::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 12px; background: var(--bg-app); }
+  .tw i { display: block; min-width: 0; border-radius: 2px; }
+  .tw .l, .tw .r { background: var(--bg-panel); }
+  .tw .c { background: var(--bg-term); }
+  .tw .rail { background: color-mix(in srgb, var(--accent) 22%, var(--bg-panel)); }
+  .tw .ov { position: absolute; top: 14px; bottom: 2px; border: 1.5px dashed var(--accent); border-radius: 3px; background: color-mix(in srgb, var(--accent-soft) 70%, var(--bg-panel)); }
+  .tw .ov.r { right: 2px; width: 48%; }
+  .tw .ov.l { left: 2px; width: 54%; }
+  .tier-note { margin: 14px 0 0; font-size: 13px; line-height: 22px; color: var(--text-2); max-width: 110ch; }
+  .bot-rules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 28px 0 32px; }
+  .rule-card { border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px 18px; background: var(--bg-raised); }
+  .rule-card h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .rule-card h3 .i { color: var(--accent); }
+  .rule-card ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 22px; color: var(--text-2); }
+  .rule-card li + li { margin-top: 3px; }
+  .rule-card li b { color: var(--text); font-weight: 500; }
+  .tier-row { display: grid; grid-template-columns: 1280fr 1024fr 820fr 560fr; gap: 16px; align-items: start; margin-bottom: 8px; }
+  .tier-row .board figcaption { grid-template-columns: 28px minmax(0, 1fr); }
+  .tier-row .board .open { grid-column: 2; justify-self: start; margin-top: 2px; }
+  .tier-row .board p { grid-column: 2; }
+  #bot .boards { margin-bottom: 40px; }
+  .files { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 980px) {
+    .tiers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .bot-rules, .tier-row, .files { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>
 </head>
 <body>
@@ -118,7 +154,7 @@
       CapTerm 设计稿
     </div>
     <nav class="bd-nav" aria-label="页面目录">
-      <a href="#boards">画板</a><a href="#route">航线</a><a href="#color">颜色</a><a href="#type">字体</a><a href="#files">文件</a>
+      <a href="#boards">画板</a><a href="#bot">Bot 协作</a><a href="#route">航线</a><a href="#color">颜色</a><a href="#type">字体</a><a href="#files">文件</a>
     </nav>
     <div class="bd-actions">
       <a class="btn" href="README.md">设计说明</a>
@@ -154,6 +190,47 @@
     <h2>画板</h2>
     <p class="lead">全部由同一个交互原型渲染导出（1440×900，2 倍图）。点击图片查看原图，点击「打开原型」进入对应场景并继续操作。</p>
     <div class="boards" id="board-list"></div>
+  </div>
+</section>
+
+<section class="blk" id="bot">
+  <div class="wrap">
+    <h2>Bot 协作工作台</h2>
+    <p class="lead">参考 Grok Bot「多个 Bot 一起干活」的方式：主助手负责拆解、分派和汇总，成员助手在各自的机器（本机、WSL、SSH 主机）上并行执行；交接、等待你决定、阶段汇总都在一条协作流里，右栏是任务板、调用图和成员。画板 12–19 由 Bot 原型导出，完整规则见 <a class="lnk" href="bot.md">bot.md</a>。</p>
+    <div class="bot-actions"><a class="btn primary" href="prototype/bot.html">打开 Bot 原型</a><a class="btn" href="bot.md">Bot 设计说明</a></div>
+
+    <h3 class="sub-h">按窗口宽度分 5 档</h3>
+    <div class="tiers">
+      <div class="tier"><div class="tw" style="grid-template-columns: 18% minmax(0, 1fr) 25%"><i class="l"></i><i class="c"></i><i class="r"></i></div><b>XL<small>≥ 1440</small></b><span>左栏 256 · 右栏停靠 360 · 中间至少 560</span></div>
+      <div class="tier"><div class="tw" style="grid-template-columns: 19% minmax(0, 1fr) 27%"><i class="l"></i><i class="c"></i><i class="r"></i></div><b>L<small>1200–1439</small></b><span>左栏 232 · 右栏停靠 320 · 中间至少 520</span></div>
+      <div class="tier"><div class="tw" style="grid-template-columns: 24% minmax(0, 1fr) 5%"><i class="l"></i><i class="c"></i><i class="r rail"></i></div><b>M<small>900–1199</small></b><span>右栏收成图标栏，点开为浮层；中间放得下 480 时可固定为停靠</span></div>
+      <div class="tier"><div class="tw" style="grid-template-columns: 8% minmax(0, 1fr)"><i class="l rail"></i><i class="c"></i><i class="ov r"></i></div><b>S<small>640–899</small></b><span>左栏收成头像栏；右栏只以浮层打开（默认 380）</span></div>
+      <div class="tier"><div class="tw" style="grid-template-columns: minmax(0, 1fr)"><i class="c"></i><i class="ov l"></i></div><b>XS<small>&lt; 640</small></b><span>左右栏都隐藏：左栏为浮层（300），右栏为整页</span></div>
+    </div>
+    <p class="tier-note">变窄时立即换档，变宽要多出 24px 才恢复，避免在边界来回跳。空间不够时先把右栏压到 300、左栏压到 200，仍不够再依次收起：右栏停靠 → 右栏图标栏 → 左栏头像栏 → 隐藏。高度分 3 档：≥ 760 时进度条最多 4 行、调用图 180px；600–759 时 2 行、160px；&lt; 600 时进度条只留标题行、调用图默认收起，会话头从 48px 降到 44px。</p>
+
+    <div class="bot-rules">
+      <div class="rule-card"><h3><svg class="i"><use href="#i-arrow-left-right"/></svg>可拖动调整大小</h3><ul>
+        <li><b>左栏</b> 200–360px（XL 默认 256，L / M 默认 232）；拖到 168 以下松手收成头像栏</li>
+        <li><b>右栏</b> 300–600px，且不超过窗口宽度的 45%；拖到 240 以下松手收起</li>
+        <li><b>右栏浮层</b> 拖左边缘，280px 到「窗口宽度 − 56」</li>
+        <li><b>调用图</b> 120px 到右栏高度的 60%；拖到 96 以下收成标题行</li>
+        <li><b>输入框</b> 随内容增高到 8 / 6 / 4 行（按窗口高度）；拖上边缘改为固定高度，展开按钮切到大编辑器</li>
+        <li>所有分隔线：靠近默认值 ±8px 吸附，拖动时显示尺寸，双击恢复默认；键盘 ← → 每次 8px，Shift 加速到 32px</li>
+      </ul></div>
+      <div class="rule-card"><h3><svg class="i"><use href="#i-chevrons-up-down"/></svg>可展开 / 折叠</h3><ul>
+        <li><b>左栏分段</b>：等待你、协作会话、助手；「已隐藏」默认收起</li>
+        <li><b>协作进度条</b>：右栏停靠在任务板上时默认收起为一行；矮窗口只留标题行</li>
+        <li><b>历史轮次</b>收成一行摘要；一轮结束后<b>执行过程</b>（计划、工作卡、交接、已回答的问题）折叠成一行</li>
+        <li><b>工作卡</b>默认显示最近 3 条动态，可展开全部；已完成的卡片收成一行</li>
+        <li><b>交接卡</b>、<b>调用图</b>、<b>任务分组</b>（已完成超过 5 项默认收起）、<b>成员详情</b></li>
+        <li>左右栏本身：标题栏两个开关（Ctrl+Shift+E / B），每个宽度档分别记住开合</li>
+      </ul></div>
+    </div>
+
+    <div class="boards" id="bot-list"></div>
+    <h3 class="sub-h">同一会话在不同宽度下（按实际尺寸等比缩放；在原型里缩小窗口即可看到同样的变化）</h3>
+    <div class="tier-row" id="bot-tiers"></div>
   </div>
 </section>
 
@@ -216,6 +293,7 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
       <a href="README.md"><svg class="i"><use href="#i-file-text"/></svg><div><b>设计说明</b><span>布局、交互规则、跳板与导入、TUI 适配、组件对照</span></div></a>
       <a href="theme/capterm.theme.json"><svg class="i"><use href="#i-sun-moon"/></svg><div><b>gpui-kit 主题</b><span>CapTerm Night / Day，已按 0.9 schema 校验</span></div></a>
       <a href="theme/terminal-colors.json"><svg class="i"><use href="#i-square-terminal"/></svg><div><b>终端配色</b><span>ANSI 16 色、行号列、概览条</span></div></a>
+      <a href="bot.md"><svg class="i"><use href="#i-bot"/></svg><div><b>Bot 协作设计</b><span>多助手协作、尺寸响应、调整大小与折叠规则</span></div></a>
     </div>
     原型中的图标来自 gpui-kit-assets 自带的 Lucide 图标集（ISC 许可）。示例中的主机、地址均为虚构，使用文档保留网段。
   </div>
@@ -244,6 +322,27 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
       <a class="shot" href="exports/${file}.png" title="查看原图"><img src="exports/${file}.png" alt="${no} ${title}" loading="lazy"></a>
       <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/index.html?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
     </figure></div>`).join('');
+
+  // Bot 协作画板（prototype/bot.html 导出）
+  const botBoards = [
+    ['12', '协作会话 · 浅色', '主助手把一句话拆成 5 项任务并声明依赖；数据库助手卡在「等待你决定」，部署助手把镜像安全扫描交接给验证助手。右栏停靠在任务板上时进度条默认收起，调用图左右分层。', '12-bot-group-light', 'scene=group&theme=light'],
+    ['13', '任务详情 · 深色', '点开 #26：右栏切到详情（状态、负责、发起、位置、模型、原生会话 ID、完整动态），协作流里对应的工作卡高亮；进度条展开为每位助手一行。', '13-bot-task-dark', 'scene=task&theme=dark'],
+    ['14', '私聊 · 浅色', '私聊直接派活给 ops-dev，不经过主助手、没有进度条；技能加载失败以「等待你处理」卡片给出重试或不用技能继续。右栏是助手资料和跨会话的历史任务。', '14-bot-dm-light', 'scene=dm&theme=light'],
+    ['19', '新建协作会话 · 深色', '勾选成员（显示各自状态与位置）、选择主助手的运行位置和 CLI，可附第一条消息；创建后直接开始第一轮。', '19-bot-new-dark', 'scene=new&theme=dark']
+  ];
+  const botTiers = [
+    ['15', '本轮完成 · 1280×800', 'L 档。执行过程折叠成一行，只留请求和汇总；成员页展开数据库助手，多跳位置按跳换行。', '15-bot-done-standard-dark', 'scene=done&theme=dark&tab=members', [1280, 800]],
+    ['16', '紧凑 · 1024×720', 'M 档。右栏收成图标栏，「任务板」按钮带等待计数；中等高度下进度条最多 2 行。', '16-bot-compact-light', 'scene=group&theme=light', [1024, 720]],
+    ['17', '窄窗口 · 820×640', 'S 档。左栏收成头像栏，右栏以浮层打开，可拖左边缘调宽，Esc 关闭。', '17-bot-narrow-dark', 'scene=group&theme=dark&right=overlay', [820, 640]],
+    ['18', '极简 · 560×760', 'XS 档。左右栏都隐藏，会话头只留菜单和任务板；输入栏工具收进「+」。', '18-bot-minimal-light', 'scene=group&theme=light', [560, 760]]
+  ];
+  const botCard = ([no, title, desc, file, q, size]) => `
+    <div class="board"><figure>
+      <a class="shot" href="exports/${file}.png" title="查看原图"${size ? ` style="aspect-ratio: ${size[0]} / ${size[1]}"` : ''}><img src="exports/${file}.png" alt="${no} ${title}" loading="lazy"></a>
+      <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/bot.html?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
+    </figure></div>`;
+  $('#bot-list').innerHTML = botBoards.map(botCard).join('');
+  $('#bot-tiers').innerHTML = botTiers.map(botCard).join('');
 
   // 航线状态（与原型相同的结构与样式）
   const stop = (name, cls, note) => `<span class="stop ${cls || ''}"><span class="node"></span>${name}${note || ''}</span>`;

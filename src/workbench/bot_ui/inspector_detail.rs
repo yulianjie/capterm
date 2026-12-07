@@ -1,0 +1,836 @@
+const TASK_DETAIL_TABS: [DetailTab; 4] = [
+    DetailTab::Calls,
+    DetailTab::Reply,
+    DetailTab::Message,
+    DetailTab::Diagnostics,
+];
+
+impl Workbench {
+    fn bot_task_back(&self, p: Palette, cx: &Context<Self>) -> Button {
+        panel_icon(
+            "bot-detail-back",
+            IconName::ChevronLeft,
+            "返回任务列表",
+            15.,
+            26.,
+            p,
+        )
+        .on_click(cx.listener(|view, _, _, cx| view.show_bot_tasks(cx)))
+    }
+
+    fn bot_panel_task_detail(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let state = &self.bot_ui.panel.detail;
+        let record = HistoryRecord {
+            room,
+            kind: HistoryKind::Task(task),
+        };
+        let run = record.run();
+        let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
+        let description = task
+            .question
+            .as_ref()
+            .filter(|question| question.answer.is_none())
+            .map(|question| question.question.clone())
+            .or_else(|| panel_task_report(task))
+            .or_else(|| task.progress.clone())
+            .or_else(|| task.detail.clone());
+        let path = run
+            .filter(|run| !run.target.is_empty() || !run.working_dir.is_empty())
+            .map(|run| panel_location(&run.target, &run.working_dir))
+            .or_else(|| bot.map(|bot| panel_location(&self.bot_host_label(bot), &bot.working_dir)));
+        let model = run
+            .and_then(|run| run.model.as_deref())
+            .or(task.model.as_deref())
+            .or_else(|| {
+                bot.map(|bot| bot.default_model.as_str())
+                    .filter(|model| !model.is_empty())
+            });
+        let cli = bot.map(|bot| bot.cli.label());
+        let model_label = match (cli, model) {
+            (Some(cli), Some(model)) => format!("{cli} · {model}"),
+            (Some(cli), None) => format!("{cli} · 默认模型"),
+            (None, Some(model)) => model.to_owned(),
+            (None, None) => "默认模型".to_owned(),
+        };
+        let timing = if task.status == TaskStatus::Queued {
+            panel_waiting_dependencies(room, task).map_or_else(
+                || "尚未开始".to_owned(),
+                |deps| format!("尚未开始 · {deps}"),
+            )
+        } else {
+            let started = run.map_or(task.created_at, |run| run.started_at);
+            let duration = panel_duration(
+                task.finished_at
+                    .unwrap_or_else(crate::config::sync_time)
+                    .saturating_sub(started),
+            );
+            let label = if task.finished_at.is_some() {
+                "用时"
+            } else {
+                "已用"
+            };
+            format!("{} 开始 · {label} {duration}", panel_timestamp(started))
+        };
+        let (retry_room, retry_task) = (room.id.clone(), task.id.clone());
+        let stop = matches!(task.status, TaskStatus::WaitingUser | TaskStatus::Running);
+        let (stop_room, stop_task, stop_run) =
+            (room.id.clone(), task.id.clone(), task.run_id.clone());
+        let run_id = run.and_then(|run| run.native_session_id());
+        let default_source =
+            model.is_some() && bot.is_some_and(|bot| model == Some(bot.default_model.as_str()));
+        col()
+            .flex_1()
+            .min_h_0()
+            .bg(p.panel)
+            .child(
+                row()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .pl(px(6.))
+                    .pr(px(8.))
+                    .gap(px(5.))
+                    .child(self.bot_task_back(p, cx))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(status_glyph(task.status, 14., p))
+                            .child(panel_mono(format!("#{}", task.seq), 12., p.dim).flex_shrink_0())
+                            .child(
+                                panel_text(task_title(task), 13.5, p.ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
+                            ),
+                    )
+                    .when(stop, |el| {
+                        el.child(
+                            panel_icon(
+                                "bot-detail-stop",
+                                IconName::CircleStop,
+                                "停止任务",
+                                15.,
+                                25.,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    if let Some(run) = stop_run
+                                        .as_deref()
+                                        .filter(|_| task_is_running(view, &stop_room, &stop_task))
+                                    {
+                                        view.cancel_bot_task(run, cx);
+                                    } else if let Err(error) = view
+                                        .cancel_waiting_bot_task(&stop_room, &stop_task, window, cx)
+                                    {
+                                        view.show_bot_ui_error(error, cx);
+                                    }
+                                },
+                            )),
+                        )
+                    })
+                    .when(
+                        matches!(
+                            task.status,
+                            TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
+                        ),
+                        |el| {
+                            el.child(
+                                panel_icon(
+                                    "bot-detail-retry",
+                                    IconName::RotateCcw,
+                                    "重试任务",
+                                    15.,
+                                    25.,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        if let Err(error) = view.retry_bot_task(
+                                            &retry_room,
+                                            &retry_task,
+                                            window,
+                                            cx,
+                                        ) {
+                                            view.show_bot_ui_error(error, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .child(self.bot_task_menu(room, task, p, cx)),
+            )
+            .child(
+                col()
+                    .id("bot-panel-task-meta")
+                    .mt(px(9.))
+                    .mb(px(10.))
+                    .min_h_0()
+                    .max_h(relative(0.54))
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .pt(px(4.))
+                    .pb(px(10.))
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(panel_metadata(
+                        "状态",
+                        col()
+                            .gap(px(5.))
+                            .child(task_status(task.status, p))
+                            .when_some(description, |el, description| {
+                                el.child(panel_text(description, 12., p.dim).line_height(px(18.)))
+                            }),
+                        52.,
+                        p,
+                    ))
+                    .child(panel_metadata(
+                        "负责",
+                        row()
+                            .gap(px(6.))
+                            .child(self.panel_task_avatar(task, 16., p))
+                            .child(panel_text(task.bot_name.clone(), 12., p.ink)),
+                        52.,
+                        p,
+                    ))
+                    .child(panel_metadata(
+                        "发起",
+                        self.bot_task_caller(room, task, p, cx),
+                        52.,
+                        p,
+                    ))
+                    .when_some(path, |el, path| {
+                        el.child(panel_metadata(
+                            "位置",
+                            panel_mono(path, 11.5, p.ink),
+                            52.,
+                            p,
+                        ))
+                    })
+                    .child(panel_metadata(
+                        "模型",
+                        row()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(panel_text(model_label, 12., p.ink))
+                            .when(default_source, |el| el.child(panel_subtle("助手默认", p))),
+                        52.,
+                        p,
+                    ))
+                    .child(panel_metadata(
+                        "时间",
+                        panel_text(timing, 12., p.ink),
+                        52.,
+                        p,
+                    ))
+                    .when_some(run_id.map(str::to_owned), |el, id| {
+                        el.child(panel_metadata("会话", panel_session_id(id, p), 52., p))
+                    }),
+            )
+            .child(detail_tabs(state, &TASK_DETAIL_TABS, p))
+            .child(self.bot_task_detail_body(state, record, p))
+            .child(self.bot_task_detail_footer(room, task, p, cx))
+    }
+
+    fn bot_task_caller(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        match &task.caller {
+            TaskCaller::User => row()
+                .gap(px(6.))
+                .child(panel_user_avatar(16., p))
+                .child(panel_text("你", 12., p.ink)),
+            TaskCaller::Coordinator => row()
+                .gap(px(6.))
+                .child(super::navigation::coordinator_avatar(16., p))
+                .child(panel_text("主助手", 12., p.ink)),
+            TaskCaller::Assistant {
+                task_id,
+                bot_id,
+                bot_name,
+                ..
+            } => {
+                let room_id = room.id.clone();
+                let parent_bot = bot_id.clone();
+                row()
+                    .gap(px(5.))
+                    .flex_wrap()
+                    .child(bot_avatar(
+                        bot_name,
+                        self.bot_store
+                            .bots
+                            .iter()
+                            .find(|bot| bot.id == *bot_id)
+                            .and_then(|bot| avatar_color(&bot.color)),
+                        16.,
+                        p,
+                    ))
+                    .child(panel_text(bot_name.clone(), 12., p.ink))
+                    .when_some(room.task(task_id), |el, parent| {
+                        let id = parent.id.clone();
+                        el.child(panel_subtle("转派自", p)).child(
+                            row()
+                                .id("bot-detail-parent")
+                                .h(px(18.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(p.hover)
+                                .cursor_pointer()
+                                .child(panel_mono(format!("#{}", parent.seq), 11.5, p.muted))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_bot_inspector(
+                                        &parent_bot,
+                                        Some(&room_id),
+                                        Some(&id),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+            }
+        }
+    }
+
+    fn bot_task_detail_body(
+        &self,
+        state: &Rc<InspectorState>,
+        record: HistoryRecord<'_>,
+        p: Palette,
+    ) -> Div {
+        let tab = state.tab.get();
+        let body = col()
+            .id(format!("bot-task-detail-{tab:?}-{}", record.id()))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(px(6.))
+            .bg(p.base);
+        let body = match tab {
+            DetailTab::Calls => body.children(task_timeline(record).into_iter().map(|entry| {
+                row()
+                    .min_h(px(25.))
+                    .pl(px(12.))
+                    .pr(px(14.))
+                    .gap(px(8.))
+                    .items_start()
+                    .py(px(3.))
+                    .child(
+                        panel_mono(
+                            entry.at.map_or_else(|| "—".to_owned(), panel_timestamp),
+                            11.,
+                            p.dim,
+                        )
+                        .w(px(58.))
+                        .flex_shrink_0(),
+                    )
+                    .child(div().mt(px(2.)).child(icon(
+                        entry.glyph,
+                        13.,
+                        if entry.running { p.accent } else { p.dim },
+                    )))
+                    .child(
+                        if entry.command {
+                            panel_mono(entry.text, 11.5, p.ink)
+                        } else {
+                            panel_text(entry.text, 12., p.muted)
+                        }
+                        .line_height(px(17.))
+                        .min_w_0()
+                        .flex_1(),
+                    )
+                    .when_some(entry.duration, |el, seconds| {
+                        let duration = if entry.running && entry.command {
+                            panel_duration(seconds as u64)
+                        } else if seconds < 1. {
+                            format!("{seconds:.1} 秒")
+                        } else if seconds < 60. {
+                            format!("{seconds:.0} 秒")
+                        } else {
+                            panel_duration(seconds as u64)
+                        };
+                        el.child(panel_text(duration, 11., p.dim).flex_shrink_0())
+                    })
+            })),
+            DetailTab::Message => {
+                let text = record.request().to_owned();
+                body.child(
+                    col()
+                        .px(px(14.))
+                        .py(px(4.))
+                        .gap(px(8.))
+                        .child(panel_mono(text.clone(), 12., p.ink).line_height(px(19.)))
+                        .when_some(
+                            record.run().and_then(|run| run.board_snapshot_size),
+                            |el, size| {
+                                el.child(panel_subtle(
+                                    format!(
+                                        "随任务发送的任务板快照：{} 项 · {:.1} KiB",
+                                        size.tasks,
+                                        size.bytes as f32 / 1024.
+                                    ),
+                                    p,
+                                ))
+                            },
+                        ),
+                )
+                .child(
+                    row().px(px(10.)).justify_end().child(
+                        panel_icon(
+                            "copy-bot-request",
+                            IconName::Copy,
+                            "复制请求原文",
+                            14.,
+                            24.,
+                            p,
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                        }),
+                    ),
+                )
+            }
+            DetailTab::Reply => {
+                let output = record.run().map_or("", |run| run.output.as_str());
+                let text = SharedString::from(output);
+                if output.is_empty() {
+                    body.child(panel_empty("暂无回复。", p))
+                } else {
+                    body.child(
+                        div()
+                            .px(px(14.))
+                            .py(px(4.))
+                            .child(markdown::render("bot-inspector-markdown", text.clone())),
+                    )
+                    .child(
+                        row().px(px(10.)).justify_end().child(
+                            panel_icon(
+                                "copy-bot-reply",
+                                IconName::Copy,
+                                "复制回复原文",
+                                14.,
+                                24.,
+                                p,
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
+                            }),
+                        ),
+                    )
+                }
+            }
+            DetailTab::Diagnostics => body.child(panel_log(
+                state,
+                record.run().map_or("", |run| run.diagnostics.as_str()),
+                p,
+            )),
+        };
+        col().flex_1().min_h_0().child(body)
+    }
+
+    fn bot_task_detail_footer(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let copy_id = task.id.clone();
+        let (take_room, take_id) = (room.id.clone(), task.id.clone());
+        let (dir_room, dir_id) = (room.id.clone(), task.id.clone());
+        row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(8.))
+            .flex_wrap()
+            .border_t_1()
+            .border_color(p.line)
+            .child(
+                panel_action(
+                    "bot-detail-takeover",
+                    IconName::SquareTerminal,
+                    "在终端中接管",
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Err(error) = view.takeover_bot_task(&take_room, &take_id, window, cx) {
+                        view.show_bot_ui_error(error, cx);
+                    }
+                })),
+            )
+            .child(
+                panel_action(
+                    "bot-detail-directory",
+                    IconName::FolderOpen,
+                    "打开目录",
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Err(error) = view.open_bot_task_directory(&dir_room, &dir_id, window, cx)
+                    {
+                        view.show_bot_ui_error(error, cx);
+                    }
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                panel_icon(
+                    "bot-detail-copy-id",
+                    IconName::Copy,
+                    "复制任务 ID",
+                    15.,
+                    25.,
+                    p,
+                )
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
+                }),
+            )
+    }
+
+    fn bot_panel_legacy_detail(
+        &self,
+        room: &BotConversation,
+        run: &BotRun,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let state = &self.bot_ui.panel.detail;
+        col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                row()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .pl(px(6.))
+                    .pr(px(8.))
+                    .gap(px(6.))
+                    .child(self.bot_task_back(p, cx))
+                    .child(status_glyph(run.status.into(), 14., p))
+                    .child(
+                        panel_text(preview(&run.prompt, 100), 13.5, p.ink)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                col()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .gap(px(5.))
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(panel_metadata(
+                        "负责",
+                        panel_text(run.bot_name.clone(), 12., p.ink),
+                        52.,
+                        p,
+                    ))
+                    .child(panel_metadata(
+                        "位置",
+                        panel_mono(panel_location(&run.target, &run.working_dir), 11.5, p.ink),
+                        52.,
+                        p,
+                    ))
+                    .when_some(run.native_session_id().map(str::to_owned), |el, id| {
+                        el.child(panel_metadata("会话", panel_session_id(id, p), 52., p))
+                    }),
+            )
+            .child(detail_tabs(state, &TASK_DETAIL_TABS, p))
+            .child(self.bot_task_detail_body(
+                state,
+                HistoryRecord {
+                    room,
+                    kind: HistoryKind::Legacy(run),
+                },
+                p,
+            ))
+    }
+}
+
+fn task_is_running(view: &Workbench, room: &str, id: &str) -> bool {
+    view.bot_store
+        .conversations
+        .iter()
+        .find(|current| current.id == room)
+        .and_then(|room| room.task(id))
+        .is_some_and(|task| task.status == TaskStatus::Running)
+}
+
+fn panel_location(host: &str, path: &str) -> String {
+    match (host.is_empty(), path.is_empty()) {
+        (false, false) => format!("{host}:{path}"),
+        (false, true) => host.to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+fn panel_timestamp(timestamp: u64) -> String {
+    chrono::DateTime::from_timestamp(timestamp as i64, 0).map_or_else(
+        || "—".to_owned(),
+        |time| {
+            time.with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        },
+    )
+}
+
+fn panel_session_id(id: String, p: Palette) -> Div {
+    let displayed = if id.chars().count() > 20 {
+        let head = id.chars().take(13).collect::<String>();
+        let tail = id.chars().skip(id.chars().count() - 5).collect::<String>();
+        format!("{head}…{tail}")
+    } else {
+        id.clone()
+    };
+    row()
+        .gap(px(4.))
+        .child(panel_mono(displayed, 11.5, p.ink))
+        .child(
+            panel_icon(
+                "bot-copy-native-session",
+                IconName::Copy,
+                "复制原生会话 ID",
+                13.,
+                19.,
+                p,
+            )
+            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))),
+        )
+}
+
+fn panel_empty(message: &'static str, p: Palette) -> Div {
+    panel_subtle(message, p)
+        .text_center()
+        .w_full()
+        .px(px(14.))
+        .py(px(22.))
+}
+
+fn panel_log(state: &Rc<InspectorState>, text: &str, p: Palette) -> Div {
+    if text.is_empty() {
+        return panel_empty("暂无 CLI 日志。", p);
+    }
+    let pages = text.len().div_ceil(DETAIL_PAGE);
+    let page = state.text_page.get().min(pages - 1);
+    let start = text.floor_char_boundary(page * DETAIL_PAGE);
+    let end = text.floor_char_boundary(((page + 1) * DETAIL_PAGE).min(text.len()));
+    let shown = text[start..end].to_owned();
+    let set_page = |older| {
+        let state = state.clone();
+        move |_: &ClickEvent, window: &mut Window, _: &mut App| {
+            state.text_page.set(step_page(page, older, pages));
+            window.refresh();
+        }
+    };
+    col()
+        .child(
+            panel_mono(shown.clone(), 11.5, p.muted)
+                .line_height(px(18.))
+                .px(px(14.)),
+        )
+        .child(
+            row()
+                .justify_end()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(4.))
+                .when(pages > 1, |el| {
+                    el.child(pager(
+                        "bot-cli-log",
+                        page,
+                        pages,
+                        p,
+                        set_page(false),
+                        set_page(true),
+                    ))
+                })
+                .child(
+                    panel_icon("copy-bot-log-page", IconName::Copy, "复制本页", 14., 24., p)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(shown.clone()))
+                        }),
+                ),
+        )
+}
+
+struct TimelineEntry {
+    at: Option<u64>,
+    glyph: IconName,
+    text: String,
+    command: bool,
+    running: bool,
+    duration: Option<f64>,
+}
+
+impl TimelineEntry {
+    fn new(at: Option<u64>, glyph: IconName, text: String) -> Self {
+        Self {
+            at,
+            glyph,
+            text,
+            command: false,
+            running: false,
+            duration: None,
+        }
+    }
+}
+
+fn task_timeline(record: HistoryRecord<'_>) -> Vec<TimelineEntry> {
+    let runs = record.room.runs.iter().filter(|run| match record.kind {
+        HistoryKind::Task(task) => run.task_id.as_deref() == Some(task.id.as_str()),
+        HistoryKind::Legacy(legacy) => run.id == legacy.id,
+    });
+    let observed = runs.clone().flat_map(|run| &run.activity);
+    let mut entries = Vec::new();
+    if let HistoryKind::Task(task) = record.kind {
+        let has_handoff = observed
+            .clone()
+            .any(|event| activity_kind(event.kind, &event.text) == ActivityKind::Handoff);
+        if !has_handoff {
+            entries.push(TimelineEntry::new(
+                Some(task.created_at),
+                IconName::ArrowRightLeft,
+                format!("收到任务 · {}", caller_name(&task.caller)),
+            ));
+            if let Some(handoff) = &task.handoff {
+                for (label, value) in [
+                    ("交接产出", &handoff.outputs),
+                    ("交接证据", &handoff.evidence),
+                    ("待办", &handoff.open_items),
+                ] {
+                    if let Some(value) = value {
+                        entries.push(TimelineEntry::new(
+                            Some(task.created_at),
+                            IconName::ArrowRightLeft,
+                            format!("{label} · {value}"),
+                        ));
+                    }
+                }
+            }
+        }
+        if !observed
+            .clone()
+            .any(|event| activity_kind(event.kind, &event.text) == ActivityKind::Report)
+        {
+            if let Some(report) = panel_task_report(task) {
+                entries.push(TimelineEntry::new(
+                    task.finished_at,
+                    IconName::MessageSquare,
+                    report,
+                ));
+            }
+        }
+        if let Some(finished) = task.finished_at {
+            entries.push(TimelineEntry::new(
+                Some(finished),
+                IconName::Info,
+                format!("任务{}", task.status.label()),
+            ));
+        }
+    }
+    for run in runs {
+        if !run.target.is_empty()
+            && !run
+                .activity
+                .iter()
+                .any(|event| event.text.starts_with("启动") || event.text.starts_with("连接"))
+        {
+            entries.push(TimelineEntry::new(
+                Some(run.started_at),
+                IconName::Info,
+                format!("启动 CLI · {}", run.target),
+            ));
+        }
+        for event in &run.activity {
+            let kind = activity_kind(event.kind, &event.text);
+            let running = event.running == Some(true) && run.status == BotRunStatus::Running;
+            let glyph = if running {
+                IconName::LoaderCircle
+            } else {
+                match kind {
+                    ActivityKind::Note => IconName::Info,
+                    ActivityKind::Command => IconName::Terminal,
+                    ActivityKind::File => IconName::FilePenLine,
+                    ActivityKind::Tool => IconName::Wrench,
+                    ActivityKind::Report => IconName::MessageSquare,
+                    ActivityKind::Handoff => IconName::ArrowRightLeft,
+                }
+            };
+            let command = kind == ActivityKind::Command;
+            let text = if command {
+                event
+                    .text
+                    .trim_start_matches("命令：")
+                    .trim_start_matches("$ ")
+                    .to_owned()
+            } else {
+                event.text.clone()
+            };
+            entries.push(TimelineEntry {
+                at: Some(event.at),
+                glyph,
+                text,
+                command,
+                running,
+                duration: event
+                    .duration_seconds
+                    .filter(|duration| duration.is_finite() && *duration > 0.)
+                    .or_else(|| {
+                        (running && command)
+                            .then(|| crate::config::sync_time().saturating_sub(event.at) as f64)
+                    }),
+            });
+        }
+    }
+    entries.sort_by_key(|entry| entry.at.unwrap_or(u64::MAX));
+    entries
+}
+
+fn activity_kind(kind: ActivityKind, text: &str) -> ActivityKind {
+    if kind != ActivityKind::Note {
+        return kind;
+    }
+    if text.starts_with("命令：") || text.starts_with("$ ") {
+        ActivityKind::Command
+    } else if text.starts_with("文件：") {
+        ActivityKind::File
+    } else if text.starts_with("助手报告") {
+        ActivityKind::Report
+    } else if text.starts_with("收到交接") || text.starts_with("交接") {
+        ActivityKind::Handoff
+    } else if text.starts_with("工具：") {
+        ActivityKind::Tool
+    } else {
+        ActivityKind::Note
+    }
+}
+
+fn panel_task_report(task: &BoardTask) -> Option<String> {
+    let reported = task.reported_status?;
+    if let Some(progress) = task.progress.as_deref() {
+        if progress.starts_with("助手报告") {
+            return Some(progress.to_owned());
+        }
+        return Some(format!("助手报告：{} · {progress}", reported.label()));
+    }
+    Some(format!("助手报告：{}", reported.label()))
+}
