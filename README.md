@@ -44,10 +44,13 @@ macOS 包使用临时签名，未经过 Apple 公证。首次打开时，系统�
 1. 按 `Ctrl+Shift+P` 打开命令面板。SSH 输入 `user@host[:port]`，Telnet 输入 `telnet://host[:port]`，VNC 输入 `vnc://host[:port]`，RDP 输入 `rdp://host[:port]`。VNC 默认端口为 5900，RDP 默认端口为 3389。也可以从右侧「新建会话」保存连接。「设置 → SSH 与会话 → 单击打开方式」控制已保存的标签页会话如何打开。
 2. 首次连接 SSH 时，核对主机密钥指纹，再选择仅本次信任或保存到 CapTerm 的独立 `known_hosts`。替换已保存的密钥需要输入对应主机名。
 3. 连接后在终端运行命令，或从左侧 SFTP 面板打开远程文本。SSH 断开后，在终端按 `Enter` 即可在当前标签重连，也可以点击重连提示。按 `Ctrl+Shift+F` 搜索终端输出，按 `Ctrl+Shift+Enter` 切换专注模式。
+4. 从本地或 SFTP 文件面板打开 `.md` 或 `.markdown` 文件，点击编辑器工具栏的「Markdown 预览」即可查看排版，包括尚未保存的修改。大文件预览显示前 1 MiB。点击「返回源码」继续编辑。
 
 密码用于目标主机认证，跳板使用私钥或 SSH Agent。加密私钥可先加载到本机 SSH Agent。
 
 ### 与本地助手和远程助手协作
+
+Bot 对话会直接排版消息中的 Markdown，包括标题、列表、表格和代码块。点击回复旁的复制按钮可以取得原始 Markdown。对话和文件预览都用占位图标显示图片，点击网页链接会在浏览器中打开。
 
 主会话标题栏的「主对话 CLI」可以选择运行环境和 CLI。默认按顺序自动查找，也可以固定使用 Codex、Claude Code、OpenCode、Pi 或 DeepSeek Harness。选择保存在当前会话中，并作为新会话的初始设置。「所选 CLI 的程序路径」可用于指定 PATH 以外的安装。
 

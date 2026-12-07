@@ -6,6 +6,7 @@ mod bots;
 mod commands;
 mod dialogs;
 mod files;
+mod markdown;
 mod monitor;
 mod sender;
 mod sessions;

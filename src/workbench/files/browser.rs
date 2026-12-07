@@ -125,7 +125,7 @@ pub(super) fn file_icon(entry: &RemoteEntry) -> IconName {
     let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
     match extension {
         "zip" | "gz" | "tgz" | "xz" | "tar" | "7z" => IconName::FileArchive,
-        "txt" | "log" | "md" => IconName::FileText,
+        "txt" | "log" | "md" | "markdown" | "mdown" | "mkd" => IconName::FileText,
         "yaml" | "yml" | "toml" | "json" | "conf" | "sh" | "py" | "rs" | "js" => IconName::FileCode,
         _ if matches!(name.as_str(), "makefile" | "dockerfile") => IconName::FileCode,
         _ if name == "version" => IconName::FileText,

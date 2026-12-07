@@ -1,4 +1,5 @@
 mod log;
+mod preview;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
@@ -12,6 +13,7 @@ use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::*;
 use similar::TextDiff;
 
+use self::preview::MarkdownPreview;
 use super::browser::{byte_size, file_icon, file_time, short_time, small_icon};
 use super::*;
 use crate::file_text::{FOLLOW_BYTES, FOLLOW_LINES, normalize_line_endings as normalize};
@@ -23,6 +25,7 @@ use crate::workbench::ui::{
 const FULL_EDITOR_BYTES: usize = 256 * 1024;
 const LONG_LINE_BYTES: usize = 128 * 1024;
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
+const MARKDOWN_LANGUAGE: &str = "markdown";
 
 struct FileTabDrag(u64);
 
@@ -44,6 +47,7 @@ pub(in crate::workbench) struct FileEditor {
     conflict: Option<EditorConflict>,
     error: Option<String>,
     diff: Option<Entity<DiffState>>,
+    markdown_preview: Option<MarkdownPreview>,
     gutter: GutterDecorationCollection,
     follow: Option<LogFollow>,
     _change: Subscription,
@@ -74,18 +78,30 @@ impl FileEditor {
             .map_or(&self.state, |follow| &follow.state)
     }
 
+    fn focus_content(&self, window: &mut Window, cx: &mut App) {
+        if let Some(diff) = &self.diff {
+            diff.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(preview) = &self.markdown_preview {
+            preview.focus(window, cx);
+        } else {
+            self.visible_state()
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
     fn replace_original(&mut self, mut current: FileText, window: &mut Window, cx: &mut App) {
         self.endings = line_endings(&current.text);
         let large = current.text.len() > FULL_EDITOR_BYTES;
         let text = normalize(&current.text);
         let wrap = wrap_editor_text(&text, large);
         let language = editor_highlighter(self.language.1, large);
-        self.baseline = self.state.update(cx, |state, cx| {
+        let (baseline, changed) = self.state.update(cx, |state, cx| {
             if large != self.large {
                 state.set_highlighter(language, cx);
                 state.set_folding(!large, window, cx);
             }
-            if state.text() != text.as_ref() {
+            let changed = state.text() != text.as_ref();
+            if changed {
                 let scroll = state.scroll_offset();
                 let cursor = state.cursor_position();
                 let focused = state.focus_handle(cx).is_focused(window);
@@ -96,8 +112,12 @@ impl FileEditor {
                 state.set_scroll_offset(scroll, cx);
             }
             state.set_soft_wrap(wrap, window, cx);
-            state.text().clone()
+            (state.text().clone(), changed)
         });
+        if changed && let Some(preview) = &mut self.markdown_preview {
+            preview.update(&baseline, cx);
+        }
+        self.baseline = baseline;
         if current.readonly {
             current.text = String::new();
         }
@@ -107,9 +127,17 @@ impl FileEditor {
         self.large = large;
         self.dirty = false;
         self.conflict = None;
-        self.diff = None;
+        self.dismiss_file_diff(window, cx);
         self.error = None;
         self.gutter.clear(cx);
+    }
+
+    fn dismiss_file_diff(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(diff) = self.diff.take()
+            && diff.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.focus_content(window, cx);
+        }
     }
 }
 
@@ -148,9 +176,7 @@ impl Workbench {
         self.active = self.tab(editor.terminal).map(|tab| tab.id);
         self.set_monitored_tab(self.active);
         if !self.bot_mode {
-            editor
-                .visible_state()
-                .update(cx, |state, cx| state.focus(window, cx));
+            editor.focus_content(window, cx);
         }
         cx.notify();
     }
@@ -215,6 +241,10 @@ impl Workbench {
             } else {
                 Vec::new()
             };
+            if let Some(preview) = &mut editor.markdown_preview {
+                let value = value.clone();
+                preview.update(&value, cx);
+            }
             editor.gutter.set(decorations, cx);
             cx.notify();
         });
@@ -247,6 +277,7 @@ impl Workbench {
             conflict: None,
             error: None,
             diff: None,
+            markdown_preview: None,
             gutter,
             follow: None,
             _change: change,
@@ -382,7 +413,7 @@ impl Workbench {
         id: u64,
         edited: Rope,
         result: Result<SaveTextResult, String>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(editor) = self.file_editors.iter_mut().find(|editor| editor.id == id) else {
@@ -398,7 +429,7 @@ impl Workbench {
                 editor.baseline = edited;
                 editor.dirty = editor.state.read(cx).text() != &editor.baseline;
                 editor.conflict = None;
-                editor.diff = None;
+                editor.dismiss_file_diff(window, cx);
                 let path = editor.entry.path.clone();
                 let terminal = editor.terminal;
                 let parent = file_parent(&path, editor.local);
@@ -408,7 +439,7 @@ impl Workbench {
             }
             Ok(SaveTextResult::Conflict(current)) => {
                 editor.conflict = Some(EditorConflict { current });
-                editor.diff = None;
+                editor.dismiss_file_diff(window, cx);
             }
             Err(error) => {
                 let target = if editor.local { "本地" } else { "远端" };
@@ -426,7 +457,7 @@ impl Workbench {
             return;
         };
         editor.replace_original(current, window, cx);
-        editor.state.update(cx, |state, cx| state.focus(window, cx));
+        editor.focus_content(window, cx);
         cx.notify();
     }
 
@@ -528,6 +559,7 @@ impl Workbench {
         if editor.activity.is_some() || editor.dirty || editor.conflict.is_some() {
             return;
         }
+        editor.markdown_preview = None;
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(log::LANGUAGE)
@@ -623,11 +655,29 @@ impl Workbench {
         }
     }
 
-    fn toggle_file_diff(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn toggle_markdown_preview(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.file_editors.iter_mut().find(|editor| editor.id == id) else {
+            return;
+        };
+        if editor.language.1 != MARKDOWN_LANGUAGE
+            || editor.follow.is_some()
+            || editor.diff.is_some()
+        {
+            return;
+        }
+        if editor.markdown_preview.take().is_none() {
+            editor.markdown_preview = Some(MarkdownPreview::new(&editor.state, cx));
+        }
+        editor.focus_content(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_file_diff(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.file_editors.iter_mut().find(|editor| editor.id == id) else {
             return;
         };
         if editor.diff.take().is_some() {
+            editor.focus_content(window, cx);
             cx.notify();
             return;
         }
@@ -648,7 +698,9 @@ impl Workbench {
             .header(if editor.local { "a/disk" } else { "a/remote" }, "b/editor")
             .to_string();
         let files = DiffFile::parse(&patch).unwrap_or_default();
+        editor.markdown_preview = None;
         editor.diff = Some(cx.new(|cx| DiffState::new(files, cx)));
+        editor.focus_content(window, cx);
         cx.notify();
     }
 
@@ -660,6 +712,8 @@ impl Workbench {
         Some((
             if editor.follow.is_some() {
                 "日志跟随".into()
+            } else if editor.markdown_preview.is_some() {
+                "预览".into()
             } else {
                 format!("行 {}，列 {}", editor.cursor.0 + 1, editor.cursor.1 + 1)
             },
@@ -780,14 +834,26 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let editor = self.active_editor()?;
+        let connected = self
+            .tab(editor.terminal)
+            .is_some_and(|tab| tab.connection.is_some());
+        let toolbar = self.file_editor_toolbar(editor, &mono, connected, palette, cx);
+        Some(self.file_editor_panel(editor, toolbar, mono, connected, palette, cx))
+    }
+
+    fn file_editor_toolbar(
+        &self,
+        editor: &FileEditor,
+        mono: &SharedString,
+        connected: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let id = editor.id;
         let terminal = editor.terminal;
         let local = editor.local;
-        let entry = editor.entry.clone();
+        let entry = &editor.entry;
         let download = entry.clone();
-        let connected = self
-            .tab(terminal)
-            .is_some_and(|tab| tab.connection.is_some());
         let readonly = editor.original.readonly;
         let following = editor.follow.is_some();
         let refreshing = editor.activity == Some(EditorActivity::Refreshing);
@@ -862,14 +928,43 @@ impl Workbench {
                 || editor.conflict.is_some(),
         )
         .on_click(cx.listener(move |this, _, _, cx| this.save_file_editor(id, false, cx)));
-        let toolbar = row()
+        let preview =
+            (editor.language.1 == MARKDOWN_LANGUAGE).then(|| {
+                let previewing = editor.markdown_preview.is_some();
+                button(
+                    ("editor-markdown-preview", id),
+                    if previewing {
+                        "返回源码"
+                    } else {
+                        "Markdown 预览"
+                    },
+                    palette,
+                )
+                .h(px(24.))
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .icon(small_icon(
+                    if previewing {
+                        IconName::FileCode
+                    } else {
+                        IconName::Eye
+                    },
+                    palette.muted,
+                ))
+                .disabled(following || editor.diff.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_markdown_preview(id, window, cx)
+                }))
+                .into_any_element()
+            });
+        row()
             .h(px(34.))
             .flex_shrink_0()
             .px(px(10.))
             .gap(px(8.))
             .border_b_1()
             .border_color(palette.line)
-            .child(small_icon(file_icon(&entry), palette.muted))
+            .child(small_icon(file_icon(entry), palette.muted))
             .child(
                 row()
                     .flex_1()
@@ -930,10 +1025,29 @@ impl Workbench {
                     .child("空格：2"),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(palette.line))
+            .children(preview)
             .child(refresh)
             .child(follow)
             .when(!local, |toolbar| toolbar.child(download_button))
-            .child(save);
+            .child(save)
+            .into_any_element()
+    }
+
+    fn file_editor_panel(
+        &self,
+        editor: &FileEditor,
+        toolbar: AnyElement,
+        mono: SharedString,
+        connected: bool,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = editor.id;
+        let terminal = editor.terminal;
+        let local = editor.local;
+        let readonly = editor.original.readonly;
+        let refreshing = editor.activity == Some(EditorActivity::Refreshing);
+        let following = editor.follow.is_some();
         let panel = col()
             .flex_1()
             .size_full()
@@ -1012,7 +1126,9 @@ impl Workbench {
             .text_size(ui_text(12.))
             .font_weight(FontWeight::MEDIUM)
             .disabled(conflict.current.is_none())
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_file_diff(id, cx)));
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.toggle_file_diff(id, window, cx)),
+            );
             let reload = button(("editor-reload", id), "重新加载", palette)
                 .h(px(24.))
                 .text_size(ui_text(12.))
@@ -1063,6 +1179,7 @@ impl Workbench {
                     .child(overwrite),
             )
         } else if readonly {
+            let entry = editor.entry.clone();
             panel.child(
                 row()
                     .min_h(px(37.))
@@ -1120,6 +1237,10 @@ impl Workbench {
                 .line_number(true)
                 .size_full()
                 .into_any_element()
+        } else if let Some(preview) = &editor.markdown_preview {
+            preview
+                .render(id, &editor.entry.name, palette)
+                .into_any_element()
         } else {
             Editor::new(editor.visible_state())
                 .h(relative(1.))
@@ -1137,11 +1258,9 @@ impl Workbench {
                 })
                 .into_any_element()
         };
-        Some(
-            panel
-                .child(div().flex_1().min_h_0().overflow_hidden().child(content))
-                .into_any_element(),
-        )
+        panel
+            .child(div().flex_1().min_h_0().overflow_hidden().child(content))
+            .into_any_element()
     }
 }
 
@@ -1218,7 +1337,7 @@ fn editor_language(name: &str) -> (&'static str, &'static str) {
         Some("js") => ("JavaScript", "javascript"),
         Some("ts") => ("TypeScript", "typescript"),
         Some("sh" | "bash") => ("Shell", "bash"),
-        Some("md") => ("Markdown", "markdown"),
+        Some("md" | "markdown" | "mdown" | "mkd") => ("Markdown", MARKDOWN_LANGUAGE),
         Some("xml") => ("XML", "xml"),
         Some("html") => ("HTML", "html"),
         Some("css") => ("CSS", "css"),
@@ -1231,7 +1350,7 @@ fn editor_language(name: &str) -> (&'static str, &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{editor_highlighter, editor_language, log};
+    use super::{MARKDOWN_LANGUAGE, editor_highlighter, editor_language, log};
 
     #[test]
     fn log_files_keep_highlighting_at_large_sizes() {
@@ -1258,6 +1377,18 @@ mod tests {
             "setup.sh",
         ] {
             assert_eq!(editor_language(name), ("Shell", "bash"));
+        }
+    }
+
+    #[test]
+    fn markdown_file_extensions_enable_preview_case_insensitively() {
+        for name in ["README.md", "guide.MARKDOWN", "guide.mdown", "guide.mkd"] {
+            let language = editor_language(name);
+            assert_eq!(language, ("Markdown", MARKDOWN_LANGUAGE));
+            assert_eq!(editor_highlighter(language.1, true), "text");
+        }
+        for name in ["README", "guide.md.bak", "guide.txt"] {
+            assert_ne!(editor_language(name).1, MARKDOWN_LANGUAGE);
         }
     }
 }

@@ -558,8 +558,9 @@ impl Workbench {
                                 &[DetailTab::Message, DetailTab::Calls, DetailTab::Reply],
                                 p,
                             ))
-                            .child(detail_text(
+                            .child(detail_content(
                                 &state,
+                                &format!("turn-{}", turn.id),
                                 text,
                                 (window.viewport_size().height * 0.55).max(px(116.)),
                                 p,
@@ -1053,8 +1054,9 @@ fn render_history(
                 ],
                 p,
             ))
-            .child(detail_text(
+            .child(detail_content(
                 state,
+                &format!("task-{}", record.id()),
                 &text,
                 if compact {
                     (height - px(185.)).max(px(90.))
@@ -1133,6 +1135,56 @@ fn detail_tabs(state: &Rc<InspectorState>, tabs: &[DetailTab], p: Palette) -> Di
         }))
 }
 
+fn detail_viewport(id: impl Into<ElementId>, max_height: Pixels, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .max_h(max_height)
+        .overflow_y_scroll()
+        .bg(p.base)
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(5.))
+        .p(px(8.))
+}
+
+fn detail_content(
+    state: &Rc<InspectorState>,
+    id: &str,
+    text: &str,
+    max_height: Pixels,
+    p: Palette,
+) -> Div {
+    let kind = match state.tab.get() {
+        DetailTab::Message => "prompt",
+        DetailTab::Reply => "reply",
+        DetailTab::Calls | DetailTab::Diagnostics => {
+            return detail_text(state, text, max_height, p);
+        }
+    };
+    let source = SharedString::from(text);
+    col()
+        .gap(px(4.))
+        .min_h_0()
+        .child(
+            detail_viewport(format!("bot-inspector-{id}-{kind}"), max_height, p).child(
+                if source.is_empty() {
+                    muted("暂无内容。", p).into_any_element()
+                } else {
+                    markdown::render("bot-inspector-markdown", source.clone()).into_any_element()
+                },
+            ),
+        )
+        .when(!source.is_empty(), |el| {
+            el.child(row().justify_end().child(
+                icon_tool("copy-bot-markdown", IconName::Copy, "复制原文", p).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
+                    },
+                ),
+            ))
+        })
+}
+
 fn detail_text(state: &Rc<InspectorState>, text: &str, max_height: Pixels, p: Palette) -> Div {
     let pages = text.len().div_ceil(DETAIL_PAGE).max(1);
     let page = state.text_page.get().min(pages - 1);
@@ -1151,20 +1203,13 @@ fn detail_text(state: &Rc<InspectorState>, text: &str, max_height: Pixels, p: Pa
         .gap(px(4.))
         .min_h_0()
         .child(
-            div()
-                .id(("bot-inspector-text", page))
-                .max_h(max_height)
-                .overflow_y_scroll()
-                .bg(p.base)
-                .border_1()
-                .border_color(p.line)
-                .rounded(px(5.))
-                .p(px(8.))
-                .child(if page_text.is_empty() {
+            detail_viewport(("bot-inspector-text", page), max_height, p).child(
+                if page_text.is_empty() {
                     muted("暂无内容。", p)
                 } else {
                     message_text(page_text, p.ink)
-                }),
+                },
+            ),
         )
         .when(!copy.is_empty(), |el| {
             el.child(

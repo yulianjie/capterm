@@ -44,10 +44,13 @@ The macOS app uses an ad hoc signature and has no Apple notarization. On first l
 1. Press `Ctrl+Shift+P` to open the command palette. Enter `user@host[:port]` for SSH, `telnet://host[:port]` for Telnet, `vnc://host[:port]` for VNC, or `rdp://host[:port]` for RDP. VNC defaults to port 5900, and RDP defaults to port 3389. Use New Session on the right to save a connection. In Settings → SSH & Sessions, choose how a click opens a saved session that runs in a CapTerm tab.
 2. On the first SSH connection, verify the host key fingerprint and choose whether to trust it for this connection or save it in CapTerm's own `known_hosts` file. To replace a saved key, enter the corresponding hostname.
 3. Run commands in the terminal or open a remote text file from the SFTP pane on the left. After SSH disconnects, press `Enter` in the terminal or click the reconnect prompt to reconnect in the current tab. Press `Ctrl+Shift+F` to search terminal output and `Ctrl+Shift+Enter` to toggle focus mode.
+4. Open a `.md` or `.markdown` file from the local or SFTP file pane and click **Markdown 预览** in the editor toolbar. The preview includes unsaved edits and shows up to the first 1 MiB. Click **返回源码** to resume editing.
 
 Password authentication is available for the target host. Jump hosts use a private key or SSH agent. Load encrypted private keys into your local SSH agent.
 
 ### Work with local and remote assistants
+
+Bot conversations render Markdown headings, lists, tables and code blocks. Use the copy button beside a reply to copy its Markdown source. Both chat and file previews show placeholders for images and open web links in your browser when clicked.
 
 Use **主对话 CLI** in the conversation header to choose the coordinator environment and CLI. Keep automatic discovery or pin Codex, Claude Code, OpenCode, Pi or DeepSeek Harness. Each conversation remembers its choice, and new conversations inherit the last selection. You can specify an executable outside the environment’s PATH.
 

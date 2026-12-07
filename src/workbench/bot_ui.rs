@@ -20,6 +20,7 @@ use crate::bot::conversation::{MainTurn, mention, parse_message};
 use crate::bot::{BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus, CoordinatorChoice};
 
 use super::Workbench;
+use super::markdown;
 use super::ui::{
     Palette, button, col, icon, icon_tool, input, menu_action, primary, row, target, ui_text,
 };
@@ -27,7 +28,7 @@ use inspector::{InsightState, preview};
 
 const ROSTER_BREAKPOINT: Pixels = px(1040.);
 const TRANSCRIPT_PAGE: usize = 14;
-const PREVIEW_BYTES: usize = 1800;
+const LONG_MESSAGE_BYTES: usize = 16 * 1024;
 
 pub(super) struct BotWorkspaceUi {
     active: Option<String>,
@@ -37,9 +38,10 @@ pub(super) struct BotWorkspaceUi {
     drafts: HashMap<String, BotDraft>,
     insights: HashMap<String, InsightState>,
     history_page: usize,
+    message_expansion: HashMap<String, bool>,
     roster_open: bool,
     scroll: ScrollHandle,
-    transcript_revision: Option<(Size<Pixels>, usize, usize)>,
+    scroll_extent: Rc<Cell<Pixels>>,
     error: Option<String>,
     _input_events: [Subscription; 2],
 }
@@ -88,12 +90,40 @@ impl BotWorkspaceUi {
             drafts: HashMap::new(),
             insights: HashMap::new(),
             history_page: 0,
+            message_expansion: HashMap::new(),
             roster_open: false,
             scroll: ScrollHandle::new(),
-            transcript_revision: None,
+            scroll_extent: Rc::new(Cell::new(px(0.))),
             error: None,
             _input_events: [composer_events, model_events],
         }
+    }
+
+    fn show_history_page(&mut self, page: usize) {
+        self.history_page = page;
+        self.message_expansion.clear();
+        self.scroll_extent.set(px(0.));
+    }
+
+    fn follow_transcript_end(&self, transcript: Div) -> Div {
+        let scroll = self.scroll.clone();
+        let scroll_extent = self.scroll_extent.clone();
+        transcript.on_children_prepainted(move |_, window, _| {
+            let extent = scroll.max_offset().y;
+            let previous = scroll_extent.replace(extent);
+            let offset = scroll.offset().y;
+            // Markdown can reflow after its background parser finishes.
+            if extent > previous && previous + offset < px(32.) && extent + offset >= px(1.) {
+                let scroll = scroll.clone();
+                let scroll_extent = scroll_extent.clone();
+                window.on_next_frame(move |window, _| {
+                    if scroll_extent.get() == extent && scroll.offset().y == offset {
+                        scroll.scroll_to_bottom();
+                        window.refresh();
+                    }
+                });
+            }
+        })
     }
 }
 
@@ -138,7 +168,7 @@ impl Workbench {
             ui.model
                 .update(cx, |input, cx| input.set_value(draft.model, window, cx));
             ui.scroll.scroll_to_bottom();
-            ui.history_page = 0;
+            ui.show_history_page(0);
             ui.error = None;
         }
         self.focus_bot_composer(window, cx);
@@ -224,7 +254,7 @@ impl Workbench {
                     .model
                     .update(cx, |input, cx| input.clean(window, cx));
                 self.bot_ui.show_model = false;
-                self.bot_ui.history_page = 0;
+                self.bot_ui.show_history_page(0);
                 self.bot_ui.scroll.scroll_to_bottom();
                 self.focus_bot_composer(window, cx);
                 cx.notify();
@@ -245,7 +275,7 @@ impl Workbench {
                 .conversations
                 .last()
                 .map(|thread| thread.id.clone());
-            self.bot_ui.history_page = 0;
+            self.bot_ui.show_history_page(0);
             self.bot_ui.scroll.scroll_to_bottom();
         }
         let viewport = window.viewport_size();
@@ -256,31 +286,6 @@ impl Workbench {
             212.
         };
         let mono = Theme::global(cx).mono_font_family.clone();
-        let scroll = &self.bot_ui.scroll;
-        if let Some(thread) = self.active_bot_conversation() {
-            let revision = Some((
-                viewport,
-                thread.runs.len() + thread.turns.len(),
-                thread
-                    .runs
-                    .iter()
-                    .map(|run| run.output.len() + run.diagnostics.len())
-                    .sum::<usize>()
-                    + thread
-                        .turns
-                        .iter()
-                        .map(|turn| turn.reply.len() + turn.detail.len())
-                        .sum::<usize>(),
-            ));
-            if revision != self.bot_ui.transcript_revision {
-                if self.bot_ui.history_page == 0
-                    && scroll.max_offset().y + scroll.offset().y < px(32.)
-                {
-                    scroll.scroll_to_bottom();
-                }
-                self.bot_ui.transcript_revision = revision;
-            }
-        }
         let thread = self.active_bot_conversation();
         let page = col()
             .flex_1()
@@ -694,7 +699,7 @@ impl Workbench {
                                     .h(px(24.))
                                     .disabled(page + 1 >= pages)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.bot_ui.history_page = page + 1;
+                                        view.bot_ui.show_history_page(page + 1);
                                         view.bot_ui.scroll.set_offset(point(px(0.), px(0.)));
                                         cx.notify();
                                     })),
@@ -705,7 +710,7 @@ impl Workbench {
                                     .h(px(24.))
                                     .disabled(page == 0)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.bot_ui.history_page = page.saturating_sub(1);
+                                        view.bot_ui.show_history_page(page.saturating_sub(1));
                                         if page == 1 {
                                             view.bot_ui.scroll.scroll_to_bottom();
                                         } else {
@@ -718,6 +723,7 @@ impl Workbench {
                 })
                 .child(
                     col()
+                        .when(page == 0, |el| self.bot_ui.follow_transcript_end(el))
                         .id("bot-transcript")
                         .flex_1()
                         .min_h_0()
@@ -734,30 +740,37 @@ impl Workbench {
                                 .py(px(18.))
                                 .children(
                                     legacy
+                                        .enumerate()
                                         .skip(legacy_start)
                                         .take(legacy_end - legacy_start)
-                                        .map(|run| {
+                                        .map(|(index, run)| {
+                                            let newest = thread.turns.is_empty()
+                                                && index + 1 == legacy_count;
                                             col()
                                                 .gap(px(7.))
                                                 .flex_shrink_0()
                                                 .child(bot_user_post(
-                                                    &run.prompt,
+                                                    self.bot_markdown(
+                                                        format!("bot-run-{}-prompt", run.id),
+                                                        &run.prompt,
+                                                        newest,
+                                                        p,
+                                                        cx,
+                                                    ),
                                                     run.started_at,
                                                     mono,
                                                     p,
                                                 ))
-                                                .child(
-                                                    self.bot_transcript_run(
-                                                        run, false, mono, p, cx,
-                                                    ),
-                                                )
+                                                .child(self.bot_transcript_run(
+                                                    run, false, newest, mono, p, cx,
+                                                ))
                                         }),
                                 )
-                                .children(
-                                    turns
-                                        .iter()
-                                        .map(|turn| self.bot_turn(thread, turn, mono, p, cx)),
-                                ),
+                                .children(turns.iter().map(|turn| {
+                                    let newest =
+                                        thread.turns.last().is_some_and(|last| last.id == turn.id);
+                                    self.bot_turn(thread, turn, newest, mono, p, cx)
+                                })),
                         ),
                 );
         }
@@ -792,6 +805,7 @@ impl Workbench {
         &self,
         thread: &BotConversation,
         turn: &MainTurn,
+        newest: bool,
         mono: &SharedString,
         p: Palette,
         cx: &Context<Self>,
@@ -810,7 +824,12 @@ impl Workbench {
             .id(id.clone())
             .gap(px(7.))
             .flex_shrink_0()
-            .child(bot_user_post(&turn.prompt, turn.started_at, mono, p))
+            .child(bot_user_post(
+                self.bot_markdown(format!("{id}-prompt"), &turn.prompt, newest, p, cx),
+                turn.started_at,
+                mono,
+                p,
+            ))
             .child(
                 col()
                     .w_full()
@@ -903,6 +922,7 @@ impl Workbench {
                         self.bot_transcript_run(
                             run,
                             &*run.prompt != turn.prompt.as_str(),
+                            newest,
                             mono,
                             p,
                             cx,
@@ -912,7 +932,13 @@ impl Workbench {
                         reply.child(muted(format!("任务表还有 {extra_tasks} 项记录。"), p))
                     })
                     .when(!turn.reply.is_empty(), |reply| {
-                        reply.child(message_text(preview(&turn.reply, PREVIEW_BYTES), p.ink))
+                        reply.child(self.bot_markdown(
+                            format!("{id}-reply"),
+                            &turn.reply,
+                            newest || turn.status.is_running(),
+                            p,
+                            cx,
+                        ))
                     }),
             )
     }
@@ -921,6 +947,7 @@ impl Workbench {
         &self,
         run: &BotRun,
         show_task: bool,
+        newest: bool,
         mono: &SharedString,
         p: Palette,
         cx: &Context<Self>,
@@ -1024,10 +1051,27 @@ impl Workbench {
                 },
             )
             .when(show_task, |reply| {
-                reply.child(muted(format!("派工 · {}", preview(&run.prompt, 400)), p).line_clamp(3))
+                reply.child(
+                    col()
+                        .gap(px(3.))
+                        .child(muted("派工", p))
+                        .child(self.bot_markdown(
+                            format!("{id}-prompt"),
+                            &run.prompt,
+                            newest,
+                            p,
+                            cx,
+                        )),
+                )
             })
             .when(!run.output.is_empty(), |reply| {
-                reply.child(message_text(preview(&run.output, PREVIEW_BYTES), p.ink))
+                reply.child(self.bot_markdown(
+                    format!("{id}-reply"),
+                    &run.output,
+                    newest || run.status.is_running(),
+                    p,
+                    cx,
+                ))
             })
             .when(run.output.is_empty() && run.detail.is_none(), |reply| {
                 reply.child(muted(
@@ -1044,6 +1088,57 @@ impl Workbench {
                     .as_ref()
                     .map(|detail| message_text(detail.clone(), bot_status_color(run.status, p))),
             )
+    }
+
+    fn bot_markdown(
+        &self,
+        id: String,
+        text: impl AsRef<str> + Into<SharedString>,
+        expand_long: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if text.as_ref().len() <= LONG_MESSAGE_BYTES {
+            return markdown::render(id, text).into_any_element();
+        }
+        let expanded = self
+            .bot_ui
+            .message_expansion
+            .get(&id)
+            .copied()
+            .unwrap_or(expand_long);
+        let control = format!("{id}-toggle");
+        col()
+            .min_w_0()
+            .gap(px(4.))
+            .child(
+                button(
+                    control,
+                    if expanded {
+                        "收起全文"
+                    } else {
+                        "展开全文"
+                    },
+                    p,
+                )
+                .h(px(24.))
+                .self_start()
+                .on_click(cx.listener({
+                    let id = id.clone();
+                    move |view, _, _, cx| {
+                        view.bot_ui.message_expansion.insert(id.clone(), !expanded);
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(if expanded {
+                markdown::render(id, text).into_any_element()
+            } else {
+                message_text(preview(text.as_ref(), 400), p.muted)
+                    .line_clamp(4)
+                    .into_any_element()
+            })
+            .into_any_element()
     }
 
     fn bot_composer(
@@ -1576,7 +1671,7 @@ fn bot_status(status: BotRunStatus, p: Palette) -> Div {
         .child(status.label())
 }
 
-fn bot_user_post(text: &str, started_at: u64, mono: &SharedString, p: Palette) -> Div {
+fn bot_user_post(body: AnyElement, started_at: u64, mono: &SharedString, p: Palette) -> Div {
     col()
         .w_full()
         .gap(px(6.))
@@ -1593,7 +1688,7 @@ fn bot_user_post(text: &str, started_at: u64, mono: &SharedString, p: Palette) -
                     bot_run_time(started_at).map(|time| muted(time, p).font_family(mono.clone())),
                 ),
         )
-        .child(message_text(preview(text, PREVIEW_BYTES), p.ink))
+        .child(body)
 }
 
 fn mention_query<'a>(text: &'a str, selection: &Range<usize>) -> Option<(Range<usize>, &'a str)> {
