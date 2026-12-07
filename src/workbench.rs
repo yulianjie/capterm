@@ -359,6 +359,8 @@ struct Workbench {
     main_turns: HashMap<String, bot_chat::LiveTurn>,
     bot_summaries: HashMap<String, bot_profiles::SummaryJob>,
     bot_discovery: bot_discovery::DiscoveryState,
+    wsl_names: Vec<String>,
+    wsl_scanning: bool,
     recent_ssh: VecDeque<ConnectionProfile>,
     settings: Settings,
     linux_highlights: Rc<LinuxHighlights>,
@@ -465,6 +467,8 @@ impl Workbench {
             main_turns: HashMap::new(),
             bot_summaries: HashMap::new(),
             bot_discovery: Default::default(),
+            wsl_names: Vec::new(),
+            wsl_scanning: false,
             recent_ssh: VecDeque::new(),
             notice: load_error.clone().or(highlight_error).unwrap_or_default(),
             left_width: px(settings.left_sidebar_width)

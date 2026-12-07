@@ -185,6 +185,8 @@ impl Workbench {
             .filter_map(|b| {
                 let host = if b.profile_id == LOCAL_PROFILE {
                     "本机".to_owned()
+                } else if let Some(d) = crate::bot::wsl::distribution(&b.profile_id) {
+                    format!("WSL · {d}")
                 } else {
                     let profile = self.bot_profile(&b.profile_id)?;
                     format!("{} ({})", profile.name, super::ui::target(profile))
@@ -206,6 +208,7 @@ impl Workbench {
             .collect();
         let context = thread.coordinator_context(&live.id);
         let request = live.text.clone();
+        let choice = thread.coordinator.clone();
         let allow = live.assignments < MAX_ASSIGNMENTS && !bots.is_empty();
         let (cancel, cancelled) = oneshot::channel();
         let turn = live.id.clone();
@@ -217,7 +220,7 @@ impl Workbench {
         let room = room.to_owned();
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = coordinate(&request, &bots, &context, allow, cancelled).await;
+            let result = coordinate(&choice, &request, &bots, &context, allow, cancelled).await;
             let _ = events
                 .send(Event::MainChat(ChatEvent::Decision { room, turn, result }))
                 .await;
@@ -259,7 +262,7 @@ impl Workbench {
     }
 
     fn assistant_binding(&self, bot: &BotDefinition) -> Result<String> {
-        let profile = if bot.profile_id == LOCAL_PROFILE {
+        let profile = if crate::bot::on_device(&bot.profile_id) {
             None
         } else {
             let mut profile = self
@@ -352,7 +355,7 @@ impl Workbench {
             profile: profile.clone(),
             ticket,
         };
-        if self.bot_online(&profile) {
+        if crate::bot::on_device(&profile) || self.bot_online(&profile) {
             self.start_waiting_assignment(room, cx)?;
         } else {
             self.set_chat_progress(room, format!("正在连接 @{name} 的 SSH 主机…"), cx);

@@ -20,6 +20,7 @@ pub(crate) mod local_agent;
 pub(crate) mod models;
 mod output;
 pub(crate) mod worker;
+pub(crate) mod wsl;
 pub(crate) use cli::{BotCli, NativeInvocation};
 pub(crate) use output::{AgentOutput, BotOutputParser};
 
@@ -32,6 +33,29 @@ const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_BYTES: usize = 24 * 1024;
 const MAX_LOCAL_CONTEXT_BYTES: usize = 8 * 1024;
 pub(crate) const LOCAL_PROFILE: &str = "local:";
+
+pub(crate) fn on_device(profile: &str) -> bool {
+    profile == LOCAL_PROFILE || wsl::distribution(profile).is_some()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct CoordinatorChoice {
+    pub cli: Option<BotCli>,
+    pub distribution: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub executable: String,
+}
+
+impl CoordinatorChoice {
+    pub(crate) fn label(&self) -> String {
+        let cli = self.cli.map_or("自动", BotCli::label);
+        match &self.distribution {
+            Some(name) => format!("WSL · {name} · {cli}"),
+            None => format!("本机 · {cli}"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotDefinition {
@@ -100,10 +124,10 @@ impl BotDefinition {
     }
 
     pub(crate) fn binding_scope(&self, profile: Option<&ConnectionProfile>) -> Result<String> {
-        if self.profile_id == LOCAL_PROFILE {
+        if on_device(&self.profile_id) {
             ensure!(profile.is_none(), "本地助手没有 SSH 主机绑定");
             let scope = serde_json::to_vec(&(
-                LOCAL_PROFILE,
+                self.profile_id.as_str(),
                 &self.working_dir,
                 self.cli,
                 self.effective_executable(),
@@ -185,6 +209,8 @@ impl BotRun {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotConversation {
+    #[serde(default)]
+    pub(crate) coordinator: CoordinatorChoice,
     pub(crate) id: String,
     pub(crate) title: String,
     #[serde(default)]
@@ -310,6 +336,7 @@ impl BotConversation {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BotStore {
+    pub(crate) default_coordinator: CoordinatorChoice,
     pub(crate) bots: Vec<BotDefinition>,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
@@ -333,6 +360,42 @@ struct RunRequest<'a> {
 }
 
 impl BotStore {
+    pub(crate) fn choose_coordinator(
+        &mut self,
+        room: Option<&str>,
+        choice: CoordinatorChoice,
+    ) -> Result<()> {
+        ensure!(
+            choice.cli != Some(BotCli::Custom),
+            "请选择支持主对话调度的 CLI。"
+        );
+        if let Some(distro) = &choice.distribution {
+            ensure!(wsl::valid_name(distro), "WSL 发行版名称无效。");
+        }
+        if !choice.executable.is_empty() {
+            validate_line(&choice.executable, "CLI 程序路径", 4096)?;
+            ensure!(
+                choice.cli.is_some()
+                    && if choice.distribution.is_some() {
+                        choice.executable.starts_with('/')
+                    } else {
+                        Path::new(&choice.executable).is_absolute()
+                    },
+                "请填写所选环境中的绝对路径。"
+            );
+        }
+        if let Some(id) = room {
+            let thread = self
+                .conversations
+                .iter_mut()
+                .find(|r| r.id == id)
+                .context("会话已不存在。")?;
+            thread.coordinator = choice.clone();
+        }
+        self.default_coordinator = choice;
+        Ok(())
+    }
+
     /// Keep the returned file open while this store is in use.
     pub(crate) fn open() -> Result<(Self, File)> {
         let settings = config::settings_path()?;
@@ -476,6 +539,7 @@ impl BotStore {
 
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
+            coordinator: self.default_coordinator.clone(),
             id: id.clone(),
             title: title.to_owned(),
             runs: Vec::new(),
@@ -676,7 +740,10 @@ impl BotStore {
             task_id: task_id.map(str::to_owned),
             model: model.map(str::to_owned),
             target: profile.map_or_else(
-                || "本机".into(),
+                || {
+                    wsl::distribution(&bot.profile_id)
+                        .map_or_else(|| "本机".into(), |d| format!("WSL · {d}"))
+                },
                 |profile| config::ssh_address(&profile.user, &profile.host, Some(profile.port)),
             ),
             working_dir: bot.working_dir.clone(),

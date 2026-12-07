@@ -1,6 +1,49 @@
 use super::board::{ReportedStatus, TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect};
 use super::*;
 
+#[test]
+fn coordinator_selection_is_per_conversation_and_seeds_new_rooms() -> Result<()> {
+    let mut store = BotStore::default();
+    let old = store.create_conversation("first")?;
+    let wsl = CoordinatorChoice {
+        cli: Some(BotCli::Claude),
+        distribution: Some("Ubuntu".into()),
+        executable: "/opt/claude".into(),
+    };
+    store.choose_coordinator(None, wsl.clone())?;
+    let new = store.create_conversation("second")?;
+    assert_eq!(
+        store.conversations[0].coordinator,
+        CoordinatorChoice::default()
+    );
+    assert_eq!(store.conversations[1].coordinator, wsl);
+    let native = CoordinatorChoice {
+        cli: Some(BotCli::Pi),
+        ..Default::default()
+    };
+    store.choose_coordinator(Some(&old), native.clone())?;
+    let saved: BotStore = serde_json::from_str(&serde_json::to_string(&store)?)?;
+    assert_eq!(saved.conversations[0].coordinator, native);
+    assert_eq!(saved.conversations[1].id, new);
+    assert_eq!(saved.conversations[1].coordinator, wsl);
+    assert_eq!(saved.default_coordinator, native);
+    let legacy: BotStore = serde_json::from_value(
+        serde_json::json!({"conversations":[{"id":"legacy","title":"old"}]}),
+    )?;
+    assert_eq!(
+        legacy.conversations[0].coordinator,
+        CoordinatorChoice::default()
+    );
+    let mut a = definition(BotCli::Claude);
+    a.profile_id = "wsl:Ubuntu".into();
+    let ubuntu = a.binding_scope(None)?;
+    a.profile_id = "wsl:Debian".into();
+    assert_ne!(ubuntu, a.binding_scope(None)?);
+    a.profile_id = LOCAL_PROFILE.into();
+    assert_ne!(ubuntu, a.binding_scope(None)?);
+    Ok(())
+}
+
 fn profile() -> ConnectionProfile {
     ConnectionProfile {
         id: "remote".into(),

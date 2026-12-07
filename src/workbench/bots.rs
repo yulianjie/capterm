@@ -27,6 +27,7 @@ impl Workbench {
         self.notifications_open = false;
         window.blur(cx);
         if bot {
+            self.refresh_wsl_distributions(false, window, cx);
             if self.bot_store_lock.is_none() {
                 match BotStore::open() {
                     Ok((store, lock)) => {
@@ -48,6 +49,41 @@ impl Workbench {
         self.set_monitored_tab(self.active);
         self.release_idle_bot_store();
         cx.notify();
+    }
+
+    pub(super) fn refresh_wsl_distributions(
+        &mut self,
+        report: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(windows) || self.wsl_scanning {
+            return;
+        }
+        self.wsl_scanning = true;
+        let task = self.runtime.spawn(crate::bot::wsl::installed());
+        cx.spawn_in(window, async move |view, cx| {
+            let names = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.wsl_scanning = false;
+                match names {
+                    Ok(Ok(names)) => {
+                        if names.is_empty() && report {
+                            view.bot_problem = Some("没有检测到已安装的 WSL 发行版。".into());
+                        }
+                        view.wsl_names = names;
+                    }
+                    _ if report => {
+                        view.bot_problem = Some(
+                            "无法列出 WSL 发行版。请确认 wsl --list --quiet 可以正常运行。".into(),
+                        )
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn release_idle_bot_store(&mut self) {
@@ -137,6 +173,9 @@ impl Workbench {
     }
 
     pub(super) fn bot_online(&self, profile_id: &str) -> bool {
+        if let Some(distro) = crate::bot::wsl::distribution(profile_id) {
+            return self.wsl_names.iter().any(|name| name == distro);
+        }
         profile_id == LOCAL_PROFILE
             || self
                 .bot_tab(profile_id)
@@ -149,6 +188,9 @@ impl Workbench {
     }
 
     pub(super) fn bot_directory(&self, profile_id: &str, cx: &App) -> String {
+        if crate::bot::wsl::distribution(profile_id).is_some() {
+            return "~".into();
+        }
         if profile_id == LOCAL_PROFILE {
             return dirs::home_dir()
                 .unwrap_or_default()
@@ -176,7 +218,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if id == LOCAL_PROFILE {
+        if crate::bot::on_device(id) {
             return;
         }
         if let Some(tab) = self.bot_tab(id) {
@@ -262,7 +304,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<String> {
-        let quick = if definition.profile_id == LOCAL_PROFILE {
+        let quick = if crate::bot::on_device(&definition.profile_id) {
             None
         } else {
             let profile = self
@@ -337,7 +379,8 @@ impl Workbench {
             .find(|item| &item.id == bot)
             .context("请选择接收任务的 Bot。")?;
         let directory = definition.working_dir.clone();
-        let (profile, connection) = if definition.profile_id == LOCAL_PROFILE {
+        let distribution = crate::bot::wsl::distribution(&definition.profile_id).map(str::to_owned);
+        let (profile, connection) = if crate::bot::on_device(&definition.profile_id) {
             (None, None)
         } else {
             let tab = self
@@ -371,6 +414,16 @@ impl Workbench {
                     connection
                         .run_agent_task(&invocation.command, &invocation.input, cancelled, output)
                         .await
+                }
+                (None, Some(native)) if distribution.is_some() => {
+                    crate::bot::wsl::run(
+                        distribution.as_deref().unwrap(),
+                        &native.remote_command(&directory),
+                        &native.input,
+                        cancelled,
+                        output,
+                    )
+                    .await
                 }
                 (None, Some(native)) => {
                     crate::bot::worker::run_local(

@@ -6,7 +6,7 @@ use gpui_kit::{Context, Window};
 use tokio::sync::oneshot;
 
 use super::{Event, Workbench};
-use crate::bot::{LOCAL_PROFILE, local_agent::summarize_agent, shell_path};
+use crate::bot::{local_agent::summarize_agent, on_device, shell_path, wsl};
 use crate::ssh::{Connection, TaskExit, TaskOutput};
 
 pub(super) enum ProfileEvent {
@@ -68,7 +68,7 @@ impl Workbench {
                 stage: SummaryStage::Waiting,
             },
         );
-        if self.bot_online(&profile) {
+        if on_device(&profile) || self.bot_online(&profile) {
             self.resume_bot_summaries(cx);
         } else {
             let id = id.to_owned();
@@ -96,15 +96,22 @@ impl Workbench {
                 if !matches!(job.stage, SummaryStage::Waiting) {
                     return None;
                 }
-                let connection = if job.profile == LOCAL_PROFILE {
+                let connection = if on_device(&job.profile) {
                     None
                 } else {
                     Some(self.bot_tab(&job.profile)?.connection.clone()?)
                 };
-                Some((id.clone(), job.ticket, job.directory.clone(), connection))
+                Some((
+                    id.clone(),
+                    job.ticket,
+                    job.directory.clone(),
+                    connection,
+                    wsl::distribution(&job.profile).map(str::to_owned),
+                ))
             })
             .collect();
-        for (id, ticket, directory, connection) in ready {
+        for (id, ticket, directory, connection, distro) in ready {
+            let choice = self.selected_coordinator().clone();
             let (cancel, mut cancelled) = oneshot::channel();
             self.bot_summaries.get_mut(&id).unwrap().stage =
                 SummaryStage::Generating { _cancel: cancel };
@@ -115,6 +122,12 @@ impl Workbench {
                     result = tokio::time::timeout(Duration::from_secs(35), async {
                         match connection {
                             Some(connection) => read_instructions(connection, &directory).await,
+                            None if distro.is_some() => {
+                                let script = instructions_command(&directory);
+                                let data = wsl::query(distro.as_deref().unwrap(), &script, 32768).await
+                                    .context("无法读取 WSL 工作目录中的 agent.md 或 AGENTS.md")?;
+                                Ok(String::from_utf8_lossy(&data).into_owned())
+                            }
                             None => read_local_instructions(&directory).await,
                         }
                     }) => {
@@ -122,7 +135,7 @@ impl Workbench {
                     }
                 };
                 let result = match document {
-                    Ok(document) => summarize_agent(&document, cancelled).await,
+                    Ok(document) => summarize_agent(&choice, &document, cancelled).await,
                     Err(error) => Err(error),
                 };
                 let _ = events
@@ -226,12 +239,16 @@ async fn read_local_instructions(directory: &str) -> Result<String> {
     bail!("工作目录缺少 agent.md 或 AGENTS.md，请添加说明或手动填写简介。")
 }
 
-async fn read_instructions(connection: Arc<Connection>, directory: &str) -> Result<String> {
+fn instructions_command(directory: &str) -> String {
     // Use the same login-shell directory rules as worker execution, even on hosts without SFTP.
     let path = shell_path(directory, true);
-    let command = format!(
+    format!(
         "CDPATH= cd {path} || exit 3; for f in agent.md AGENT.md AGENTS.md; do if [ -f \"$f\" ]; then exec head -c 32768 \"$f\"; fi; done; exit 4"
-    );
+    )
+}
+
+async fn read_instructions(connection: Arc<Connection>, directory: &str) -> Result<String> {
+    let command = instructions_command(directory);
     let (_cancel, cancelled) = oneshot::channel();
     let mut bytes = Vec::new();
     let status = connection

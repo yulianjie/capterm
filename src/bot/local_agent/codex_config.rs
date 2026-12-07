@@ -1,16 +1,17 @@
-use std::{env, io::ErrorKind, path::Path};
+use std::{collections::HashSet, env, io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use tokio::{fs, process::Command};
 use toml::{Table, Value};
 
-use super::read_limited;
+use super::{ConfigEnvironment, read_limited};
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Settings {
     config: Table,
     profile: Option<Table>,
+    guest_variables: Option<HashSet<String>>,
 }
 
 pub(super) struct ModelSettings {
@@ -29,16 +30,20 @@ impl Settings {
             &self.config,
             self.profile.as_ref(),
             account_default,
+            self.guest_variables.as_ref(),
         )
     }
 }
 
-pub(super) async fn load() -> Result<Settings> {
-    let home = env::var_os("CODEX_HOME")
+pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings> {
+    let home = match environment
+        .var("CODEX_HOME")
+        .await?
         .filter(|home| !home.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
-        .context("找不到本机 Codex 配置目录")?;
+    {
+        Some(path) => environment.access(path)?,
+        None => environment.home().await?.join(".codex"),
+    };
     let config = read_config(&home.join("config.toml"))
         .await?
         .unwrap_or_default();
@@ -59,7 +64,43 @@ pub(super) async fn load() -> Result<Settings> {
         }
         None => None,
     };
-    Ok(Settings { config, profile })
+    let guest_variables = if let Some(guest) = environment.guest {
+        let mut names = HashSet::from(["OPENAI_BASE_URL"]);
+        for table in std::iter::once(&config).chain(profile.iter()) {
+            if let Some(providers) = table.get("model_providers").and_then(Value::as_table) {
+                for provider in providers.values() {
+                    if let Some(headers) =
+                        provider.get("env_http_headers").and_then(Value::as_table)
+                    {
+                        names.extend(headers.values().filter_map(Value::as_str));
+                    }
+                }
+            }
+        }
+        let script = names
+            .into_iter()
+            .filter(|n| {
+                !n.is_empty()
+                    && !n.as_bytes()[0].is_ascii_digit()
+                    && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+            .map(|n| format!("if test \"${{{n}+x}}\" = x; then echo {n}; fi"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(
+            std::str::from_utf8(&crate::bot::wsl::query(&guest.distro, &script, 65536).await?)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    Ok(Settings {
+        config,
+        profile,
+        guest_variables,
+    })
 }
 
 async fn read_config(path: &Path) -> Result<Option<Table>> {
@@ -84,7 +125,11 @@ fn apply_provider(
     config: &Table,
     profile: Option<&Table>,
     account_default: bool,
+    guest_variables: Option<&HashSet<String>>,
 ) -> Result<ModelSettings> {
+    let defined = |name: &str| {
+        guest_variables.map_or_else(|| env::var_os(name).is_some(), |vars| vars.contains(name))
+    };
     let value = |key: &str| {
         profile
             .and_then(|profile| profile.get(key))
@@ -129,7 +174,7 @@ fn apply_provider(
         let schema_supported = provider == "openai"
             && value("openai_base_url").is_none()
             && value("chatgpt_base_url").is_none()
-            && env::var_os("OPENAI_BASE_URL").is_none();
+            && !defined("OPENAI_BASE_URL");
         return Ok(ModelSettings {
             schema_supported,
             retry_account_default: schema_supported && !account_default && value("model").is_some(),
@@ -205,8 +250,7 @@ fn apply_provider(
             if headers
                 .get(header)
                 .and_then(Value::as_str)
-                .and_then(env::var_os)
-                .is_some()
+                .is_some_and(defined)
             {
                 continue;
             }
@@ -332,7 +376,7 @@ mod tests {
         "#
         .parse()?;
         let mut command = Command::new("codex");
-        let model = apply_provider(&mut command, &config, None, true)?;
+        let model = apply_provider(&mut command, &config, None, true, None)?;
         assert!(!model.retry_account_default);
         let args = command
             .as_std()
@@ -368,7 +412,7 @@ mod tests {
         .parse()?;
         let profile: Table = "model = 'profile-model'".parse()?;
         let mut command = Command::new("codex");
-        let configured = apply_provider(&mut command, &config, Some(&profile), false)?;
+        let configured = apply_provider(&mut command, &config, Some(&profile), false, None)?;
         assert!(!configured.schema_supported && !configured.retry_account_default);
         let args = command
             .as_std()

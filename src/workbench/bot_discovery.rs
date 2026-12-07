@@ -25,6 +25,7 @@ pub(super) struct Catalog {
 
 enum Target {
     Local,
+    Wsl(String),
     Ssh(Arc<Connection>),
 }
 type TargetResult = std::result::Result<Target, String>;
@@ -105,6 +106,8 @@ impl Workbench {
         let (tx, rx) = oneshot::channel();
         if profile == LOCAL_PROFILE {
             let _ = tx.send(Ok(Target::Local));
+        } else if let Some(distro) = crate::bot::wsl::distribution(profile) {
+            let _ = tx.send(Ok(Target::Wsl(distro.to_owned())));
         } else if let Some(connection) = self.bot_tab(profile).and_then(|t| t.connection.clone()) {
             let _ = tx.send(Ok(Target::Ssh(connection)));
         } else if self.bot_profile(profile).is_none() {
@@ -238,6 +241,9 @@ impl Workbench {
                         .await?
                     }
                     Target::Ssh(connection) => connection.bot_folder_page(&path, offset).await,
+                    Target::Wsl(distro) => {
+                        crate::bot::wsl::folder_page(&distro, &path, offset).await
+                    }
                 }
             },
             move |_, result, window, cx| completed(result, window, cx),
@@ -256,8 +262,8 @@ impl Workbench {
         cx: &mut Context<Self>,
         completed: impl FnOnce(Result<Catalog>, &mut Window, &mut App) + 'static,
     ) {
-        let route = if profile == LOCAL_PROFILE {
-            LOCAL_PROFILE.to_owned()
+        let route = if crate::bot::on_device(profile) {
+            profile.to_owned()
         } else if let Some(mut p) = self.bot_profile(profile).cloned() {
             self.settings.resolve_jump_references(&mut p);
             hex::encode(Sha256::digest(
@@ -297,6 +303,9 @@ impl Workbench {
                 let found = match target {
                     Target::Local => models::discover_local(cli, &executable, &cwd).await?,
                     Target::Ssh(c) => models::discover_remote(&c, cli, &executable, &cwd).await?,
+                    Target::Wsl(distro) => {
+                        models::discover_wsl(&distro, cli, &executable, &cwd).await?
+                    }
                 };
                 Ok(Catalog {
                     models: found.models.into(),

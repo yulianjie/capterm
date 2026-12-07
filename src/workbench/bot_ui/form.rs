@@ -3,6 +3,7 @@ use crate::bot::LOCAL_PROFILE;
 use super::super::bot_discovery::{Catalog, FolderListing};
 use super::*;
 
+#[derive(Clone)]
 struct BotHostOption {
     id: String,
     label: String,
@@ -12,7 +13,7 @@ struct BotHostOption {
 
 struct BotForm {
     editing: Option<String>,
-    hosts: Vec<BotHostOption>,
+    hosts: RefCell<Vec<BotHostOption>>,
     host: Cell<usize>,
     cli: Cell<BotCli>,
     name: Entity<InputState>,
@@ -24,8 +25,23 @@ struct BotForm {
 }
 
 impl BotForm {
-    fn host(&self) -> &BotHostOption {
-        &self.hosts[self.host.get()]
+    fn host(&self) -> BotHostOption {
+        self.hosts.borrow()[self.host.get()].clone()
+    }
+
+    fn include_distributions(&self, names: &[String]) {
+        let mut hosts = self.hosts.borrow_mut();
+        for name in names {
+            let id = format!("wsl:{name}");
+            if !hosts.iter().any(|h| h.id == id) {
+                hosts.push(BotHostOption {
+                    id,
+                    label: format!("WSL · {name}"),
+                    suggested_directory: "~".into(),
+                    online: true,
+                });
+            }
+        }
     }
 }
 
@@ -118,6 +134,12 @@ impl Workbench {
             suggested_directory: self.bot_directory(LOCAL_PROFILE, cx),
             online: true,
         }];
+        hosts.extend(self.wsl_names.iter().map(|name| BotHostOption {
+            id: format!("wsl:{name}"),
+            label: format!("WSL · {name}"),
+            suggested_directory: "~".into(),
+            online: true,
+        }));
         hosts.extend(self.bot_hosts().iter().map(|host| BotHostOption {
             id: host.id.clone(),
             label: format!("{} · {}", host.name, target(host)),
@@ -129,7 +151,10 @@ impl Workbench {
         {
             hosts.push(BotHostOption {
                 id: bot.profile_id.clone(),
-                label: "原 SSH 主机不可用".to_owned(),
+                label: crate::bot::wsl::distribution(&bot.profile_id).map_or_else(
+                    || "原 SSH 主机不可用".to_owned(),
+                    |d| format!("WSL · {d}（未检测到）"),
+                ),
                 suggested_directory: bot.working_dir.clone(),
                 online: false,
             });
@@ -148,7 +173,7 @@ impl Workbench {
             .unwrap_or(default_host);
         let form = Rc::new(BotForm {
             editing: definition.map(|bot| bot.id.clone()),
-            hosts,
+            hosts: RefCell::new(hosts),
             host: Cell::new(host),
             cli: Cell::new(definition.map_or(BotCli::Codex, |bot| bot.cli)),
             name: cx.new(|cx| {
@@ -186,6 +211,7 @@ impl Workbench {
             let cli = form.cli.get();
             let mono = Theme::global(cx).mono_font_family.clone();
             let host_menu = form.clone();
+            let host_view = view.clone();
             let cli_menu = form.clone();
             let browse_form = form.clone();
             let browse_view = view.clone();
@@ -208,7 +234,7 @@ impl Workbench {
                         .min_w_0()
                         .dropdown_caret(true)
                         .icon(icon(
-                            if form.host().id == LOCAL_PROFILE {
+                            if crate::bot::on_device(&form.host().id) {
                                 IconName::Monitor
                             } else {
                                 IconName::Server
@@ -216,10 +242,13 @@ impl Workbench {
                             13.,
                             p.accent,
                         ))
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for (index, host) in host_menu.hosts.iter().enumerate() {
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            if let Some(view) = host_view.upgrade() {
+                                host_menu.include_distributions(&view.read(cx).wsl_names);
+                            }
+                            for (index, host) in host_menu.hosts.borrow().iter().enumerate() {
                                 let form = host_menu.clone();
-                                let label = if host.id == LOCAL_PROFILE {
+                                let label = if crate::bot::on_device(&host.id) {
                                     host.label.clone()
                                 } else {
                                     format!(

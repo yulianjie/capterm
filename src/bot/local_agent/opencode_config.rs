@@ -1,10 +1,10 @@
-use std::{env, io::ErrorKind, path::Path};
+use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use tokio::{fs, process::Command};
 
-use super::read_limited;
+use super::{ConfigEnvironment, read_limited};
 
 const AGENT: &str = "capterm-coordinator";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -32,10 +32,11 @@ pub(super) async fn apply(
     version: Version,
     command: &mut Command,
     workspace: &Path,
+    environment: &ConfigEnvironment<'_>,
     prompt: &str,
 ) -> Result<()> {
     let mut configuration = isolated_config(version);
-    copy_provider_defaults(version, command, &mut configuration).await?;
+    copy_provider_defaults(version, command, &mut configuration, environment).await?;
     let config_dir = workspace.join("opencode-config");
     fs::create_dir_all(&config_dir).await?;
     let config = config_dir.join("opencode.json");
@@ -112,16 +113,15 @@ async fn copy_provider_defaults(
     version: Version,
     command: &mut Command,
     isolated: &mut Value,
+    environment: &ConfigEnvironment<'_>,
 ) -> Result<()> {
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")));
-    let mut directories = Vec::new();
-    if let Some(home) = config_home {
-        directories.push(home.join("opencode"));
-    }
-    if let Some(directory) = env::var_os("OPENCODE_CONFIG_DIR") {
-        directories.push(directory.into());
+    let config_home = match environment.var("XDG_CONFIG_HOME").await? {
+        Some(home) => environment.access(home)?,
+        None => environment.home().await?.join(".config"),
+    };
+    let mut directories = vec![config_home.join("opencode")];
+    if let Some(directory) = environment.var("OPENCODE_CONFIG_DIR").await? {
+        directories.push(environment.access(directory)?);
     }
     let mut defaults = Map::new();
     for directory in directories {
@@ -131,12 +131,15 @@ async fn copy_provider_defaults(
             }
         }
     }
-    if let Some(path) = env::var_os("OPENCODE_CONFIG")
-        && let Some(config) = read_config(Path::new(&path)).await?
+    if let Some(path) = environment.var("OPENCODE_CONFIG").await?
+        && let Some(config) = read_config(&environment.access(path)?).await?
     {
         merge_defaults(&mut defaults, config);
     }
-    if let Ok(config) = env::var("OPENCODE_CONFIG_CONTENT")
+    if let Some(config) = environment
+        .var("OPENCODE_CONFIG_CONTENT")
+        .await?
+        .and_then(|v| v.into_string().ok())
         && !config.trim().is_empty()
     {
         ensure!(config.len() <= MAX_CONFIG_BYTES, "本机 OpenCode 配置过长");
@@ -147,11 +150,20 @@ async fn copy_provider_defaults(
         return Ok(());
     };
     let model_name = model.as_str().context("本机 OpenCode 默认模型无效")?;
-    let model_from_env = model_name
+    let model_from_env = if let Some(name) = model_name
         .strip_prefix("{env:")
         .and_then(|name| name.strip_suffix('}'))
-        .map(|name| env::var(name).context("缺少本机 OpenCode 默认模型的环境变量"))
-        .transpose()?;
+    {
+        Some(
+            environment
+                .var(name)
+                .await?
+                .and_then(|v| v.into_string().ok())
+                .context("缺少本机 OpenCode 默认模型的环境变量")?,
+        )
+    } else {
+        None
+    };
     let model_name = model_from_env.as_deref().unwrap_or(model_name);
     let provider = model_name.split_once('/').map(|(provider, _)| provider);
     let mut secret_index = 0;

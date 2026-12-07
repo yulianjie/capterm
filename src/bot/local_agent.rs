@@ -1,8 +1,8 @@
 use std::{
-    env, fmt,
+    fmt,
     io::ErrorKind,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
@@ -16,12 +16,17 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use super::{AgentOutput, BotCli, BotOutputParser, excerpt_head, excerpt_tail};
+use super::{
+    AgentOutput, BotCli, BotOutputParser, CoordinatorChoice, excerpt_head, excerpt_tail,
+    shell_quote, wsl,
+};
 
 use super::worker::{Launch, candidate_dirs, resolve_launch};
 
 mod codex_config;
+mod environment;
 mod opencode_config;
+use environment::{ConfigEnvironment, run_wsl_plan, wsl_engine};
 
 const LOCAL_AGENT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_STDOUT_BYTES: usize = 512 * 1024;
@@ -77,18 +82,22 @@ pub(crate) struct CoordinatorBot {
     pub(crate) profile: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct LocalEngine {
     pub(crate) cli: BotCli,
     pub(crate) used_account_default: bool,
+    distribution: Option<String>,
 }
 
 impl LocalEngine {
     pub(crate) fn label(&self) -> String {
-        match self.used_account_default {
+        let label = match self.used_account_default {
             true => format!("{} · 账户默认模型", self.cli.label()),
             false => self.cli.label().to_owned(),
-        }
+        };
+        self.distribution
+            .as_ref()
+            .map_or_else(|| label.clone(), |d| format!("WSL · {d} · {label}"))
     }
 }
 
@@ -122,6 +131,7 @@ struct DecisionResponse {
 }
 
 pub(crate) async fn coordinate(
+    choice: &CoordinatorChoice,
     user_request: &str,
     assistants: &[CoordinatorBot],
     context: &str,
@@ -135,12 +145,13 @@ pub(crate) async fn coordinate(
         "conversation_and_assignment_history": excerpt_tail(context, MAX_CONTEXT_BYTES),
     });
     let prompt = format!("{COORDINATOR_INSTRUCTIONS}\n\n{data}");
-    let (cli, response) = infer(&prompt, COORDINATOR_SCHEMA, cancel).await?;
+    let (cli, response) = infer(choice, &prompt, COORDINATOR_SCHEMA, cancel).await?;
     let decision = parse_decision(&response, user_request, assistants, allow_assignment)?;
     Ok((cli, decision))
 }
 
 pub(crate) async fn summarize_agent(
+    choice: &CoordinatorChoice,
     agent_md: &str,
     cancel: oneshot::Receiver<()>,
 ) -> Result<String> {
@@ -153,7 +164,7 @@ pub(crate) async fn summarize_agent(
     ensure!(!agent_md.trim().is_empty(), "agent.md 内容为空");
     let data = serde_json::json!({ "agent_md": excerpt_head(agent_md, MAX_AGENT_FILE_BYTES) });
     let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\n{data}");
-    let (_, response) = infer(&prompt, SUMMARY_SCHEMA, cancel).await?;
+    let (_, response) = infer(choice, &prompt, SUMMARY_SCHEMA, cancel).await?;
     let summary: SummaryResponse =
         serde_json::from_str(json_response(&response)).context("本机 Agent 返回的简介格式无效")?;
     checked_text(Some(summary.summary), MAX_SUMMARY_BYTES, "助手简介")
@@ -234,27 +245,28 @@ pub(super) fn model_is_explicit(request: &str, model: &str) -> bool {
 }
 
 async fn local_engine(
+    choice: &CoordinatorChoice,
     directories: &[PathBuf],
     workspace: &Path,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<(BotCli, Launch, Option<opencode_config::Version>)> {
+    let preferred = choice.cli;
     let mut unsupported_opencode = false;
-    for cli in [
-        BotCli::Codex,
-        BotCli::Claude,
-        BotCli::OpenCode,
-        BotCli::Pi,
-        BotCli::Dsh,
-    ] {
-        let Some(launch) = resolve_launch(cli, directories) else {
-            continue;
+    for cli in BotCli::BUILTINS
+        .into_iter()
+        .filter(|cli| preferred.is_none_or(|p| p == *cli))
+    {
+        let launch = if choice.executable.is_empty() {
+            let Some(launch) = resolve_launch(cli, directories) else {
+                continue;
+            };
+            launch
+        } else {
+            super::worker::find_executable(cli, &choice.executable, workspace, directories)?
         };
         if cli == BotCli::OpenCode {
-            let mut command = launch.command();
-            command
-                .arg("--version")
-                .current_dir(workspace)
-                .env("PATH", env::join_paths(directories)?);
+            let mut command = launch.on_path(directories)?;
+            command.arg("--version").current_dir(workspace);
             let output = run_process(command, &[], cancel, Duration::from_secs(10)).await?;
             let version = String::from_utf8_lossy(&output.stdout);
             if let Some(version) = opencode_config::Version::parse(&version) {
@@ -269,12 +281,19 @@ async fn local_engine(
         !unsupported_opencode,
         "本机调度需要 OpenCode 1.x 或 2.x，当前版本可继续用作远程助手。"
     );
+    if let Some(cli) = preferred {
+        bail!(
+            "本机未找到所选的 {}，请检查安装或更换主对话 CLI。",
+            cli.label()
+        );
+    }
     bail!(
         "找不到可用于本机调度的 CLI。请安装并登录 Codex CLI、Claude Code、OpenCode、Pi 或 DeepSeek Harness。"
     )
 }
 
 async fn infer(
+    choice: &CoordinatorChoice,
     prompt: &str,
     schema: &str,
     mut cancel: oneshot::Receiver<()>,
@@ -283,16 +302,38 @@ async fn infer(
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         bail!("已取消本机 Agent 请求");
     }
-    let workspace = tempfile::tempdir().context("创建本机 Agent 临时目录")?;
-    let directories = candidate_dirs();
-    let (cli, launch, opencode_version) =
-        local_engine(&directories, workspace.path(), &mut cancel).await?;
-    let codex_settings = if cli == BotCli::Codex {
-        Some(codex_config::load().await?)
+    let guest = match &choice.distribution {
+        Some(d) => Some(wsl::Scratch::create(d).await?),
+        None => None,
+    };
+    let native_workspace = if guest.is_none() {
+        Some(tempfile::tempdir().context("创建本机 Agent 临时目录")?)
     } else {
         None
     };
-    let path = env::join_paths(directories)?;
+    let workspace = guest
+        .as_ref()
+        .map(|g| g.host.as_path())
+        .or_else(|| native_workspace.as_ref().map(|d| d.path()))
+        .unwrap();
+    let environment = ConfigEnvironment {
+        guest: guest.as_ref(),
+        workspace,
+    };
+    let directories = candidate_dirs();
+    let (cli, launch, opencode_version) = if let Some(guest) = &guest {
+        let (cli, version) = wsl_engine(&guest.distro, choice, &mut cancel).await?;
+        (cli, None, version)
+    } else {
+        let (cli, launch, version) =
+            local_engine(choice, &directories, workspace, &mut cancel).await?;
+        (cli, Some(launch), version)
+    };
+    let codex_settings = if cli == BotCli::Codex {
+        Some(codex_config::load(&environment).await?)
+    } else {
+        None
+    };
     let input = if cli == BotCli::OpenCode {
         &[]
     } else {
@@ -301,10 +342,18 @@ async fn infer(
     let mut engine = LocalEngine {
         cli,
         used_account_default: false,
+        distribution: choice.distribution.clone(),
     };
     let deadline = Instant::now() + LOCAL_AGENT_TIMEOUT;
     let (output, output_file) = loop {
-        let mut command = launch.command();
+        let mut command = match launch.as_ref() {
+            None => Command::new(if choice.executable.is_empty() {
+                cli.executable()
+            } else {
+                &choice.executable
+            }),
+            Some(launch) => launch.on_path(&directories)?,
+        };
         let (output_file, retry_account_default) = configure_command(
             cli,
             opencode_version,
@@ -312,19 +361,18 @@ async fn infer(
                 .as_ref()
                 .map(|settings| (settings, engine.used_account_default)),
             &mut command,
-            workspace.path(),
+            &environment,
             prompt,
             schema,
         )
         .await?;
-        command.current_dir(workspace.path()).env("PATH", &path);
-        let result = run_process(
-            command,
-            input,
-            &mut cancel,
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let result = if let Some(guest) = &guest {
+            run_wsl_plan(guest, &command, input, &mut cancel, remaining).await
+        } else {
+            command.current_dir(workspace);
+            run_process(command, input, &mut cancel, remaining).await
+        };
         match result {
             Ok(output) => break (output, output_file),
             Err(error)
@@ -368,10 +416,11 @@ async fn configure_command(
     opencode_version: Option<opencode_config::Version>,
     codex: Option<(&codex_config::Settings, bool)>,
     command: &mut Command,
-    workspace: &Path,
+    environment: &ConfigEnvironment<'_>,
     prompt: &str,
     schema: &str,
 ) -> Result<(Option<PathBuf>, bool)> {
+    let workspace = environment.workspace;
     match cli {
         BotCli::Codex => {
             let (settings, account_default) = codex.context("找不到 Codex 本机配置")?;
@@ -444,7 +493,7 @@ async fn configure_command(
         BotCli::OpenCode => {
             command.args(cli.invocation("", None, None, vec![])?.args);
             let version = opencode_version.context("找不到 OpenCode 本机 CLI 版本")?;
-            opencode_config::apply(version, command, workspace, prompt).await?;
+            opencode_config::apply(version, command, workspace, environment, prompt).await?;
             Ok((None, false))
         }
         BotCli::Pi => {
@@ -467,8 +516,14 @@ async fn configure_command(
             fs::create_dir(&profile_directory).await?;
             let plugin = workspace.join("dsh-guard.mjs");
             fs::write(&plugin, DSH_TOOL_GUARD).await?;
-            let plugin = reqwest::Url::from_file_path(plugin)
-                .map_err(|_| anyhow::anyhow!("本机 DSH 工具隔离插件路径无效"))?;
+            let plugin = if let Some(guest) = environment.guest {
+                let mut url = reqwest::Url::parse("file:///")?;
+                url.set_path(&guest.guest_path(&plugin)?);
+                url
+            } else {
+                reqwest::Url::from_file_path(plugin)
+                    .map_err(|_| anyhow::anyhow!("本机 DSH 工具隔离插件路径无效"))?
+            };
             // Headless startup depends on the guard. An incompatible API cannot run an unguarded turn.
             let patch = serde_json::json!([
                 {"id":"headless-runner", "inject":["headlessStartup", "captermInferenceGuard"]},
@@ -500,7 +555,7 @@ struct ProcessOutput {
 
 #[derive(Debug)]
 struct ProcessExitFailure {
-    status: ExitStatus,
+    status: String,
     diagnostic: String,
     model_rejected: bool,
 }
@@ -518,6 +573,36 @@ fn model_rejected(output: &[u8]) -> bool {
     output.contains("\"model_not_found\"")
         || output.contains("\"unsupported_model\"")
         || output.contains("model is not supported when using codex with a chatgpt account")
+}
+
+fn exit_diagnostic(stdout: &[u8], stderr: &[u8]) -> String {
+    let out = String::from_utf8_lossy(stdout);
+    // Claude and other JSONL CLIs can report the provider error on stdout while
+    // a login shell has already written incidental messages to stderr.
+    for line in out.lines().rev() {
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line) {
+            let message = match event["type"].as_str() {
+                Some("result") if event["is_error"] == true => event["result"].as_str(),
+                Some("turn.failed" | "error") => event["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["message"].as_str()),
+                _ => None,
+            };
+            if let Some(text) = message {
+                return excerpt_tail(text.trim(), 1600).into_owned();
+            }
+        }
+    }
+    let err = String::from_utf8_lossy(stderr);
+    excerpt_tail(
+        if err.trim().is_empty() {
+            out.trim()
+        } else {
+            err.trim()
+        },
+        1600,
+    )
+    .into_owned()
 }
 
 async fn run_process(
@@ -569,10 +654,9 @@ async fn run_process(
         }
     };
     if !status.success() {
-        let message = String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr });
         return Err(ProcessExitFailure {
-            status,
-            diagnostic: excerpt_tail(message.trim(), 1600).into_owned(),
+            status: status.to_string(),
+            diagnostic: exit_diagnostic(&stdout, &stderr),
             model_rejected: model_rejected(&stdout) || model_rejected(&stderr),
         }
         .into());
@@ -592,6 +676,36 @@ async fn read_limited(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    #[tokio::test]
+    #[ignore = "runs a real model using the selected local CLI account"]
+    async fn selected_coordinator_replies() -> Result<()> {
+        let cli: BotCli = serde_json::from_value(serde_json::Value::String(env::var(
+            "CAPTERM_TEST_MAIN_CLI",
+        )?))?;
+        let distribution = env::var("CAPTERM_TEST_MAIN_DISTRO").ok();
+        let choice = CoordinatorChoice {
+            cli: Some(cli),
+            distribution: distribution.clone(),
+            executable: env::var("CAPTERM_TEST_MAIN_EXE").unwrap_or_default(),
+        };
+        let (_keep, cancel) = oneshot::channel();
+        let (engine, result) = coordinate(
+            &choice,
+            "Reply with exactly CAPTERM-PICK-452. Do not use tools.",
+            &[],
+            "",
+            false,
+            cancel,
+        )
+        .await?;
+        assert_eq!(engine.cli, cli);
+        assert_eq!(engine.distribution, distribution);
+        assert!(
+            matches!(result, CoordinatorDecision::Reply { text } if text.contains("CAPTERM-PICK-452"))
+        );
+        Ok(())
+    }
     use super::*;
 
     #[test]

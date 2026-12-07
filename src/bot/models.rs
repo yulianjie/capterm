@@ -91,10 +91,34 @@ pub(crate) async fn discover_remote(
     executable: &str,
     cwd: &str,
 ) -> Result<ModelDiscovery> {
+    discover_linux(LinuxTarget::Ssh(connection), cli, executable, cwd).await
+}
+
+pub(crate) async fn discover_wsl(
+    distro: &str,
+    cli: BotCli,
+    executable: &str,
+    cwd: &str,
+) -> Result<ModelDiscovery> {
+    discover_linux(LinuxTarget::Wsl(distro), cli, executable, cwd).await
+}
+
+#[derive(Clone, Copy)]
+enum LinuxTarget<'a> {
+    Ssh(&'a Connection),
+    Wsl(&'a str),
+}
+
+async fn discover_linux(
+    target: LinuxTarget<'_>,
+    cli: BotCli,
+    executable: &str,
+    cwd: &str,
+) -> Result<ModelDiscovery> {
     let probe = Probe::for_cli(cli)?;
-    let (exit, stdout, stderr) = remote_probe(connection, cli, executable, cwd, probe).await?;
+    let (exit, stdout, stderr) = remote_probe(target, cli, executable, cwd, probe).await?;
     if let Some(probe) = retry_probe(probe, &exit, &stdout, &stderr) {
-        let (exit, stdout, stderr) = remote_probe(connection, cli, executable, cwd, probe).await?;
+        let (exit, stdout, stderr) = remote_probe(target, cli, executable, cwd, probe).await?;
         return parse_catalog(probe, exit, &stdout, &stderr);
     }
     parse_catalog(probe, exit, &stdout, &stderr)
@@ -185,7 +209,7 @@ fn cli_option_unavailable(output: &[u8]) -> bool {
 }
 
 async fn remote_probe(
-    connection: &Connection,
+    target: LinuxTarget<'_>,
     cli: BotCli,
     executable: &str,
     cwd: &str,
@@ -200,6 +224,21 @@ async fn remote_probe(
             shell_path(cwd, true)
         ),
         _ => make_remote_invocation(executable, probe.args()).remote_command(cwd),
+    };
+    let connection = match target {
+        LinuxTarget::Ssh(c) => c,
+        LinuxTarget::Wsl(distro) => {
+            let (_keep, mut cancel) = oneshot::channel();
+            return super::wsl::capture(
+                distro,
+                &command,
+                probe.input(),
+                &mut cancel,
+                DEADLINE,
+                MAX_OUTPUT,
+            )
+            .await;
+        }
     };
     let (cancel, cancellation) = oneshot::channel();
     let mut stdout = Vec::new();

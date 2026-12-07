@@ -49,6 +49,10 @@ Password authentication is available for the target host. Jump hosts use a priva
 
 ### Work with local and remote assistants
 
+Use **主对话 CLI** in the conversation header to choose the coordinator environment and CLI. Keep automatic discovery or pin Codex, Claude Code, OpenCode, Pi or DeepSeek Harness. Each conversation remembers its choice, and new conversations inherit the last selection. You can specify an executable outside the environment’s PATH.
+
+On Windows, installed WSL distributions appear in the coordinator menu and in the assistant location picker. A WSL assistant browses Linux directories and queries and runs the CLI inside that distribution using its own account and configuration.
+
 1. Install and sign in to a supported CLI on your computer. CapTerm looks for Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, and DeepSeek Harness in that order. Switch to Bot to chat with the local assistant.
 2. Choose New Assistant (新建助手). Select this computer or an SSH host, name the assistant and choose its CLI. Open a project in the directory browser and confirm the folder. Leave the description blank to generate one from the folder’s `agent.md`.
 3. Use Choose Model (选择模型) to query the CLI on that machine, or keep its default. A model specified in a message takes precedence over the assistant default, for example `@Proofreader use model lab/reviewer to check the release notes`.

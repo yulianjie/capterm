@@ -149,7 +149,19 @@ fn expand_home(path: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn native_command(cli: BotCli, executable: &str, working_dir: &Path) -> Result<Command> {
-    let mut directories = candidate_dirs();
+    let directories = candidate_dirs();
+    let launch = find_executable(cli, executable, working_dir, &directories)?;
+    let mut command = launch.on_path(&directories)?;
+    command.current_dir(working_dir);
+    Ok(command)
+}
+
+pub(super) fn find_executable(
+    cli: BotCli,
+    executable: &str,
+    working_dir: &Path,
+    directories: &[PathBuf],
+) -> Result<Launch> {
     let executable = if executable.trim().is_empty() {
         cli.executable()
     } else {
@@ -157,7 +169,7 @@ pub(super) fn native_command(cli: BotCli, executable: &str, working_dir: &Path) 
     };
     ensure!(!executable.is_empty(), "请填写自定义 CLI 的本机可执行文件");
     let launch = if executable == cli.executable() {
-        resolve_launch(cli, &directories)
+        resolve_launch(cli, directories)
     } else {
         let path = expand_home(executable)?;
         let explicit =
@@ -168,23 +180,15 @@ pub(super) fn native_command(cli: BotCli, executable: &str, working_dir: &Path) 
             } else {
                 working_dir.join(path)
             };
-            resolve_explicit(cli, &path, &directories)
+            resolve_explicit(cli, &path, directories)
         } else {
             directories
                 .iter()
-                .find_map(|directory| resolve_explicit(cli, &directory.join(&path), &directories))
+                .find_map(|directory| resolve_explicit(cli, &directory.join(&path), directories))
         }
     }
     .with_context(|| format!("找不到本机可执行文件 {executable}"))?;
-    if let Some(directory) = launch.entry.as_deref().unwrap_or(&launch.program).parent() {
-        directories.insert(0, directory.to_path_buf());
-    }
-    let mut command = launch.command();
-    command.current_dir(working_dir).env(
-        "PATH",
-        env::join_paths(directories).context("无法构建本机 CLI 搜索路径")?,
-    );
-    Ok(command)
+    Ok(launch)
 }
 
 #[cfg(windows)]
@@ -221,7 +225,7 @@ fn cancellation_requested(cancel: &mut oneshot::Receiver<()>) -> bool {
     !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty))
 }
 
-async fn run_process<F>(
+pub(super) async fn run_process<F>(
     mut command: Command,
     input: &[u8],
     cancel: &mut oneshot::Receiver<()>,
@@ -394,6 +398,18 @@ pub(super) struct Launch {
 }
 
 impl Launch {
+    pub(super) fn on_path(&self, directories: &[PathBuf]) -> Result<Command> {
+        let sibling = self.entry.as_deref().unwrap_or(&self.program).parent();
+        let path = env::join_paths(
+            sibling
+                .into_iter()
+                .chain(directories.iter().map(PathBuf::as_path)),
+        )
+        .context("无法构建本机 CLI 搜索路径")?;
+        let mut command = self.command();
+        command.env("PATH", path);
+        Ok(command)
+    }
     fn native(program: PathBuf) -> Self {
         Self {
             program,

@@ -18,6 +18,13 @@ pub(crate) enum BotCli {
 }
 
 impl BotCli {
+    pub(crate) const BUILTINS: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::OpenCode,
+        Self::Pi,
+        Self::Dsh,
+    ];
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex CLI",
@@ -156,7 +163,7 @@ pub(crate) struct NativeInvocation {
 }
 
 impl NativeInvocation {
-    pub(super) fn remote_command(&self, working_dir: &str) -> String {
+    pub(crate) fn remote_command(&self, working_dir: &str) -> String {
         let directory = shell_path(working_dir, true);
         let executable = shell_path(&self.executable, false);
         let mut command = format!("CDPATH= cd {directory} && ");

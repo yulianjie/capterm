@@ -10,14 +10,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Theme, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::bot::conversation::{MainTurn, mention, parse_message};
-use crate::bot::{BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus};
+use crate::bot::{BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus, CoordinatorChoice};
 
 use super::Workbench;
 use super::ui::{
@@ -109,6 +109,13 @@ impl Workbench {
                 .iter()
                 .find(|thread| &thread.id == id)
         })
+    }
+
+    pub(super) fn selected_coordinator(&self) -> &CoordinatorChoice {
+        self.active_bot_conversation()
+            .map_or(&self.bot_store.default_coordinator, |room| {
+                &room.coordinator
+            })
     }
 
     fn select_bot_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,6 +501,7 @@ impl Workbench {
                             .map_or_else(|| "Bot 工作区".to_owned(), |thread| thread.title.clone()),
                     ),
             )
+            .child(self.coordinator_picker(thread, p, cx))
             .children(thread.map(|thread| {
                 let id = thread.id.clone();
                 let weak = cx.weak_entity();
@@ -524,6 +532,127 @@ impl Workbench {
                         })),
                 )
             })
+    }
+
+    fn coordinator_picker(
+        &self,
+        thread: Option<&BotConversation>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let chosen = thread
+            .map_or(&self.bot_store.default_coordinator, |room| {
+                &room.coordinator
+            })
+            .clone();
+        let room = thread.map(|r| r.id.clone());
+        let weak = cx.weak_entity();
+        let distributions = self.wsl_names.clone();
+        button(
+            "main-chat-cli",
+            format!("主对话 CLI · {}", chosen.label()),
+            p,
+        )
+        .h(px(27.))
+        .max_w(px(270.))
+        .min_w_0()
+        .dropdown_caret(true)
+        .accessibility_label("选择主对话的运行环境和 CLI")
+        .disabled(thread.is_some_and(|r| self.main_turns.contains_key(&r.id)))
+        .dropdown_menu(move |menu, window, cx| {
+            let mut menu = coordinator_options(
+                menu.item(PopupMenuItem::label("本机")),
+                &weak,
+                room.as_deref(),
+                None,
+                &chosen,
+            );
+            for name in &distributions {
+                let (view, room, chosen, distro) =
+                    (weak.clone(), room.clone(), chosen.clone(), name.clone());
+                menu = menu.submenu(format!("WSL · {name}"), window, cx, move |menu, _, _| {
+                    coordinator_options(menu, &view, room.as_deref(), Some(&distro), &chosen)
+                });
+            }
+            if chosen.cli.is_some() {
+                let room = room.clone();
+                let choice = chosen.clone();
+                menu = menu.separator().item(menu_action(
+                    "所选 CLI 的程序路径…",
+                    &weak,
+                    move |view, window, cx| {
+                        view.coordinator_path_dialog(room.clone(), choice.clone(), window, cx);
+                    },
+                ));
+            }
+            if cfg!(windows) {
+                menu = menu.separator().item(menu_action(
+                    "刷新 WSL 发行版",
+                    &weak,
+                    |view, window, cx| view.refresh_wsl_distributions(true, window, cx),
+                ));
+            }
+            menu
+        })
+    }
+
+    fn coordinator_path_dialog(
+        &mut self,
+        room: Option<String>,
+        choice: CoordinatorChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(choice.executable.clone())
+                .placeholder("留空使用环境中的 PATH")
+        });
+        let p = Palette::new(self.settings.light);
+        let view = cx.weak_entity();
+        let error = Rc::new(RefCell::new(None::<String>));
+        window.open_dialog(cx, move |dialog, window, _| {
+            let (room, choice, path_value, weak, error_text) = (
+                room.clone(),
+                choice.clone(),
+                path.clone(),
+                view.clone(),
+                error.clone(),
+            );
+            bot_dialog(dialog, "主对话 CLI 程序路径", window, p)
+                .child(
+                    col()
+                        .p(px(14.))
+                        .gap(px(6.))
+                        .child(muted(choice.label(), p))
+                        .child(input(&path, "所选 CLI 在该环境中的绝对路径", p))
+                        .children(
+                            error
+                                .borrow()
+                                .as_ref()
+                                .map(|e| muted(e.clone(), p).text_color(p.warn)),
+                        ),
+                )
+                .child(dialog_buttons(p).child(cancel_button(p)).child(
+                    primary("save-main-cli-path", "保存", p).on_click(move |_, window, cx| {
+                        let mut choice = choice.clone();
+                        choice.executable = path_value.read(cx).value().trim().to_owned();
+                        let _ = weak.update(cx, |view, cx| {
+                            let result = view.change_bot_store(
+                                |store| store.choose_coordinator(room.as_deref(), choice),
+                                cx,
+                            );
+                            match result {
+                                Ok(()) => window.close_dialog(cx),
+                                Err(e) => {
+                                    error_text.replace(Some(e.to_string()));
+                                    window.refresh();
+                                }
+                            }
+                        });
+                    }),
+                ))
+        });
     }
 
     fn bot_transcript(
@@ -1199,8 +1328,10 @@ impl Workbench {
         } else {
             ("未连接", p.dim)
         };
-        let local = bot.profile_id == crate::bot::LOCAL_PROFILE;
-        let address = if local {
+        let local = crate::bot::on_device(&bot.profile_id);
+        let address = if let Some(distro) = crate::bot::wsl::distribution(&bot.profile_id) {
+            format!("WSL · {distro}")
+        } else if local {
             "本机".to_owned()
         } else {
             host.map_or_else(|| "SSH 主机不可用".to_owned(), target)
@@ -1362,6 +1493,51 @@ impl Workbench {
                     ),
             )
     }
+}
+
+fn coordinator_options(
+    mut menu: PopupMenu,
+    owner: &WeakEntity<Workbench>,
+    room: Option<&str>,
+    distro: Option<&str>,
+    active: &CoordinatorChoice,
+) -> PopupMenu {
+    for cli in std::iter::once(None).chain(BotCli::BUILTINS.into_iter().map(Some)) {
+        let choice = CoordinatorChoice {
+            cli,
+            distribution: distro.map(str::to_owned),
+            executable: if active.cli == cli && active.distribution.as_deref() == distro {
+                active.executable.clone()
+            } else {
+                String::new()
+            },
+        };
+        let selected = &choice == active;
+        let room = room.map(str::to_owned);
+        menu = menu.item(
+            menu_action(
+                cli.map_or("自动选择", BotCli::label),
+                owner,
+                move |view, _, cx| {
+                    if room
+                        .as_ref()
+                        .is_some_and(|id| view.main_turns.contains_key(id))
+                    {
+                        return;
+                    }
+                    let result = view.change_bot_store(
+                        |store| store.choose_coordinator(room.as_deref(), choice.clone()),
+                        cx,
+                    );
+                    if let Err(error) = result {
+                        view.show_bot_ui_error(error, cx);
+                    }
+                },
+            )
+            .checked(selected),
+        );
+    }
+    menu
 }
 
 fn muted(text: impl Into<SharedString>, p: Palette) -> Div {
