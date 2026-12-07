@@ -77,7 +77,7 @@ pub fn open(cx: &mut App) {
     options.window_bounds = Some(WindowBounds::Windowed(window_bounds));
     options.window_min_size = Some(size(px(500.), px(460.)));
     if let Some(titlebar) = &mut options.titlebar {
-        titlebar.title = Some(format!("CapTerm {}", crate::updates::VERSION).into());
+        titlebar.title = Some("CapTerm".into());
     }
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workbench::new(settings, load_error, runtime, window, cx))

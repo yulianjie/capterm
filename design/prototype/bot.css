@@ -55,8 +55,6 @@
 
 /* 标题栏补充 */
 .ver { font: 11px/16px var(--font-mono); color: var(--muted); }
-.mode-switch { margin-left: 6px; }
-.mode-switch button { position: relative; padding: 0 12px; }
 .mode-switch .cnt { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--caution); color: #1D1400; font: 600 10.5px/16px var(--font-ui); text-align: center; }
 [data-theme="light"] .mode-switch .cnt { background: #C98500; color: #fff; }
 .titlebar .quick { flex: 0 1 420px; }
@@ -664,7 +662,7 @@
 .bapp[data-tier="xs"] .titlebar .quick, .bapp[data-tier="s"] .titlebar .quick-text { display: none; }
 .bapp[data-tier="s"] .titlebar .quick { flex: 0 0 auto; min-width: 0; }
 .bapp[data-tier="s"] .titlebar .quick .kbds { display: none; }
-.bapp[data-tier="xs"] .ver, .bapp[data-tier="xs"] .app-name { display: none; }
+.bapp[data-tier="xs"] .app-name { display: none; }
 .bapp[data-tier="xs"] .win-ctl span { width: 40px; }
 .bapp[data-tier="xs"] .flow-head { padding-left: 6px; gap: 6px; }
 .bapp[data-tier="xs"] .strip-h .counts .st span.lbl, .bapp[data-tier="s"] .strip-h .counts .st span.lbl { display: none; }

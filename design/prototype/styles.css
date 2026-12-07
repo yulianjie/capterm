@@ -175,7 +175,8 @@ kbd {
 .tb-left { display: flex; align-items: center; gap: 9px; flex: 1 1 0; min-width: 0; }
 .logo { width: 22px; height: 22px; display: block; flex: none; }
 .app-name { font-weight: 600; font-size: 13px; letter-spacing: 0.2px; }
-.tb-ws { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.mode-switch { margin-left: 6px; }
+.mode-switch button { position: relative; padding: 0 12px; }
 .quick {
   flex: 0 1 460px; min-width: 200px;
   height: 28px;
@@ -832,6 +833,10 @@ mark.hit.cur { background: var(--term-hit-cur); box-shadow: 0 0 0 1px var(--caut
 @media (max-width: 899px) {
   .app .workspace, .app[data-left="off"] .workspace { grid-template-columns: 0 0 minmax(0, 1fr) 1px 44px; }
   .pane-left { visibility: hidden; }
-  .tb-ws, .quick-text { display: none; }
+  .quick-text { display: none; }
   .quick { flex: 0 0 auto; min-width: 0; }
+}
+@media (width < 640px) {
+  .app .tb-left .app-name, .app .mode-switch .ml { display: none; }
+  .app .mode-switch button { padding: 0 8px; }
 }

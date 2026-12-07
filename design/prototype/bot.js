@@ -204,14 +204,7 @@
     const leftOn = S.L.left !== 'hidden' || S.navOverlay;
     const rightOn = !!panelMode();
     $('#titlebar').innerHTML = `
-      <div class="tb-left">
-        <svg class="logo" viewBox="0 0 22 22" aria-hidden="true"><circle cx="5" cy="16" r="2.6" fill="none" stroke="var(--route)" stroke-width="1.8"/><path d="M7.1 14.5 14.2 8.1" stroke="var(--route)" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.4" cy="6.2" r="3.4" fill="var(--route)"/></svg>
-        <span class="app-name">CapTerm</span>
-        <div class="seg-ctl mode-switch" role="tablist" aria-label="工作模式">
-          <button role="tab" aria-pressed="false" title="终端 (Ctrl+Shift+M)">${ic('square-terminal', 'sm')}<span class="ml">终端</span></button>
-          <button role="tab" aria-pressed="true" title="Bot (Ctrl+Shift+M)">${ic('bot', 'sm')}<span class="ml">Bot</span></button>
-        </div>
-      </div>
+      <capterm-identity class="tb-left" mode="bot"></capterm-identity>
       <button class="quick" title="搜索 (Ctrl+Shift+P)">${ic('search', 'sm')}<span class="quick-text">搜索会话、助手、任务和消息</span><span class="kbds"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd></span></button>
       <div class="tb-right">
         <button class="icon-btn" data-act="toggle-left" aria-pressed="${leftOn}" title="左栏 (Ctrl+Shift+E)">${ic('panel-left')}</button>

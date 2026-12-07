@@ -7,21 +7,14 @@
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="styles.css">
 <script src="icons.js"></script>
+<script src="workbench-identity.js" defer></script>
 <script src="data.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <div class="app" id="app">
   <header class="titlebar">
-    <div class="tb-left">
-      <svg class="logo" viewBox="0 0 22 22" aria-hidden="true">
-        <circle cx="5" cy="16" r="2.6" fill="none" stroke="var(--route)" stroke-width="1.8"/>
-        <path d="M7.1 14.5 14.2 8.1" stroke="var(--route)" stroke-width="1.8" stroke-linecap="round"/>
-        <circle cx="16.4" cy="6.2" r="3.4" fill="var(--route)"/>
-      </svg>
-      <span class="app-name">CapTerm</span>
-      <span class="tb-ws">默认工作区</span>
-    </div>
+    <capterm-identity class="tb-left" mode="terminal"></capterm-identity>
     <button class="quick" id="quick" title="命令面板 (Ctrl+Shift+P)">
       <svg class="i sm"><use href="#i-search"/></svg>
       <span class="quick-text">搜索会话、命令，或输入 user@host 快速连接</span>

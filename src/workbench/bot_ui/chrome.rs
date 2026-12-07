@@ -1,6 +1,6 @@
 use super::*;
 use crate::shortcuts::ShortcutAction;
-use crate::workbench::ui::{bot_brand_mark, chrome_icon_tool};
+use crate::workbench::ui::{app_logo, chrome_icon_tool};
 #[cfg(not(target_os = "windows"))]
 use gpui_kit::component::TitleBar;
 
@@ -24,15 +24,37 @@ pub(super) fn wait_badge(count: usize, p: Palette) -> Div {
 }
 
 impl Workbench {
-    pub(in crate::workbench) fn bot_mode_switch(
+    pub(in crate::workbench) fn titlebar_identity(
         &self,
         width: Pixels,
-        bot_view: bool,
         p: Palette,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
+        let compact = self.bot_width_tier(width) == 0;
+        row()
+            .gap(px(9.))
+            .child(app_logo())
+            .when(!compact, |brand| {
+                brand.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(ui_text(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
+                        .child("CapTerm"),
+                )
+            })
+            .child(
+                div()
+                    .ml(px(6.))
+                    .flex_shrink_0()
+                    .child(self.mode_switch(compact, p, cx)),
+            )
+    }
+
+    fn mode_switch(&self, compact: bool, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let bot_view = self.bot_mode;
         let (waiting, working) = if bot_view { (0, 0) } else { self.bot_counts() };
-        let compact = bot_view && self.bot_width_tier(width) == 0;
         row()
             .id("workbench-mode")
             .occlude()
@@ -295,25 +317,9 @@ impl Workbench {
             .flex_1()
             .gap(px(12.))
             .child(
-                row()
+                self.titlebar_identity(width, p, cx)
                     .flex_1()
-                    .gap(px(9.))
-                    .when(tier < 3, |r| r.flex_basis(auto()).flex_shrink_0())
-                    .child(bot_brand_mark(22., p))
-                    .when(tier > 0, |r| {
-                        r.child(
-                            div()
-                                .text_size(ui_text(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.ink)
-                                .child("CapTerm"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .ml(px(6.))
-                            .child(self.bot_mode_switch(width, true, p, cx)),
-                    ),
+                    .when(tier < 3, |r| r.flex_basis(auto()).flex_shrink_0()),
             )
             .when(tier > 0, |r| r.child(search))
             .child(

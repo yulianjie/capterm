@@ -199,43 +199,49 @@ impl Workbench {
                                 ))
                             })
                             .child(
-                                Textarea::new(&self.bot_ui.composer)
-                                    .aria_label("Bot 会话输入栏")
-                                    .appearance(false)
-                                    .bordered(false)
+                                div()
+                                    .relative()
                                     .w_full()
                                     .min_w_0()
-                                    .px(px(3.))
-                                    .pr(px(24.))
-                                    .py(px(0.))
-                                    .text_size(ui_text(13.))
-                                    .line_height(ui_text(20.))
-                                    .when_some(composer_h, |area, h| area.h(px(h))),
-                            )
-                            .child(
-                                div().absolute().top_1().right_1().child(
-                                    icon_tool(
-                                        "bot-expand-editor",
-                                        if expanded {
-                                            IconName::Minimize2
-                                        } else {
-                                            IconName::Maximize2
-                                        },
-                                        if expanded {
-                                            "收起编辑器"
-                                        } else {
-                                            "展开编辑器"
-                                        },
-                                        p,
+                                    .child(
+                                        Textarea::new(&self.bot_ui.composer)
+                                            .aria_label("Bot 会话输入栏")
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .w_full()
+                                            .min_w_0()
+                                            .px(px(3.))
+                                            .pr(px(32.))
+                                            .py(px(0.))
+                                            .text_size(ui_text(13.))
+                                            .line_height(ui_text(20.))
+                                            .when_some(composer_h, |area, h| area.h(px(h))),
                                     )
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
-                                            view.bot_ui.flow.expanded_editor =
-                                                !view.bot_ui.flow.expanded_editor;
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
+                                    .child(
+                                        div().absolute().top_1().right_1().child(
+                                            icon_tool(
+                                                "bot-expand-editor",
+                                                if expanded {
+                                                    IconName::Minimize2
+                                                } else {
+                                                    IconName::Maximize2
+                                                },
+                                                if expanded {
+                                                    "收起编辑器"
+                                                } else {
+                                                    "展开编辑器"
+                                                },
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(|view, _, _, cx| {
+                                                    view.bot_ui.flow.expanded_editor =
+                                                        !view.bot_ui.flow.expanded_editor;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                    ),
                             )
                             .child(
                                 row()
@@ -390,15 +396,22 @@ impl Workbench {
                     })),
                 )
             })
+            .when(!value.is_empty(), |row| {
+                row.child(
+                    icon_tool("clear-bot-model", IconName::RotateCcw, "恢复默认模型", p).on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.bot_ui
+                                .model
+                                .update(cx, |input, cx| input.clean(window, cx));
+                            view.focus_bot_composer(window, cx);
+                        }),
+                    ),
+                )
+            })
             .child(
-                icon_tool("clear-bot-model", IconName::X, "清除本轮任务模型", p)
-                    .disabled(value.is_empty())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.bot_ui
-                            .model
-                            .update(cx, |input, cx| input.clean(window, cx));
-                        view.focus_bot_composer(window, cx);
-                    })),
+                icon_tool("close-bot-model", IconName::X, "关闭模型输入", p).on_click(
+                    cx.listener(|view, _, window, cx| view.toggle_composer_model(window, cx)),
+                ),
             )
     }
 

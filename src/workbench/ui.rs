@@ -298,15 +298,15 @@ pub(super) fn profile_icon(custom: SessionIcon, protocol: Protocol) -> IconName 
     }
 }
 
-fn app_icon() -> Arc<Image> {
+pub(super) fn app_logo() -> impl IntoElement {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
+    let image = ICON.get_or_init(|| {
         Arc::new(Image::from_bytes(
             ImageFormat::Ico,
             include_bytes!("../../design/icon/capterm.ico").to_vec(),
         ))
-    })
-    .clone()
+    });
+    img(image.clone()).size(px(22.)).flex_shrink_0()
 }
 
 pub(super) fn icon_tool(
@@ -682,36 +682,11 @@ impl Workbench {
         } else {
             self.left_visible
         };
-        let logo = img(app_icon()).size(px(22.)).flex_shrink_0();
         TitleBar::new()
             .h(px(40.))
             .bg(p.app)
             .border_color(p.line)
-            .child(
-                row()
-                    .gap(px(8.))
-                    .flex_1()
-                    .child(logo)
-                    .when(width >= px(620.), |brand| {
-                        brand.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(ui_text(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .child("CapTerm"),
-                        )
-                    })
-                    .when(width >= px(1050.), |brand| {
-                        brand.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(ui_text(11.))
-                                .text_color(p.muted)
-                                .child(crate::updates::VERSION),
-                        )
-                    })
-                    .child(self.bot_mode_switch(width, false, p, cx)),
-            )
+            .child(self.titlebar_identity(width, p, cx).flex_1())
             .when(width >= px(700.), |bar| {
                 bar.child(
                     row()
