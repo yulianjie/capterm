@@ -1,3 +1,4 @@
+use super::super::conversation_settings::ConversationFields;
 use super::*;
 
 use gpui_kit::component::{Placement, checkbox::Checkbox};
@@ -6,6 +7,7 @@ struct NewRoomForm {
     title: Entity<InputState>,
     filter: Entity<InputState>,
     first: Entity<TextareaState>,
+    conversation: ConversationFields,
     members: RefCell<Vec<String>>,
     coordinator: RefCell<CoordinatorChoice>,
     error: RefCell<Option<String>>,
@@ -95,6 +97,7 @@ impl Workbench {
             title,
             filter,
             first,
+            conversation: ConversationFields::new("", "", window, cx),
             members: RefCell::new(members),
             coordinator: RefCell::new(self.bot_store.default_coordinator.clone()),
             error: RefCell::new(None),
@@ -157,7 +160,7 @@ impl Workbench {
                             ),
                     )
                     .child(view.new_room_fields(&form, &weak, w, cx, p))
-                    .child(view.new_room_actions(&form, &weak, cx, p))
+                    .footer(view.new_room_actions(&form, &weak, cx, p))
             });
         }
     }
@@ -169,9 +172,9 @@ impl Workbench {
         w: &Window,
         cx: &App,
         p: Palette,
-    ) -> impl IntoElement {
-        let fields = col()
-            .id("new-room-fields")
+    ) -> Div {
+        col()
+            .flex_shrink_0()
             .gap(px(14.))
             .px(px(20.))
             .pt(px(16.))
@@ -186,13 +189,17 @@ impl Workbench {
                             .text_size(ui_text(13.)),
                     ),
             )
-            .child(self.new_room_members(form, weak, w, cx, p))
             .child(
                 col()
                     .flex_shrink_0()
                     .child(room_field_label("主助手", "负责拆解、分派和汇总", p))
                     .child(self.new_room_coordinator(form, w, p)),
             )
+            .child(
+                form.conversation
+                    .render(form.coordinator.borrow().profile_id(), weak, p),
+            )
+            .child(self.new_room_members(form, weak, w, cx, p))
             .child(
                 col()
                     .flex_shrink_0()
@@ -208,20 +215,6 @@ impl Workbench {
                             .text_size(ui_text(13.)),
                     ),
             )
-            .children(
-                form.error
-                    .borrow()
-                    .iter()
-                    .map(|text| muted(text.clone(), p).text_color(p.warn)),
-            );
-        if form.fullscreen {
-            fields.into_any_element()
-        } else {
-            fields
-                .max_h((w.viewport_size().height - px(165.)).max(px(140.)))
-                .overflow_y_scroll()
-                .into_any_element()
-        }
     }
 
     fn new_room_members(
@@ -496,11 +489,13 @@ impl Workbench {
                                         .map_or_else(|| "本机".into(), |d| format!("WSL · {d}")),
                                 )
                                 .checked(location == choice.distribution)
-                                .on_click(move |_, w, _| {
+                                .on_click(move |_, w, cx| {
                                     let mut choice = form.coordinator.borrow_mut();
                                     if choice.distribution != location {
                                         choice.distribution.clone_from(&location);
                                         choice.executable.clear();
+                                        form.conversation.clear_directory(w, cx);
+                                        form.error.replace(None);
                                     }
                                     w.refresh();
                                 }),
@@ -574,7 +569,7 @@ impl Workbench {
             }
         };
         let cancel = form.clone();
-        row()
+        let actions = row()
             .flex_shrink_0()
             .w_full()
             .gap(px(8.))
@@ -614,7 +609,16 @@ impl Workbench {
                     .px(px(12.))
                     .disabled(form.first.read(cx).value().trim().is_empty())
                     .on_click(create(true)),
+            );
+        col()
+            .w_full()
+            .children(
+                form.error
+                    .borrow()
+                    .as_ref()
+                    .map(|text| muted(text.clone(), p).text_color(p.warn).px(px(16.))),
             )
+            .child(actions)
     }
 
     fn create_room_from_dialog(
@@ -642,10 +646,12 @@ impl Workbench {
         }
         let choice = form.coordinator.borrow().clone();
         let members = form.members.borrow().clone();
+        let (instructions, directory) = form.conversation.values(cx);
         match self.change_bot_store(
             |store| {
                 let id = store.create_conversation(&title)?;
                 store.choose_coordinator(Some(&id), choice)?;
+                store.configure_conversation(&id, instructions, directory)?;
                 let members = members
                     .into_iter()
                     .filter(|id| store.bots.iter().any(|b| &b.id == id))

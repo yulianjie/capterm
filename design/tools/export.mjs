@@ -31,7 +31,8 @@ export const boards = [
   { file: '16-bot-compact-light', page: 'bot.html', query: 'scene=group&theme=light', size: [1024, 720] },
   { file: '17-bot-narrow-dark', page: 'bot.html', query: 'scene=group&theme=dark&right=overlay', size: [820, 640] },
   { file: '18-bot-minimal-light', page: 'bot.html', query: 'scene=group&theme=light', size: [560, 760] },
-  { file: '19-bot-new-dark', page: 'bot.html', query: 'scene=new&theme=dark' }
+  { file: '19-bot-new-dark', page: 'bot.html', query: 'scene=new&theme=dark' },
+  { file: '20-bot-conversation-settings-light', page: 'bot.html', query: 'scene=group&theme=light&dialog=settings', size: [1024, 720] }
 ];
 
 const candidates = [

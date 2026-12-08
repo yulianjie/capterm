@@ -192,7 +192,7 @@
 <section class="blk" id="bot">
   <div class="wrap">
     <h2>Bot 协作工作台</h2>
-    <p class="lead">参考 Grok Bot「多个 Bot 一起干活」的方式：主助手负责拆解、分派和汇总，成员助手在各自的机器（本机、WSL、SSH 主机）上并行执行；交接、等待你决定、阶段汇总都在一条协作流里，右栏是任务板、调用图和成员。画板 12–19 由 Bot 原型导出，完整规则见 <a class="lnk" href="bot.md">bot.md</a>。</p>
+    <p class="lead">参考 Grok Bot「多个 Bot 一起干活」的方式：主助手负责拆解、分派和汇总，成员助手在各自的机器（本机、WSL、SSH 主机）上并行执行；交接、等待你决定、阶段汇总都在一条协作流里，右栏是任务板、调用图和成员。画板 12–20 由 Bot 原型导出，完整规则见 <a class="lnk" href="bot.md">bot.md</a>。</p>
     <div class="bot-actions"><a class="btn primary" href="prototype/bot.html">打开 Bot 原型</a><a class="btn" href="bot.md">Bot 设计说明</a></div>
 
     <h3 class="sub-h">按窗口宽度分 5 档</h3>
@@ -324,7 +324,8 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['12', '协作会话 · 浅色', '主助手把一句话拆成 5 项任务并声明依赖；数据库助手卡在「等待你决定」，部署助手把镜像安全扫描交接给验证助手。右栏停靠在任务板上时进度条默认收起，调用图左右分层。', '12-bot-group-light', 'scene=group&theme=light'],
     ['13', '任务详情 · 深色', '点开 #26：右栏切到详情（状态、负责、发起、位置、模型、原生会话 ID、完整动态），协作流里对应的工作卡高亮；进度条展开为每位助手一行。', '13-bot-task-dark', 'scene=task&theme=dark'],
     ['14', '私聊 · 浅色', '私聊直接派活给 ops-dev，不经过主助手、没有进度条；技能加载失败以「等待你处理」卡片给出重试或不用技能继续。右栏是助手资料和跨会话的历史任务。', '14-bot-dm-light', 'scene=dm&theme=light'],
-    ['19', '新建协作会话 · 深色', '勾选成员（显示各自状态与位置）、选择主助手的运行位置和 CLI，可附第一条消息；创建后直接开始第一轮。', '19-bot-new-dark', 'scene=new&theme=dark']
+    ['19', '新建协作会话 · 深色', '为主助手选择运行环境和 CLI，可设置工作目录、默认提示词，或附上第一条消息。', '19-bot-new-dark', 'scene=new&theme=dark'],
+    ['20', '会话设置 · 浅色', '从协作会话的齿轮打开，编辑或清空该会话的工作目录和默认提示词。', '20-bot-conversation-settings-light', 'scene=group&theme=light&dialog=settings']
   ];
   const botTiers = [
     ['15', '本轮完成 · 1280×800', 'L 档。执行过程折叠成一行，只留请求和汇总；成员页展开数据库助手，多跳位置按跳换行。', '15-bot-done-standard-dark', 'scene=done&theme=dark&tab=members', [1280, 800]],

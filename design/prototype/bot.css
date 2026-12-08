@@ -613,23 +613,36 @@
 .prail .rail-btn { width: 34px; height: 34px; }
 .prail .rail-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 
-/* 新建协作会话 */
+/* 新建协作会话与会话设置 */
 .ng { width: min(560px, calc(100vw - 32px)); }
+.ng.room-settings { width: min(448px, calc(100vw - 32px)); }
 .ng .dlg-body { padding: 14px 20px 6px; display: flex; flex-direction: column; gap: 14px; }
-.ng label.fl { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+.ng .dlg-body > * { flex-shrink: 0; }
+.ng .fl { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
 .ng .fl small { font-weight: 400; color: var(--muted); margin-left: 6px; }
 .ng .mpick { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg-input); }
 .ng .mpick .field { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; height: 32px; }
+.ng .mpick-list { max-height: 142px; overflow-y: auto; }
 .ng .mpick-row { display: grid; grid-template-columns: 15px 28px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; height: 46px; padding: 0 12px; border-top: 1px solid var(--line); --ring: var(--bg-input); }
 .ng .mpick-row:first-of-type { border-top: 0; }
 .ng .mpick-row:hover { background: var(--bg-hover); --ring: var(--bg-hover); }
+.ng .mpick-row[hidden] { display: none; }
 .ng .mpick-row .l1 { font-size: 13px; font-weight: 500; display: flex; gap: 6px; align-items: center; }
 .ng .mpick-row .l2 { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ng .mpick-row .where { font: 11px/16px var(--font-mono); color: var(--muted); white-space: nowrap; }
 .ng .mpick-foot { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); background: var(--bg-panel); }
 .ng .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ng select.field { color: var(--text); }
+.ng .room-path { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .ng .hint { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 17px; }
 .ng textarea.ta { width: 100%; min-height: 64px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg-input); padding: 7px 10px; font-size: 13px; line-height: 20px; resize: none; }
+.ng textarea#room-prompt { min-height: 82px; }
+.ng button:disabled { opacity: .45; cursor: default; }
+.room-picker-layer { position: absolute; inset: 0; display: grid; place-items: center; background: var(--overlay); }
+.ng.room-picker { width: min(540px, calc(100vw - 28px)); height: min(470px, calc(100vh - 72px)); }
+.ng.room-picker .room-folder-list { flex: 1; min-height: 0; overflow: auto; }
+.room-folder-list button { display: flex; width: 100%; justify-content: flex-start; }
+.new-room-empty { margin: 36px auto; color: var(--muted); }
 
 /* 拖动尺寸提示 */
 .size-tip { position: fixed; z-index: 90; pointer-events: none; padding: 3px 8px; border-radius: 5px; background: var(--bg-raised); box-shadow: var(--shadow-pop); font-size: 11.5px; color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -769,8 +782,7 @@
 .ng .mpick-row { cursor: pointer; }
 .ng .mpick-row .state { font-size: 11.5px; font-weight: 400; color: var(--muted); }
 .ng .mpick-row .state.caution-text { color: var(--caution); }
-html[data-tier="xs"] .layer.open { place-items: stretch; }
-html[data-tier="xs"] .dialog.ng { width: 100vw; height: 100vh; max-width: none; max-height: none; border-radius: 0; }
+html[data-tier="xs"] .dialog.ng:not(.room-settings, .room-picker) { width: 100vw; height: 100vh; max-width: none; max-height: none; border-radius: 0; }
 .dialog.pzoom { max-width: calc(100vw - 48px); }
 .pzoom-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-panel); --ring: var(--bg-panel); }
 .pzoom-body .gbody { margin: 8px 12px 12px; }

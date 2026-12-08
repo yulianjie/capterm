@@ -811,8 +811,11 @@ impl BotStore {
         instructions: String,
         working_dir: String,
     ) -> Result<()> {
-        ensure!(instructions.len() <= 64 * 1024, "默认指令不能超过 64 KiB。");
-        ensure!(!instructions.contains('\0'), "默认指令含有无效字符。");
+        ensure!(
+            instructions.len() <= 64 * 1024,
+            "默认提示词不能超过 64 KiB。"
+        );
+        ensure!(!instructions.contains('\0'), "默认提示词含有无效字符。");
         ensure!(working_dir.len() <= 4096, "工作目录过长。");
         ensure!(
             !working_dir.chars().any(char::is_control),

@@ -45,7 +45,8 @@ window.BOT_DATA = (function () {
   };
 
   const conversations = [
-    { id: 'c1', title: '发布 shop-api v0.2.2', members: ['deploy', 'verify', 'db', 'docs'], status: 'waiting', time: '09:18', preview: '数据库助手：迁移 0042 预计锁表 35–40 秒…', pinned: true },
+    { id: 'c1', title: '发布 shop-api v0.2.2', members: ['deploy', 'verify', 'db', 'docs'], status: 'waiting', time: '09:18', preview: '数据库助手：迁移 0042 预计锁表 35–40 秒…', pinned: true,
+      directory: 'C:\\Projects\\shop-api', prompt: '先核对迁移和回滚计划。\n最后列出验收结果和剩余风险。' },
     { id: 'c2', title: '算子 bf16 支持', members: ['opsdev', 'verify'], status: 'done', time: '昨天', preview: 'ops-dev：精度比对 36 组全部通过' },
     { id: 'c3', title: '迁移脚本评审', members: ['db', 'docs'], status: 'failed', time: '周五', preview: '数据库助手：连接 db-staging 超时' },
     { id: 'c4', title: '周报整理', members: ['docs'], status: 'done', time: '12-01', preview: '文档助手：周报已写入 weekly/2026-48.md' }

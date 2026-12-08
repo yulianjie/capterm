@@ -126,7 +126,7 @@
     answered: SCENE === 'done' ? '改为分批回填' : null,
     zoom: null, pan: { x: 0, y: 0 },
     gfull: false, pzoom: false,
-    dlg: SCENE === 'new',
+    dlg: SCENE === 'new' ? 'new' : P.get('dialog') === 'settings' && SCENE !== 'dm' ? 'settings' : null,
     menu: null
   };
   TIERS.forEach((t) => { S.leftPref[t] = DEF[t].left; S.rightPref[t] = DEF[t].right; });
@@ -225,7 +225,7 @@
     nav.className = 'nav' + (overlay ? ' overlay' : L.left === 'rail' ? ' as-rail' : '');
     nav.innerHTML = nav.hidden ? '' : !overlay && L.left === 'rail' ? navRail() : navFull(overlay);
   }
-  const selConv = (id) => SCENE !== 'dm' && id === 'c1';
+  const selConv = (id) => SCENE !== 'dm' && id === convs[0].id;
   const selBot = (id) => SCENE === 'dm' && id === 'opsdev';
   function navFull(overlay) {
     const sec = (key, title, count, body, caution) => `
@@ -308,11 +308,14 @@
     const nshow = { xl: 4, l: 4, m: 3, s: 3, xs: 0 }[t];
     const mem = conv.members;
     const avg = nshow ? `<button class="avg" data-act="tab" data-tab="members" title="成员：主助手、${mem.map((id) => bots[id].name).join('、')}">${mem.slice(0, nshow).map((id) => av(id, 24)).join('')}${mem.length > nshow ? `<span class="more">+${mem.length - nshow}</span>` : ''}</button>` : '';
+    const environment = conv.environment || '本机';
+    const cli = conv.cli || 'Codex CLI';
     const coord = t === 'xs' ? '' : t === 's'
-      ? `<button class="icon-btn" title="主助手 · 本机 · Codex CLI">${ic('star')}</button>`
-      : `<button class="coord-chip" title="主助手的运行环境和 CLI">${av('coord', 20)}<b>主助手</b><span class="sub">本机 · Codex CLI</span>${ic('chevron-down', 'xs')}</button>`;
+      ? `<button class="icon-btn" title="主助手 · ${esc(environment)} · ${esc(cli)}">${ic('star')}</button>`
+      : `<button class="coord-chip" title="主助手的运行环境和 CLI">${av('coord', 20)}<b>主助手</b><span class="sub">${esc(environment)} · ${esc(cli)}</span>${ic('chevron-down', 'xs')}</button>`;
     const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${waits.length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
-    h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${board}${more}`;
+    const settings = `<button class="icon-btn" data-act="room-settings" title="会话设置" aria-label="会话设置">${ic('settings')}</button>`;
+    h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${settings}${board}${more}`;
   }
 
   /* ============ 协作进度条（6.4） ============ */
@@ -323,7 +326,7 @@
   }
   function renderStrip() {
     const el = $('#strip');
-    if (SCENE === 'dm' || S.stripGone) { el.className = 'strip'; el.innerHTML = ''; return; }
+    if (SCENE === 'dm' || S.stripGone || convs[0].created) { el.className = 'strip'; el.innerHTML = ''; return; }
     if (SCENE === 'done') {
       el.className = 'strip';
       el.innerHTML = `<div class="strip-h"><span class="run done">${ic('circle-check')}第 3 轮已完成</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
@@ -560,7 +563,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         if (r.bottom > scTop + 4) { key = el.dataset.key; top = r.top; break; }
       }
     }
-    th.innerHTML = SCENE === 'dm' ? threadDm() : SCENE === 'done' ? threadDone() : threadLive();
+    const conv = convs[0];
+    th.innerHTML = conv.created
+      ? (conv.first ? msg('room-first', 'me', { to: toCoord(), body: esc(conv.first), time: '刚刚' }) : '<p class="new-room-empty">与主助手开始对话</p>')
+      : SCENE === 'dm' ? threadDm() : SCENE === 'done' ? threadDone() : threadLive();
     if (first || (atBottom && !o.anchor)) { sc.scrollTop = sc.scrollHeight; return; }
     const after = th.querySelector(`[data-key="${o.after || key}"]`);
     if (key && after) sc.scrollTop += after.getBoundingClientRect().top - top;
@@ -633,7 +639,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const dm = SCENE === 'dm';
     const tabs = dm
       ? [['tasks', '任务', dmTasks.length], ['detail', '详情']]
-      : [['tasks', '任务', tasks.length], ['members', '成员', convs[0].members.length + 1]].concat(S.sel ? [['detail', '详情']] : []);
+      : [['tasks', '任务', convs[0].created ? 0 : tasks.length], ['members', '成员', convs[0].members.length + 1]].concat(S.sel ? [['detail', '详情']] : []);
     const pin = mode === 'overlay' && canDock() ? `<button class="icon-btn" data-act="panel-pin" title="固定为停靠">${ic('pin')}</button>` : '';
     const close = mode === 'page' ? '' : `<button class="icon-btn" data-act="panel-close" title="${mode === 'docked' ? '收起 (Ctrl+Shift+B)' : '关闭 (Esc)'}">${ic(mode === 'docked' ? 'panel-right-close' : 'x')}</button>`;
     return `<div class="ptabs" role="tablist">
@@ -655,6 +661,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   const gzoom = () => `<div class="gzoom"><button class="icon-btn" data-act="gz" data-v="out" title="缩小 (Ctrl+滚轮)">${ic('zoom-out', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="in" title="放大 (Ctrl+滚轮)">${ic('zoom-in', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="fit" title="适应区域 (0)">${ic('scan', 'sm')}</button></div>`;
   function tasksTab(zoomed) {
     if (SCENE === 'dm') return `<div class="pscroll">${taskGroups(dmTasks)}</div>`;
+    if (convs[0].created) return '<div class="dempty">此范围暂无任务。</div>';
     return `<div class="ptool"><button class="field select">本轮${ic('chevron-down', 'xs')}</button><button class="icon-btn sm" title="筛选：负责人、状态">${ic('list-filter', 'sm')}</button><span class="sp"></span><div class="seg-ctl sm"><button data-act="view" data-v="list" aria-pressed="${S.view === 'list'}">列表</button><button data-act="view" data-v="tree" aria-pressed="${S.view === 'tree'}">树</button></div></div>
       ${graphSection(zoomed)}
       <div class="pscroll">${S.view === 'tree' ? taskTree() : taskGroups(tasks)}</div>`;
@@ -828,26 +835,94 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     el.innerHTML = items.map(([k, i, l]) => `<button class="rail-btn" data-act="prail" data-tab="${k}" aria-pressed="${cur === k}" title="${l}">${ic(i)}${k === 'tasks' && waits.length ? `<span class="num-badge">${waits.length}</span>` : ''}</button>`).join('');
   }
 
-  /* ============ 浮层：新建协作会话、放大 ============ */
+  /* ============ 浮层：会话表单、放大 ============ */
+  function conversationFields(room = {}) {
+    return `<div><label class="fl" for="room-directory">工作目录<small>可选</small></label>
+      <div class="room-path"><label class="field lg mono"><input id="room-directory" placeholder="留空时使用临时目录" value="${esc(room.directory || '')}" aria-describedby="room-directory-hint"></label><button class="btn" data-act="room-browse">浏览…</button></div>
+      <div id="room-directory-hint" class="hint">切换运行环境时会清空工作目录。</div>
+      <div id="room-directory-error" class="hint danger-text" role="alert" hidden>请输入当前运行环境中的绝对路径。</div></div>
+      <div><label class="fl" for="room-prompt">默认提示词<small>可选</small></label><textarea class="ta" id="room-prompt" placeholder="例如：先列出步骤，再按优先级说明风险。" aria-describedby="room-prompt-hint">${esc(room.prompt || '')}</textarea>
+      <div id="room-prompt-hint" class="hint">应用于当前会话。留空时使用主助手的内置指令。</div></div>`;
+  }
+
   function newDialog() {
-    const picked = ['deploy', 'verify', 'docs'];
+    const picked = convs[0].members;
     const rows = ['deploy', 'verify', 'db', 'docs', 'opsdev'].map((id) => {
       const b = bots[id], on = picked.includes(id);
-      return `<div class="mpick-row" role="checkbox" aria-checked="${on}" tabindex="0"><span class="check" aria-checked="${on}"></span>${av(id, 28, { pres: true })}<div class="mb"><div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.stateText)}</span></div><div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span></div>`;
+      return `<div class="mpick-row" role="checkbox" data-bot="${id}" aria-checked="${on}" tabindex="0"><span class="check" aria-checked="${on}"></span>${av(id, 28, { pres: true })}<div class="mb"><div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.stateText)}</span></div><div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span></div>`;
     }).join('');
     return `<div class="dialog ng" role="dialog" aria-modal="true" aria-labelledby="ng-title">
       <div class="dlg-head"><div class="tt"><div class="dlg-title" id="ng-title">新建协作会话</div><div class="dlg-desc">主助手只在会话成员之间派工；发送时 @ 其他助手会自动邀请。</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
       <div class="dlg-body">
-        <div><label class="fl">标题<small>可留空，用第一条消息生成</small></label><label class="field lg"><input placeholder="例如：发布 shop-api v0.2.3"></label></div>
-        <div><label class="fl">成员<small>已选 3 位，最多 8 位 · 默认勾选上次的成员</small></label>
-          <div class="mpick"><label class="field">${ic('search', 'sm')}<input placeholder="搜索助手、角色或主机"></label>${rows}
-            <div class="mpick-foot">${ic('eye-off', 'sm')}<span>还有 1 位已隐藏的助手</span><span class="sp"></span><button class="linkbtn">${ic('user-plus', 'xs')} 新建助手</button></div></div></div>
-        <div><label class="fl">主助手<small>负责拆解、分派和汇总，不直接修改项目</small></label>
-          <div class="row2"><button class="field select lg">${ic('laptop', 'sm')}<span class="grow">本机</span>${ic('chevron-down', 'xs')}</button><button class="field select lg">${ic('bot', 'sm')}<span class="grow">自动（Codex CLI）</span>${ic('chevron-down', 'xs')}</button></div></div>
-        <div><label class="fl">第一条消息<small>可选</small></label><textarea class="ta" placeholder="描述目标，@ 指定负责人；留空则只创建会话">v0.2.3 发 staging，流程同 v0.2.2。</textarea></div>
+        <div><label class="fl" for="room-title">标题<small>可留空，用第一条消息生成</small></label><label class="field lg"><input id="room-title" placeholder="例如：准备下一版发布"></label></div>
+        <div><div class="fl">主助手<small>负责拆解、分派和汇总</small></div>
+          <div class="row2"><select class="field lg" id="room-environment" aria-label="主助手运行位置"><option>本机</option><option>WSL · Ubuntu</option></select><select class="field lg" id="room-cli" aria-label="主助手 CLI"><option>自动选择 CLI</option><option>Codex CLI</option><option>Claude Code</option></select></div></div>
+        ${conversationFields()}
+        <div><div class="fl">成员<small>默认勾选上次的成员</small></div>
+          <div class="mpick"><label class="field">${ic('search', 'sm')}<input id="room-member-filter" placeholder="搜索助手、角色或主机"></label><div class="mpick-list">${rows}</div></div></div>
+        <div><label class="fl" for="room-first">第一条消息<small>可选</small></label><textarea class="ta" id="room-first" placeholder="描述目标，@ 指定负责人"></textarea></div>
       </div>
-      <div class="dlg-foot"><span class="note">${ic('info', 'sm')}成员可以随时在会话头邀请或移出</span><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn">创建会话</button><button class="btn primary">创建并发送</button></div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn" data-act="room-create">创建会话</button><button class="btn primary" data-act="room-create-send" disabled>创建并发送</button></div>
     </div>`;
+  }
+
+  function settingsDialog() {
+    return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="settings-title">会话设置</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body">${conversationFields(convs[0])}</div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="room-save">保存</button></div>
+    </div>`;
+  }
+
+  function roomDirectoryPicker() {
+    const wsl = ($('#room-environment')?.value || convs[0].environment || '本机').startsWith('WSL');
+    const paths = wsl ? ['/home/dev/projects', '/home/dev/projects/shop-api', '/home/dev/projects/capterm']
+      : ['C:\\Projects', 'C:\\Projects\\shop-api', 'C:\\Projects\\CapTerm'];
+    const current = $('#room-directory').value.trim() || paths[0];
+    $('.ng', $('#layer')).inert = true;
+    $('#layer').insertAdjacentHTML('beforeend', `<div class="room-picker-layer"><div class="dialog room-picker ng" role="dialog" aria-modal="true" aria-labelledby="room-picker-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="room-picker-title">选择工作目录</div></div><button class="icon-btn" data-act="room-browse-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body"><label class="field lg mono"><input id="room-picked-path" aria-label="当前目录" value="${esc(current)}"></label><div class="room-folder-list">${paths.map((path) => `<button class="btn ghost" data-act="room-pick-path" data-path="${esc(path)}">${ic('folder', 'sm')}${esc(path)}</button>`).join('')}</div></div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="room-browse-close">取消</button><button class="btn primary" data-act="room-browse-use">选择此目录</button></div>
+    </div></div>`);
+    $('#room-picked-path').focus();
+  }
+
+  function closeRoomDirectoryPicker() {
+    $('.room-picker-layer').remove();
+    $('.ng', $('#layer')).inert = false;
+    $('[data-act="room-browse"]').focus();
+  }
+
+  function savePrototypeRoom(create, send = false) {
+    const directory = $('#room-directory').value.trim();
+    const prompt = $('#room-prompt').value;
+    const environment = create ? $('#room-environment').value : convs[0].environment || '本机';
+    const isAbsolute = directory.startsWith('/') || (!environment.startsWith('WSL') && /^(?:[a-z]:[\\/]|\\\\)/i.test(directory));
+    if (directory && !isAbsolute) {
+      $('#room-directory-error').hidden = false;
+      $('#room-directory').focus();
+      return;
+    }
+    if (create) {
+      const first = $('#room-first').value.trim();
+      const title = $('#room-title').value.trim() || first.split('\n')[0].slice(0, 36) || '新会话';
+      convs.unshift({ id: 'created-' + convs.length, title, directory, prompt,
+        environment, cli: $('#room-cli').value,
+        members: $$('.mpick-row[aria-checked="true"]').map((row) => row.dataset.bot),
+        created: true, first: send ? first : '', preview: send ? first : '暂无消息', time: '刚刚' });
+      S.sel = null;
+      S.tab = 'tasks';
+      S.navOverlay = false;
+      S.dlg = null;
+      renderAll();
+      if (!send && first) { const input = $('#cmp-input'); input.value = first; sizeTextarea(); }
+    } else {
+      Object.assign(convs[0], { directory, prompt });
+      S.dlg = null;
+      renderLayer();
+      $('[data-act="room-settings"]').focus();
+    }
   }
   function zoomDialog() {
     const title = S.tab === 'members' ? '成员' : S.tab === 'detail' ? '详情' : '任务板 · 第 3 轮';
@@ -856,7 +931,15 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
   function renderLayer() {
     const layer = $('#layer');
-    if (S.dlg) { layer.className = 'layer open'; layer.innerHTML = newDialog(); return; }
+    if (S.dlg) {
+      if (layer.dataset.form === S.dlg) return;
+      layer.dataset.form = S.dlg;
+      layer.className = 'layer open';
+      const dialog = S.dlg === 'settings' ? settingsDialog : newDialog;
+      layer.innerHTML = dialog();
+      return;
+    }
+    delete layer.dataset.form;
     if (S.pzoom) { layer.className = 'layer open'; layer.innerHTML = zoomDialog(); $$('.gbody', layer).forEach(drawGraph); return; }
     layer.className = 'layer';
     layer.innerHTML = '';
@@ -971,7 +1054,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
   function closeTop() {
     if (S.menu) closeMenu();
-    else if (S.dlg) { S.dlg = false; renderLayer(); }
+    else if ($('.room-picker-layer')) closeRoomDirectoryPicker();
+    else if (S.dlg) { S.dlg = null; renderLayer(); }
     else if (S.pzoom) { S.pzoom = false; renderLayer(); }
     else if (S.gfull) { S.gfull = false; renderGfull(); }
     else if (S.navOverlay || S.panelOverlay) { S.navOverlay = false; S.panelOverlay = false; renderAll(); }
@@ -1050,8 +1134,20 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     mention: (a) => { closeMenu(); mention(a.dataset.v); },
     fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); $('#cmp-to').innerHTML = cmpTo(ta.value); sizeTextarea(); },
     send: () => send(),
-    new: () => { closeMenu(); S.dlg = true; renderLayer(); },
-    'dlg-close': () => { S.dlg = false; renderLayer(); }
+    new: () => { closeMenu(); S.dlg = 'new'; renderLayer(); },
+    'room-settings': () => { S.dlg = 'settings'; renderLayer(); $('#room-directory').focus(); },
+    'room-browse': roomDirectoryPicker,
+    'room-browse-close': closeRoomDirectoryPicker,
+    'room-pick-path': (a) => { $('#room-picked-path').value = a.dataset.path; },
+    'room-browse-use': () => {
+      $('#room-directory').value = $('#room-picked-path').value.trim();
+      $('#room-directory-error').hidden = true;
+      closeRoomDirectoryPicker();
+    },
+    'room-create': () => savePrototypeRoom(true),
+    'room-create-send': () => savePrototypeRoom(true, true),
+    'room-save': () => savePrototypeRoom(false),
+    'dlg-close': () => { S.dlg = null; renderLayer(); }
   };
   function send() {
     const ta = $('#cmp-input');
@@ -1070,11 +1166,23 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (menuHit && S.menu === menuHit && e.target.closest('button')) closeMenu();
   });
   document.addEventListener('input', (e) => {
+    if (e.target.id === 'room-first') $('[data-act="room-create-send"]').disabled = !e.target.value.trim();
+    if (e.target.id === 'room-directory') $('#room-directory-error').hidden = true;
+    if (e.target.id === 'room-member-filter') {
+      const query = e.target.value.trim().toLowerCase();
+      $$('.mpick-row').forEach((row) => { row.hidden = !row.textContent.toLowerCase().includes(query); });
+    }
     if (e.target.id !== 'cmp-input') return;
     $('#cmp-to').innerHTML = cmpTo(e.target.value);
     sizeTextarea();
     const v = e.target.value, p = e.target.selectionStart;
     if (v[p - 1] === '@') atMenu(e.target);
+  });
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'room-environment') {
+      $('#room-directory').value = '';
+      $('#room-directory-error').hidden = true;
+    }
   });
   document.addEventListener('click', (e) => {
     const r = e.target.closest('.mpick-row');
@@ -1091,7 +1199,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (e.ctrlKey && e.shiftKey && k === 'b') { e.preventDefault(); toggleRight(); }
     else if (e.ctrlKey && e.shiftKey && k === 'j') { e.preventDefault(); gotoAsk(); }
     else if (e.ctrlKey && e.shiftKey && k === 'l') { e.preventDefault(); toggleTheme(); }
-    else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); S.dlg = true; renderLayer(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); ACT.new(); }
     else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input').focus(); }
     else if (e.key === 'Escape') closeTop();
     else if (e.target.id === 'cmp-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
