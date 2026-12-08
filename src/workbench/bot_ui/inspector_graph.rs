@@ -358,7 +358,7 @@ impl Workbench {
                                 .child(if index == 0 {
                                     panel_user_avatar(24. * scale, p)
                                 } else {
-                                    super::navigation::coordinator_avatar(24. * scale, p)
+                                    self.coordinator_avatar(24. * scale, p)
                                 })
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.open_bot_turn_inspector(&room, &turn, window, cx);

@@ -7,12 +7,15 @@ mod navigation;
 mod notices;
 mod room;
 mod shell;
+mod task_avatar;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
@@ -152,6 +155,45 @@ impl BotWorkspaceUi {
 }
 
 impl Workbench {
+    fn choose_bot_avatar_image(
+        &self,
+        title: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(
+            &mut Self,
+            Option<anyhow::Result<Arc<Image>>>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        let runtime = self.runtime.handle().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let loaded = match prompt.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => Some(
+                        runtime
+                            .spawn_blocking(move || crate::bot::avatar_image::read_local(&path))
+                            .await
+                            .context("读取头像图片失败")
+                            .and_then(|result| result),
+                    ),
+                    None => None,
+                },
+                Ok(Err(error)) => Some(Err(error)),
+                _ => None,
+            };
+            let _ = view.update_in(cx, |view, window, cx| on_done(view, loaded, window, cx));
+        })
+        .detach();
+    }
+
     pub(super) fn focus_bot_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.bot_ui.composer.focus_handle(cx).focus(window, cx);
     }

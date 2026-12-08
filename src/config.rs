@@ -443,6 +443,8 @@ pub struct BotLayout {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_mode: Option<StartupMode>,
     pub bot_layout: BotLayout,
     pub bot_completion_notifications: bool,
     pub profiles: Vec<ConnectionProfile>,
@@ -499,6 +501,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            startup_mode: None,
             bot_layout: Default::default(),
             bot_completion_notifications: true,
             profiles: Vec::new(),
@@ -549,6 +552,25 @@ impl Default for Settings {
             transfer_conflict: TransferConflictPreference::Ask,
             transfer_preserve_metadata: true,
             file_edit_limit_mb: 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    #[default]
+    Bot,
+    Terminal,
+}
+
+impl StartupMode {
+    pub(crate) const OPTIONS: [Self; 2] = [Self::Bot, Self::Terminal];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bot => "Bot 模式",
+            Self::Terminal => "终端模式",
         }
     }
 }
@@ -1704,6 +1726,20 @@ fn resolve_jumps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_mode_is_unset_in_old_profiles_and_round_trips_after_selection() {
+        let mut settings: Settings = serde_json::from_str(r#"{"light":true}"#).unwrap();
+        assert_eq!(settings.startup_mode, None);
+        assert_eq!(StartupMode::default(), StartupMode::Bot);
+        for mode in StartupMode::OPTIONS {
+            settings.startup_mode = Some(mode);
+            let json = serde_json::to_string(&settings).unwrap();
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.startup_mode, Some(mode));
+            assert!(restored.light);
+        }
+    }
 
     #[test]
     fn legacy_settings_default_to_ten_thousand_scrollback_rows() {

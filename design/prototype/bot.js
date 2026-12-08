@@ -63,18 +63,18 @@
     if (id === 'me') return `<span class="av round me s${size}" title="你">你</span>`;
     const b = bots[id];
     if (b.coordinator) {
-      return `<span class="av round coord s${size}" title="主助手">${LOGO}${size >= 20 ? `<span class="star">${ic('star')}</span>` : ''}</span>`;
+      return `<span class="av round coord s${size}" title="主助手">${b.avatarImage ? avatarPicture(b.avatarImage, '主助手头像') : LOGO}${size >= 20 ? `<span class="star">${ic('star')}</span>` : ''}</span>`;
     }
     const latin = /^[A-Za-z]/.test(b.initial);
     const working = o.pres && b.state === 'working';
     const pres = o.pres && !working ? `<span class="pres ${b.state}"></span>` : '';
-    return `<span class="av s${size}${latin ? ' latin' : ''}${working ? ' working' : ''}" data-tone="${b.tone}" title="${esc(b.name)}">${b.initial}${pres}</span>`;
+    return `<span class="av s${size}${latin ? ' latin' : ''}${working ? ' working' : ''}" data-tone="${b.tone}" title="${esc(b.name)}">${b.avatarImage ? avatarPicture(b.avatarImage, '助手头像') : b.initial}${pres}</span>`;
   }
   // 协作会话的群头像：成员首字 2 × 2 拼合
   function gav(members, size, badge) {
     const m = members.slice(0, 4);
     const style = m.length === 1 ? 'grid-template-columns:1fr' : m.length === 2 ? 'grid-template-rows:1fr' : '';
-    const cells = m.map((id, i) => `<i data-tone="${bots[id].tone}"${m.length === 3 && i === 0 ? ' style="grid-row:span 2"' : ''}>${bots[id].initial.charAt(0)}</i>`).join('');
+    const cells = m.map((id, i) => `<i data-tone="${bots[id].tone}"${m.length === 3 && i === 0 ? ' style="grid-row:span 2"' : ''}>${bots[id].avatarImage ? avatarPicture(bots[id].avatarImage, '') : bots[id].initial.charAt(0)}</i>`).join('');
     return `<span class="gav${size === 32 ? ' s32' : ''}" style="${style}">${cells}${badge || ''}</span>`;
   }
   const convIcon = (s) => (s === 'waiting' ? st('waiting', false) : s === 'running' ? st('running', false) : s === 'failed' ? st('failed', false) : '');
@@ -126,6 +126,7 @@
     answered: SCENE === 'done' ? '改为分批回填' : null,
     zoom: null, pan: { x: 0, y: 0 },
     gfull: false, pzoom: false,
+    takeovers: new Set(),
     dlg: SCENE === 'new' ? 'new' : P.get('dialog') === 'settings' && SCENE !== 'dm' ? 'settings' : null,
     menu: null
   };
@@ -299,7 +300,7 @@
         </div>
         <span class="sp"></span>
         <button class="icon-btn" title="在终端中打开 ops-dev 的工作目录">${ic('square-terminal')}</button>
-        <button class="icon-btn" title="编辑助手">${ic('square-pen')}</button>
+        <button class="icon-btn" data-act="assistant-edit" data-bot="opsdev" title="编辑助手">${ic('square-pen')}</button>
         ${docked ? '' : `<button class="icon-btn" data-act="board" title="助手资料 (Ctrl+Shift+B)">${ic('panel-right-open')}</button>`}
         ${more}`;
       return;
@@ -311,8 +312,8 @@
     const environment = conv.environment || '本机';
     const cli = conv.cli || 'Codex CLI';
     const coord = t === 'xs' ? '' : t === 's'
-      ? `<button class="icon-btn" title="主助手 · ${esc(environment)} · ${esc(cli)}">${ic('star')}</button>`
-      : `<button class="coord-chip" title="主助手的运行环境和 CLI">${av('coord', 20)}<b>主助手</b><span class="sub">${esc(environment)} · ${esc(cli)}</span>${ic('chevron-down', 'xs')}</button>`;
+      ? `<button class="icon-btn" data-act="coordinator-menu" title="主助手 · ${esc(environment)} · ${esc(cli)}">${av('coord', 20)}</button>`
+      : `<button class="coord-chip" data-act="coordinator-menu" title="主助手设置">${av('coord', 20)}<b>主助手</b><span class="sub">${esc(environment)} · ${esc(cli)}</span>${ic('chevron-down', 'xs')}</button>`;
     const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${waits.length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
     const settings = `<button class="icon-btn" data-act="room-settings" title="会话设置" aria-label="会话设置">${ic('settings')}</button>`;
     h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${settings}${board}${more}`;
@@ -355,7 +356,7 @@
     if (t.status === 'waiting') act = `<span class="act waiting">${ic('circle-pause')}<span class="tx">等待你：确认迁移方式</span><button class="btn xs" data-act="goto-ask">去处理</button></span>`;
     else if (t.status === 'running') act = `<span class="act running${/[㐀-鿿]/.test(t.activity) ? ' ui' : ''}">${ic('loader-circle')}<span class="tx">${esc(t.activity)}</span></span>`;
     else act = `<span class="act queued">${ic('circle')}<span class="tx">${esc(t.activity || t.dep)}</span></span>`;
-    return `<div class="lane" data-act="lane" data-task="${t.id}" title="#${t.id} ${esc(t.title)}">${av(t.owner, 20)}<span class="who">${esc(b.name)}</span><span class="task"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></span>${act}<span class="tm${t.status === 'waiting' ? ' caution' : ''}">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
+    return `<div class="lane" data-act="lane" data-task="${t.id}" title="#${t.id} ${esc(t.title)}">${taskAvatar(t, 20)}<span class="who">${esc(b.name)}</span><span class="task"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></span>${act}<span class="tm${t.status === 'waiting' ? ' caution' : ''}">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
   }
 
   /* ============ 消息流（6.5） ============ */
@@ -409,7 +410,7 @@
       const t = T(id), b = bots[t.owner];
       return `<div class="plan-row" data-act="open-task" data-task="${id}">
         <span class="id">#${id}</span>
-        <span class="own">${av(t.owner, 20)}<span class="nm">${esc(b.name)}</span></span>
+        <span class="own">${taskAvatar(t, 20)}<span class="nm">${esc(b.name)}</span></span>
         <span class="tt">${esc(t.title)}${t.dep && t.status === 'queued' ? `<small>${t.dep}</small>` : ''}</span>
         ${st(t.status)}
         <span class="tm">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
@@ -439,7 +440,7 @@
         ${w.all ? `<button class="btn xs ghost" data-act="work-all" data-task="${id}">${ic('chevron-right', 'xs chev')}${all ? '只看最近 3 条' : `展开全部动态（${w.total} 条）`}</button>` : `<span class="muted cnt-note">最近 3 条 · 共 ${w.total} 条</span>`}
         <span class="sp"></span>
         ${t.status === 'running' ? `<button class="btn xs ghost">${ic('circle-stop', 'xs')}停止</button>` : ''}
-        <button class="btn xs">${ic('square-terminal', 'xs')}在终端中接管</button>
+        ${takeoverButton(t, 'btn xs')}
       </div></div>`;
   }
   function handoffCard() {
@@ -469,7 +470,7 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
         <button class="btn" data-act="answer" data-v="跳过迁移">跳过迁移</button>
       </div>
       <div class="ask-reply"><label class="field">${ic('message-square-text', 'sm')}<input placeholder="补充说明（可选），例如：每批 5000 行，夜间执行"></label><button class="btn" data-act="answer" data-v="按补充说明处理">回复</button></div>
-      <div class="ask-sec"><button class="linkbtn">${ic('square-terminal')}在终端中接管</button><button class="linkbtn secondary">${ic('scroll-text')}查看 CLI 日志</button><span class="sp"></span><span class="muted">回答后 #21 在同一原生会话中继续</span></div>
+      <div class="ask-sec">${takeoverButton(T(21), 'linkbtn')}<button class="linkbtn secondary">${ic('scroll-text')}查看 CLI 日志</button><span class="sp"></span><span class="muted">回答后 #21 在同一原生会话中继续</span></div>
     </div>`;
   }
 
@@ -686,7 +687,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (t.caller !== 'coord' && t.caller !== 'me') l2 = `<span class="tx">由 ${esc(bots[t.caller].name)} 转派</span>`;
     else if (t.status === 'queued') l2 = `<span class="tx">${esc(t.dep)}</span>`;
     else l2 = `<span class="tx">${esc(t.report || '')}</span>`;
-    const who = SCENE === 'dm' ? `<span class="own">${esc(t.conv)}</span><span>·</span>` : `${av(t.owner, 16)}<span class="own">${esc(b.name)}</span><span>·</span>`;
+    const who = SCENE === 'dm' ? `<span class="own">${esc(t.conv)}</span><span>·</span>` : `${taskAvatar(t, 16)}<span class="own">${esc(b.name)}</span><span>·</span>`;
     const sel = S.sel && S.sel.kind === 'task' && S.sel.id === t.id;
     return `<div class="trow${child ? ' child' : ''}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<div class="tb"><div class="l1"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><div class="l2">${who}${l2}</div></div><span class="tm">${t.status === 'queued' ? '' : t.elapsed || ''}</span></div>`;
   }
@@ -712,6 +713,21 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     return S.sel.kind === 'task' ? taskDetail(S.sel.id) : botDetail(S.sel.id);
   }
   const SESS = { 21: 'b7e2c1d0-…-4f9a', 22: '0199f3a2-…-c41e', 23: '—', 25: '6a1d0e77-…-90b2', 26: 'ses_01JF8Q2N…7KD2', 30: '0199f7c4-…-2be8' };
+  const TASK_AVATARS = {
+    code: ['代码', 'square-terminal', 'indigo'], review: ['检查', 'search', 'teal'],
+    document: ['文档', 'file-text', 'violet'], tool: ['工具', 'wrench', 'coral']
+  };
+  function taskAvatar(task, size) {
+    if (task.avatarImage) return `<span class="av s${size} custom-task-avatar"><img src="${esc(task.avatarImage)}" alt="自定义任务头像"></span>`;
+    const preset = TASK_AVATARS[task.avatar];
+    if (!preset) return av(task.owner, size);
+    return `<span class="av s${size}" data-tone="${preset[2]}" title="${preset[0]}">${ic(preset[1], 'sm')}</span>`;
+  }
+  function takeoverButton(task, cls) {
+    const session = SESS[task.id] && SESS[task.id] !== '—';
+    const label = S.takeovers.has(task.id) ? '取消等待接管' : task.status === 'running' ? '结束后在终端接管' : '在终端中接管';
+    return `<button class="${cls}" data-act="task-takeover" data-task="${task.id}" ${session ? '' : 'disabled title="没有可恢复的原生会话"'}>${ic('square-terminal', 'sm')}${label}</button>`;
+  }
   function taskDetail(id) {
     const t = T(id), b = bots[t.owner], w = D.work[id];
     const caller = t.caller === 'coord' ? `${av('coord', 16)}主助手` : t.caller === 'me' ? `${av('me', 16)}你` : `${av(t.caller, 16)}${esc(bots[t.caller].name)}，转派自 <button class="tchip" data-act="open-task" data-task="${t.parent}"><span class="id">#${t.parent}</span></button>`;
@@ -721,7 +737,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     return `<div class="dhead"><button class="icon-btn" data-act="detail-back" title="返回任务列表">${ic('chevron-left')}</button><div class="ttl">${st(t.status, false)}<span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><span class="sp"></span>${live ? `<button class="icon-btn" title="停止">${ic('circle-stop')}</button>` : `<button class="icon-btn" title="重试">${ic('rotate-ccw')}</button>`}<button class="icon-btn" title="更多：复制任务 ID、改派、在终端中打开">${ic('ellipsis')}</button></div>
       <dl class="dmeta">
         <dt>状态</dt><dd>${st(t.status)}${t.report ? `<span class="muted">${esc(t.report)}</span>` : ''}</dd>
-        <dt>负责</dt><dd>${av(t.owner, 16)}${esc(b.name)}</dd>
+        <dt>负责</dt><dd>${taskAvatar(t, 16)}${esc(b.name)}<button class="linkbtn" data-act="task-avatar-menu" data-task="${id}">更换任务头像</button></dd>
         <dt>发起</dt><dd>${caller}</dd>
         <dt>位置</dt><dd class="mono">${esc(fullLoc(b))}</dd>
         <dt>模型</dt><dd>${esc(b.cli)} · ${esc(b.model)}<span class="muted">助手默认</span></dd>
@@ -730,12 +746,14 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       </dl>
       <div class="dtabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" data-act="dtab" data-v="${k}" aria-selected="${S.dtab === k}">${l}</button>`).join('')}</div>
       <div class="dbody">${detailBody(t, w)}</div>
-      <div class="dfoot"><button class="btn">${ic('square-terminal', 'sm')}在终端中接管</button><button class="btn ghost">${ic('folder-open', 'sm')}打开目录</button><span class="sp"></span><button class="icon-btn" title="复制任务 ID">${ic('copy')}</button></div>`;
+      <div class="dfoot">${takeoverButton(t, 'btn')}<button class="btn ghost">${ic('folder-open', 'sm')}打开目录</button><span class="sp"></span><button class="icon-btn" title="复制任务 ID">${ic('copy')}</button>${S.takeovers.has(id) ? '<small class="takeover-note">当前任务继续运行。退出后打开原生会话。</small>' : ''}</div>`;
   }
   function detailBody(t, w) {
     if (S.dtab === 'activity') {
       if (!w) return `<div class="dempty">${t.status === 'queued' ? '任务开始后，这里实时显示命令、文件修改和工具调用。' : '没有记录到动态。'}</div>`;
-      return wlines(w.all || w.lines, !!w.all);
+      const lines = w.all || w.lines;
+      const sample = { st: 'run', k: 'cmd', time: '09:17:12', dur: '1.2 秒', text: '正在核对镜像摘要并记录验收结果\nregistry.example.test/shop/api@sha256:8ffe9c3912ea79c84080c942710afba6972e99097af083c91e5e328c69d43d4b' };
+      return wlines(t.id === 26 ? [sample, ...lines] : lines, true);
     }
     if (S.dtab === 'reply') {
       return t.status === 'done' ? `<div class="dtext"><p>${esc((t.report || '').replace('助手报告：已完成 · ', ''))}。</p></div>` : `<div class="dempty">任务结束后显示助手的回复（Markdown）。</div>`;
@@ -763,7 +781,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         <div class="psec"><h4>历史任务<span class="sp"></span><span class="seg-ctl sm"><button aria-pressed="false">本会话</button><button aria-pressed="true">所有会话</button></span></h4>
           ${hist.map((t) => `<div class="hrow" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<span class="tx">#${t.id} ${esc(t.title)}</span><span class="tm">${t.elapsed || ''}</span><span class="sub">${esc(t.conv || convs[0].title)}</span></div>`).join('')}</div>
       </div>
-      <div class="dfoot">${SCENE === 'dm' ? '' : `<button class="btn">${ic('message-square', 'sm')}私聊</button>`}<button class="btn ghost">${ic('square-pen', 'sm')}编辑</button><span class="sp"></span><button class="btn ghost">${ic('square-terminal', 'sm')}在终端中打开</button></div>`;
+      <div class="dfoot">${SCENE === 'dm' ? '' : `<button class="btn">${ic('message-square', 'sm')}私聊</button>`}<button class="btn ghost" data-act="assistant-edit" data-bot="${id}">${ic('square-pen', 'sm')}编辑助手</button><span class="sp"></span><button class="btn ghost">${ic('square-terminal', 'sm')}在终端中打开</button></div>`;
   }
 
   /* ---------- 调用图：横向分层，节点紧凑（面板 ≥ 480px 时显示标题） ---------- */
@@ -800,7 +818,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       const p = pos[t.id];
       if (!p) continue;
       const sel = S.sel && S.sel.kind === 'task' && S.sel.id === t.id;
-      nodes.push(`<button class="gnode ${t.status}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}" style="left:${p.x}px;top:${p.y}px;width:${NW}px" title="#${t.id} ${esc(t.title)} · ${esc(bots[t.owner].name)} · ${ST[t.status][1]}">${av(t.owner, 18)}<span class="id">#${t.id}</span>${wide ? `<span class="nm">${esc(t.title)}</span>` : ''}${st(t.status, false)}</button>`);
+      nodes.push(`<button class="gnode ${t.status}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}" style="left:${p.x}px;top:${p.y}px;width:${NW}px" title="#${t.id} ${esc(t.title)} · ${esc(bots[t.owner].name)} · ${ST[t.status][1]}">${taskAvatar(t, 18)}<span class="id">#${t.id}</span>${wide ? `<span class="nm">${esc(t.title)}</span>` : ''}${st(t.status, false)}</button>`);
     }
     canvas.style.width = Wd + 'px';
     canvas.style.height = Ht + 'px';
@@ -874,6 +892,117 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     </div>`;
   }
 
+  const avatarPicture = (src, alt) => `<img class="identity-picture" src="${esc(src)}" alt="${esc(alt)}">`;
+  const ASSISTANT_COLORS = { indigo: '靛', violet: '紫', teal: '青绿', sand: '沙', coral: '珊瑚', slate: '石板' };
+  function assistantAvatarPreview() {
+    const draft = S.assistantDraft;
+    return `<span class="av s40" data-tone="${esc(draft.tone || 'indigo')}">${draft.avatarImage ? avatarPicture(draft.avatarImage, '助手头像预览') : esc(Array.from(draft.name.trim())[0] || '助')}</span>`;
+  }
+  function assistantFormDialog() {
+    const draft = S.assistantDraft;
+    const title = draft.id ? '编辑助手' : '新建助手';
+    const field = (id, label, value, placeholder = '') => `<div><label class="fl" for="assistant-${id}">${label}</label><label class="field lg"><input id="assistant-${id}" name="${id}" value="${esc(value)}" placeholder="${placeholder}"></label></div>`;
+    return `<div class="dialog ng assistant-form" role="dialog" aria-modal="true" aria-labelledby="assistant-form-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="assistant-form-title">${title}</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body"><div class="assistant-fields">
+        <div class="assistant-avatar-field"><div class="fl">助手头像</div>
+          <div class="assistant-avatar-actions"><div data-assistant-avatar>${assistantAvatarPreview()}</div><button class="btn" data-act="assistant-avatar-file">${ic('folder-open', 'sm')}选择图片…</button><button class="btn ghost" data-act="assistant-avatar-reset" ${draft.avatarImage ? '' : 'hidden'}>恢复默认头像</button></div>
+          <div class="hint">PNG、JPG 或 WebP，最多 8 MiB。</div></div>
+        ${field('where', '运行环境', draft.where)}
+        ${field('dir', '工作目录', draft.dir, '选择助手的工作目录')}
+        <div class="row2">${field('cli', 'CLI', draft.cli)}${field('model', '默认模型', draft.model)}</div>
+        ${field('name', '助手名称', draft.name, '例如 部署助手')}
+        ${field('role', '角色', draft.role, '例如 发布验证')}
+        <div><label class="fl" for="assistant-tone">默认头像颜色</label><select class="field lg" id="assistant-tone" name="tone">${Object.entries(ASSISTANT_COLORS).map(([key, value]) => `<option value="${key}" ${draft.tone === key ? 'selected' : ''}>${value}</option>`).join('')}</select></div>
+        <div><label class="fl" for="assistant-desc">助手介绍</label><textarea id="assistant-desc" class="ta" name="desc">${esc(draft.desc)}</textarea></div>
+      </div><aside class="assistant-form-preview"><div class="fl">预览</div><div class="assistant-preview-card"><div data-assistant-avatar>${assistantAvatarPreview()}</div><strong data-assistant-name>${esc(draft.name)}</strong><small data-assistant-cli>${esc(draft.where)} · ${esc(draft.cli)}</small></div></aside></div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="assistant-save" ${draft.name.trim() ? '' : 'disabled'}>${draft.id ? '保存' : '创建助手'}</button></div>
+    </div>`;
+  }
+
+  function openAssistantForm(id, sample = false) {
+    closeMenu();
+    S.assistantDraft = id ? { ...bots[id] } : { name: '', role: '', where: '本机', dir: '', cli: 'Codex CLI', model: '', tone: 'indigo', desc: '' };
+    if (sample) S.assistantDraft.avatarImage = '../icon/archive/captain-cap.png';
+    S.dlg = 'assistant';
+    renderLayer();
+  }
+
+  function updateAssistantPreview() {
+    $$('[data-assistant-avatar]').forEach((el) => { el.innerHTML = assistantAvatarPreview(); });
+    $('[data-assistant-name]').textContent = S.assistantDraft.name.trim();
+    $('[data-assistant-cli]').textContent = `${S.assistantDraft.where} · ${S.assistantDraft.cli}`;
+    $('[data-act="assistant-avatar-reset"]').hidden = !S.assistantDraft.avatarImage;
+    $('[data-act="assistant-save"]').disabled = !S.assistantDraft.name.trim();
+  }
+
+  function revokeAvatar(src) { if (src?.startsWith('blob:')) URL.revokeObjectURL(src); }
+  function updateAssistantAvatar(src) {
+    const draft = S.assistantDraft;
+    if (draft.avatarImage !== bots[draft.id]?.avatarImage) revokeAvatar(draft.avatarImage);
+    draft.avatarImage = src;
+    updateAssistantPreview();
+  }
+
+  function closeForm() {
+    const draft = S.assistantDraft;
+    if (S.dlg === 'assistant' && draft.avatarImage !== bots[draft.id]?.avatarImage) revokeAvatar(draft.avatarImage);
+    if (S.dlg === 'coordinator-avatar' && S.coordinatorAvatar !== bots.coord.avatarImage) revokeAvatar(S.coordinatorAvatar);
+    S.assistantDraft = null;
+    S.coordinatorAvatar = null;
+    S.dlg = null;
+    renderLayer();
+  }
+
+  function pickAvatarImage(apply) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp';
+    input.addEventListener('change', () => {
+      const file = input.files[0];
+      if (!file) return;
+      if (!input.accept.split(',').includes(file.type) || file.size > 8 * 1024 * 1024) {
+        toast('请选择 8 MiB 以内的 PNG、JPG 或 WebP 图片。');
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => apply(url);
+      image.onerror = () => { revokeAvatar(url); toast('无法读取头像图片。'); };
+      image.src = url;
+    }, { once: true });
+    input.click();
+  }
+
+  function coordinatorAvatarPreview() {
+    return `<span class="av round coord s40">${S.coordinatorAvatar ? avatarPicture(S.coordinatorAvatar, '主助手头像预览') : LOGO}<span class="star">${ic('star')}</span></span>`;
+  }
+
+  function coordinatorAvatarDialog() {
+    return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="coordinator-avatar-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="coordinator-avatar-title">主助手头像</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body"><div class="assistant-avatar-field">
+        <div class="assistant-avatar-actions"><div id="coordinator-avatar-preview">${coordinatorAvatarPreview()}</div><button class="btn" data-act="coordinator-avatar-file">${ic('folder-open', 'sm')}选择图片…</button><button class="btn ghost" data-act="coordinator-avatar-reset" ${S.coordinatorAvatar ? '' : 'hidden'}>恢复默认头像</button></div>
+        <div class="hint">PNG、JPG 或 WebP，最多 8 MiB。头像适用于所有协作会话。</div>
+      </div></div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="coordinator-avatar-save">保存</button></div>
+    </div>`;
+  }
+
+  function openCoordinatorAvatar(sample = false) {
+    closeMenu();
+    S.coordinatorAvatar = sample ? '../icon/archive/captain-cap.png' : bots.coord.avatarImage;
+    S.dlg = 'coordinator-avatar';
+    renderLayer();
+  }
+
+  function updateCoordinatorAvatar(url) {
+    if (S.coordinatorAvatar !== bots.coord.avatarImage) revokeAvatar(S.coordinatorAvatar);
+    S.coordinatorAvatar = url;
+    $('#coordinator-avatar-preview').innerHTML = coordinatorAvatarPreview();
+    $('[data-act="coordinator-avatar-reset"]').hidden = !url;
+  }
+
   function roomDirectoryPicker() {
     const wsl = ($('#room-environment')?.value || convs[0].environment || '本机').startsWith('WSL');
     const paths = wsl ? ['/home/dev/projects', '/home/dev/projects/shop-api', '/home/dev/projects/capterm']
@@ -935,7 +1064,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       if (layer.dataset.form === S.dlg) return;
       layer.dataset.form = S.dlg;
       layer.className = 'layer open';
-      const dialog = S.dlg === 'settings' ? settingsDialog : newDialog;
+      const dialog = S.dlg === 'settings' ? settingsDialog : S.dlg === 'assistant' ? assistantFormDialog
+        : S.dlg === 'coordinator-avatar' ? coordinatorAvatarDialog : newDialog;
       layer.innerHTML = dialog();
       return;
     }
@@ -1055,7 +1185,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function closeTop() {
     if (S.menu) closeMenu();
     else if ($('.room-picker-layer')) closeRoomDirectoryPicker();
-    else if (S.dlg) { S.dlg = null; renderLayer(); }
+    else if (S.dlg) closeForm();
     else if (S.pzoom) { S.pzoom = false; renderLayer(); }
     else if (S.gfull) { S.gfull = false; renderGfull(); }
     else if (S.navOverlay || S.panelOverlay) { S.navOverlay = false; S.panelOverlay = false; renderAll(); }
@@ -1076,7 +1206,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     bot: (a) => {
       const id = a.dataset.bot;
       if (id === 'opsdev' && SCENE !== 'dm') { location.search = `?scene=dm&theme=${S.theme}`; return; }
-      if (bots[id].coordinator) return;
+      if (bots[id].coordinator) { openCoordinatorAvatar(); return; }
       S.sel = { kind: 'bot', id };
       S.navOverlay = false;
       openPanel('detail');
@@ -1128,7 +1258,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'at-menu': (a) => atMenu(a),
     'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button><button>${ic('sparkles', 'sm')}模型：默认<span class="sub">指定…</span></button><button>${ic('paperclip', 'sm')}附件</button>`),
     'at-menu-from-plus': () => atMenu($('[data-act="plus-menu"]')),
-    'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button>${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
+    'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button data-act="assistant-new">${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
     'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button><button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div><button>${ic('package', 'sm')}归档</button><button class="danger-text">${ic('trash', 'sm')}删除</button>`),
     'fold-all': () => { const any = Object.values(S.turns).some(Boolean); [1, 2, 3].forEach((n) => (S.turns[n] = !any)); renderThread(); },
     mention: (a) => { closeMenu(); mention(a.dataset.v); },
@@ -1147,7 +1277,60 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'room-create': () => savePrototypeRoom(true),
     'room-create-send': () => savePrototypeRoom(true, true),
     'room-save': () => savePrototypeRoom(false),
-    'dlg-close': () => { S.dlg = null; renderLayer(); }
+    'task-avatar-menu': (a) => openMenu(a, `<button data-act="task-avatar-file" data-task="${a.dataset.task}">${ic('folder-open', 'sm')}选择本地图片…</button><div class="sep"></div>` + Object.entries(TASK_AVATARS).map(([id, [label, symbol]]) => `<button data-act="task-avatar-set" data-task="${a.dataset.task}" data-avatar="${id}">${ic(symbol, 'sm')}${label}</button>`).join('') + `<button data-act="task-avatar-set" data-task="${a.dataset.task}">使用助手头像</button>`),
+    'task-avatar-file': (a) => {
+      const task = T(+a.dataset.task);
+      closeMenu();
+      pickAvatarImage((url) => { revokeAvatar(task.avatarImage); task.avatarImage = url; renderAll(); });
+    },
+    'task-avatar-set': (a) => {
+      const task = T(+a.dataset.task);
+      if (task.avatarImage) URL.revokeObjectURL(task.avatarImage);
+      task.avatarImage = null;
+      task.avatar = a.dataset.avatar;
+      closeMenu();
+      renderAll();
+    },
+    'task-takeover': (a) => {
+      const id = +a.dataset.task;
+      if (S.takeovers.delete(id)) { renderAll(); return; }
+      if (T(id).status === 'running') { S.takeovers.add(id); renderAll(); }
+      else toast('在原工作目录中恢复原生会话。');
+    },
+    'assistant-new': () => openAssistantForm(),
+    'coordinator-menu': (a) => openMenu(a, `<button data-act="coordinator-avatar-open">${ic('folder-open', 'sm')}主助手头像…</button>`),
+    'coordinator-avatar-open': () => openCoordinatorAvatar(),
+    'coordinator-avatar-file': () => pickAvatarImage((url) => {
+      if (S.dlg === 'coordinator-avatar') updateCoordinatorAvatar(url);
+      else revokeAvatar(url);
+    }),
+    'coordinator-avatar-reset': () => updateCoordinatorAvatar(null),
+    'coordinator-avatar-save': () => {
+      if (bots.coord.avatarImage !== S.coordinatorAvatar) revokeAvatar(bots.coord.avatarImage);
+      bots.coord.avatarImage = S.coordinatorAvatar;
+      closeForm();
+      renderAll();
+    },
+    'assistant-edit': (a) => openAssistantForm(a.dataset.bot),
+    'assistant-avatar-file': () => {
+      const draft = S.assistantDraft;
+      pickAvatarImage((url) => {
+        if (S.assistantDraft === draft) updateAssistantAvatar(url);
+        else revokeAvatar(url);
+      });
+    },
+    'assistant-avatar-reset': () => updateAssistantAvatar(null),
+    'assistant-save': () => {
+      const draft = S.assistantDraft;
+      const id = draft.id || `assistant-${Object.keys(bots).length}`;
+      if (bots[id]?.avatarImage !== draft.avatarImage) revokeAvatar(bots[id]?.avatarImage);
+      bots[id] = { state: 'idle', stateText: '待命 · 本机', kind: 'local', host: '本机', ...draft, id,
+        name: draft.name.trim(), initial: Array.from(draft.name.trim())[0] || '助' };
+      draft.id = id;
+      closeForm();
+      renderAll();
+    },
+    'dlg-close': closeForm
   };
   function send() {
     const ta = $('#cmp-input');
@@ -1166,6 +1349,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (menuHit && S.menu === menuHit && e.target.closest('button')) closeMenu();
   });
   document.addEventListener('input', (e) => {
+    if (S.dlg === 'assistant' && e.target.closest('.assistant-fields') && e.target.name) {
+      S.assistantDraft[e.target.name] = e.target.value;
+      updateAssistantPreview();
+    }
     if (e.target.id === 'room-first') $('[data-act="room-create-send"]').disabled = !e.target.value.trim();
     if (e.target.id === 'room-directory') $('#room-directory-error').hidden = true;
     if (e.target.id === 'room-member-filter') {
@@ -1374,6 +1561,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (FL === 'open' && (S.tier === 's' || S.tier === 'xs')) S.navOverlay = true;
     $('#scrim').dataset.act = 'scrim';
     renderAll();
+    if (P.get('dialog') === 'new-assistant') openAssistantForm();
+    if (P.get('dialog') === 'edit-assistant') openAssistantForm('opsdev', true);
+    if (P.get('dialog') === 'coordinator-avatar') openCoordinatorAvatar(true);
     const sc = $('#thread-scroll');
     sc.scrollTop = sc.scrollHeight;
     if (SCENE === 'task') {

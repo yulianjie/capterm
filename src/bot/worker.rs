@@ -452,6 +452,24 @@ pub(super) fn candidate_dirs() -> Vec<PathBuf> {
     directories
 }
 
+pub(crate) fn interactive_local_command(
+    cli: BotCli,
+    executable: &str,
+    directory: &Path,
+) -> Result<Vec<String>> {
+    let launch = find_executable(cli, executable, directory, &candidate_dirs())?;
+    let command = launch.command();
+    let command = command.as_std();
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|value| {
+            let value = value.to_str().context("CLI 路径不是 UTF-8")?;
+            super::validate_line(value, "CLI 路径", 4096)?;
+            Ok(value.to_owned())
+        })
+        .collect()
+}
+
 #[cfg(not(windows))]
 pub(super) fn resolve_launch(cli: BotCli, directories: &[PathBuf]) -> Option<Launch> {
     use std::os::unix::fs::PermissionsExt;

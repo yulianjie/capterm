@@ -316,6 +316,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<String> {
+        let old_avatar = self
+            .bot_store
+            .bots
+            .iter()
+            .find(|bot| bot.id == definition.id)
+            .and_then(|bot| bot.avatar.clone());
         let quick = if crate::bot::on_device(&definition.profile_id) {
             None
         } else {
@@ -342,6 +348,9 @@ impl Workbench {
             },
             cx,
         )?;
+        if let Some(image) = old_avatar {
+            self.release_unused_avatar(image, cx);
+        }
         self.bot_summaries.remove(&id);
         if summarize {
             // The creation dialog closes after this method returns. Let any SSH
@@ -358,6 +367,12 @@ impl Workbench {
     }
 
     pub(super) fn delete_bot_definition(&mut self, id: &str, cx: &mut Context<Self>) -> Result<()> {
+        let old_avatar = self
+            .bot_store
+            .bots
+            .iter()
+            .find(|bot| bot.id == id)
+            .and_then(|bot| bot.avatar.clone());
         self.change_bot_store(
             |store| {
                 store.delete_definition(id)?;
@@ -366,8 +381,26 @@ impl Workbench {
             },
             cx,
         )?;
+        if let Some(image) = old_avatar {
+            self.release_unused_avatar(image, cx);
+        }
         self.bot_summaries.remove(id);
         Ok(())
+    }
+
+    pub(super) fn release_unused_avatar(&self, image: Arc<Image>, cx: &mut App) {
+        let assistant_uses_image = self.bot_store.coordinator_avatar.as_ref() == Some(&image)
+            || self
+                .bot_store
+                .bots
+                .iter()
+                .any(|bot| bot.avatar.as_ref() == Some(&image));
+        let task_uses_image = self.bot_store.conversations.iter().flat_map(|room| &room.tasks).any(|task| {
+            matches!(&task.avatar, Some(crate::bot::board::TaskAvatar::Image(used)) if used == &image)
+        });
+        if !assistant_uses_image && !task_uses_image {
+            image.remove_asset(cx);
+        }
     }
 
     pub(super) fn start_addressed_task(
@@ -467,6 +500,17 @@ impl Workbench {
         self.open_bot_task_terminal(room, task_id, false, window, cx)
     }
 
+    pub(super) fn bot_takeover_label(&self, task: &crate::bot::board::BoardTask) -> &'static str {
+        if self.bot_handoffs.contains_key(&task.id) {
+            return "打开接管终端";
+        }
+        match task.run_id.as_deref() {
+            Some(id) if self.bot_takeovers.contains_key(id) => "取消等待接管",
+            Some(id) if self.bot_runs.contains_key(id) => "结束后在终端接管",
+            _ => "在终端中接管",
+        }
+    }
+
     pub(super) fn takeover_bot_task(
         &mut self,
         room: &str,
@@ -474,73 +518,57 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.validate_bot_takeover(room, task_id)?;
-        let task = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.task(task_id))
-            .context("任务已不存在。")?;
-        let run_id = task.run_id.clone().context("任务没有原生会话。")?;
-        let run = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.runs.iter().find(|r| r.id == run_id))
-            .context("任务运行记录已不存在。")?;
-        ensure!(
-            run.native_session_id().is_some(),
-            "该任务没有可恢复的原生 CLI 会话。"
-        );
-        if !run.status.is_running() {
-            return self.open_bot_task_terminal(room, task_id, true, window, cx);
+        if let Some(&tab) = self.bot_handoffs.get(task_id) {
+            self.select_tab(tab, window, cx);
+            self.set_bot_mode(false, window, cx);
+            return Ok(());
         }
-        self.cancel_bot_task(&run_id, cx);
-        let room = room.to_owned();
-        let task_id = task_id.to_owned();
-        cx.spawn_in(window, async move |view, cx| {
-            for _ in 0..120 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                let result = view.update_in(cx, |view, window, cx| {
-                    let running = view.bot_runs.contains_key(&run_id);
-                    if running {
-                        return false;
-                    }
-                    let status = view
-                        .bot_store
-                        .conversations
-                        .iter()
-                        .find(|r| r.id == room)
-                        .and_then(|r| r.runs.iter().find(|r| r.id == run_id))
-                        .map(|r| r.status);
-                    if status != Some(BotRunStatus::Cancelled) {
-                        view.bot_problem = Some("无法确认原任务已停止，未打开接管终端。".into());
-                    } else if let Err(error) =
-                        view.open_bot_task_terminal(&room, &task_id, true, window, cx)
-                    {
-                        view.bot_problem = Some(format!("无法接管任务：{error:#}"));
-                    }
-                    cx.notify();
-                    true
-                });
-                if result.unwrap_or(true) {
-                    return;
-                }
-            }
-            let _ = view.update(cx, |view, cx| {
-                view.bot_problem = Some("等待任务停止超时，未打开接管终端。".into());
-                cx.notify();
-            });
-        })
-        .detach();
-        Ok(())
+        if let Some(run) = self.bot_takeovers.iter().find_map(|(id, resume)| {
+            (resume.room == room && resume.task == task_id).then(|| id.clone())
+        }) {
+            self.bot_takeovers.remove(&run);
+            self.announce("已取消等待接管。", cx);
+            return Ok(());
+        }
+        let resume = self.validate_bot_takeover(room, task_id)?;
+        if self.bot_runs.contains_key(&resume.run) {
+            self.bot_takeovers.insert(resume.run.clone(), resume);
+            self.announce("当前任务继续运行。退出后将在终端中恢复原生会话。", cx);
+            Ok(())
+        } else {
+            self.open_bot_task_terminal(room, task_id, true, window, cx)
+        }
     }
 
-    fn validate_bot_takeover(&self, room: &str, task_id: &str) -> Result<()> {
+    fn open_scheduled_bot_takeover(
+        &mut self,
+        run_id: &str,
+        status: BotRunStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(resume) = self.bot_takeovers.remove(run_id) else {
+            return;
+        };
+        let result = (|| {
+            ensure!(
+                status != BotRunStatus::Interrupted,
+                "无法确认原执行已退出。"
+            );
+            let current = self.validate_bot_takeover(&resume.room, &resume.task)?;
+            ensure!(
+                current.run == resume.run && current.session == resume.session,
+                "原生会话已变化。"
+            );
+            self.open_bot_task_terminal(&resume.room, &resume.task, true, window, cx)
+        })();
+        if let Err(error) = result {
+            self.bot_problem = Some(format!("无法在终端中恢复：{error:#}"));
+            cx.notify();
+        }
+    }
+
+    fn validate_bot_takeover(&self, room: &str, task_id: &str) -> Result<BotResume> {
         let thread = self
             .bot_store
             .conversations
@@ -576,22 +604,19 @@ impl Workbench {
         let session = run
             .native_session_id()
             .context("该任务没有可恢复的原生 CLI 会话。")?;
-        bot.cli.resume_args(session)?;
-        bot.cli.invocation(
-            &bot.executable,
-            Some(session),
-            run.model.as_deref(),
-            Vec::new(),
-        )?;
+        bot.cli
+            .interactive_resume_args(session, run.model.as_deref())?;
         ensure!(
-            run.model.is_none()
-                || !matches!(
-                    bot.cli,
-                    crate::bot::BotCli::Dsh | crate::bot::BotCli::OpenCode
-                ),
-            "此 CLI 指定模型的原生接管尚不支持，请在任务目录中手动恢复。"
+            run.status != BotRunStatus::Interrupted,
+            "无法确认原执行已退出。"
         );
-        Ok(())
+        Ok(BotResume {
+            room: room.to_owned(),
+            task: task_id.to_owned(),
+            run: run.id.clone(),
+            session: session.to_owned(),
+            model: run.model.clone(),
+        })
     }
 
     fn open_bot_task_terminal(
@@ -602,9 +627,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if resume {
-            self.validate_bot_takeover(room, task_id)?;
-        }
+        let resume = resume
+            .then(|| self.validate_bot_takeover(room, task_id))
+            .transpose()?;
         let thread = self
             .bot_store
             .conversations
@@ -619,26 +644,6 @@ impl Workbench {
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?
             .clone();
-        let resume = if resume {
-            let run = thread
-                .runs
-                .iter()
-                .find(|r| Some(r.id.as_str()) == task.run_id.as_deref())
-                .context("任务运行记录已不存在。")?;
-            ensure!(!run.status.is_running(), "请先停止当前执行。");
-            Some(BotResume {
-                room: room.to_owned(),
-                task: task_id.to_owned(),
-                run: run.id.clone(),
-                session: run
-                    .native_session_id()
-                    .context("任务没有原生会话。")?
-                    .to_owned(),
-                model: run.model.clone(),
-            })
-        } else {
-            None
-        };
         self.open_bot_terminal(bot, resume, None, window, cx)
     }
 
@@ -698,7 +703,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if let Some(origin) = &resume {
-            self.validate_bot_takeover(&origin.room, &origin.task)?;
+            let validated = self.validate_bot_takeover(&origin.room, &origin.task)?;
             let current = self
                 .bot_store
                 .conversations
@@ -707,12 +712,14 @@ impl Workbench {
                 .and_then(|r| r.task(&origin.task))
                 .context("任务已不存在。")?;
             ensure!(
-                current.run_id.as_deref() == Some(&origin.run)
-                    && current.status != crate::bot::board::TaskStatus::Running,
+                validated.run == origin.run
+                    && validated.session == origin.session
+                    && validated.model == origin.model
+                    && !current.status.is_active(),
                 "该任务已经重新开始，请使用当前任务的会话。"
             );
             ensure!(
-                !self.bot_handoffs.contains(&origin.task),
+                !self.bot_handoffs.contains_key(&origin.task),
                 "正在为该任务打开接管终端。"
             );
         }
@@ -734,85 +741,70 @@ impl Workbench {
                 sq(path)
             }
         };
-        let mut args = session
-            .as_ref()
-            .map(|id| bot.cli.resume_args(id))
+        let args = session
+            .map(|id| {
+                bot.cli
+                    .interactive_resume_args(id, model.map(String::as_str))
+            })
             .transpose()?
             .unwrap_or_default();
-        if let Some(model) = model {
-            ensure!(
-                session.is_some()
-                    && !matches!(
-                        bot.cli,
-                        crate::bot::BotCli::Dsh | crate::bot::BotCli::OpenCode
-                    ),
-                "无法安全恢复指定模型。"
-            );
-            bot.cli.invocation(
-                &bot.executable,
-                session.map(String::as_str),
-                Some(model),
-                Vec::new(),
-            )?;
-            args.extend(["--model".to_owned(), model.clone()]);
-        }
-        let remote_resume = session
-            .as_ref()
-            .map(|_| {
-                format!(
-                    " && {} {}",
-                    unix_path(executable),
-                    args.iter().map(|arg| sq(arg)).collect::<Vec<_>>().join(" ")
-                )
-            })
-            .unwrap_or_default();
+        let remote_resume = session.map(|_| {
+            unix_resume_command(
+                &unix_path(&bot.working_dir),
+                &unix_path(executable),
+                args.iter().map(|arg| sq(arg)).collect(),
+            )
+        });
         let (id, command) = if let Some(distro) = crate::bot::wsl::distribution(&bot.profile_id) {
-            let shell = if cfg!(windows) {
-                local::LocalShell::PowerShell
-            } else {
-                local::LocalShell::Default
-            };
-            let id = self.start_local_tab(shell, window, cx);
-            let command = if cfg!(windows) {
-                let command = if session.is_some() {
-                    format!("cd -- {}{}", unix_path(&bot.working_dir), remote_resume)
-                } else {
-                    format!(
-                        "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -i",
-                        unix_path(&bot.working_dir)
-                    )
-                };
-                format!("wsl.exe -d {} -- sh -lc {}\r", pq(distro), pq(&command))
-            } else {
-                anyhow::bail!("此平台不支持 WSL。");
-            };
-            (id, command)
+            ensure!(cfg!(windows), "此平台不支持 WSL。");
+            let command = remote_resume.unwrap_or_else(|| {
+                format!(
+                    "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -i",
+                    unix_path(&bot.working_dir)
+                )
+            });
+            let id = self.start_local_tab(local::LocalShell::PowerShell, window, cx);
+            (
+                id,
+                format!("wsl.exe -d {} -- sh -lc {}\r", pq(distro), pq(&command)),
+            )
         } else if bot.profile_id == LOCAL_PROFILE {
             let shell = if cfg!(windows) {
                 local::LocalShell::PowerShell
             } else {
                 local::LocalShell::Default
             };
-            let id = self.start_local_tab(shell, window, cx);
-            let command = if cfg!(windows) {
-                let tail = session
-                    .as_ref()
-                    .map(|_| {
-                        format!(
-                            "; if ($?) {{ & {} {} }}",
-                            pq(executable),
-                            args.iter().map(|arg| pq(arg)).collect::<Vec<_>>().join(" ")
-                        )
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "Set-Location -LiteralPath {}{}\r",
-                    pq(&bot.working_dir),
-                    tail
-                )
+            let directory = crate::bot::worker::local_directory(&bot.working_dir)?;
+            let path = directory.to_str().context("本机工作目录不是 UTF-8")?;
+            let command = if session.is_some() {
+                let mut launch = crate::bot::worker::interactive_local_command(
+                    bot.cli,
+                    &bot.executable,
+                    &directory,
+                )?;
+                launch.extend(args);
+                if cfg!(windows) {
+                    let call = launch
+                        .iter()
+                        .map(|arg| pq(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(
+                        "try {{ Set-Location -LiteralPath {} -ErrorAction Stop; & {call}; if (-not $?) {{ Write-Warning 'CapTerm: CLI session resume failed.' }} }} catch {{ Write-Warning $_ }}\r",
+                        pq(path)
+                    )
+                } else {
+                    let mut launch = launch.iter().map(|arg| sq(arg));
+                    let executable = launch.next().context("找不到 CLI 可执行文件。")?;
+                    let command = unix_resume_command(&sq(path), &executable, launch.collect());
+                    format!("sh -c {}\r", sq(&command))
+                }
+            } else if cfg!(windows) {
+                format!("Set-Location -LiteralPath {}\r", pq(path))
             } else {
-                format!("cd -- {}{}\r", sq(&bot.working_dir), remote_resume)
+                format!("cd -- {}\r", sq(path))
             };
+            let id = self.start_local_tab(shell, window, cx);
             (id, command)
         } else {
             let profile = self
@@ -842,11 +834,13 @@ impl Workbench {
                 None
             };
             let id = self.start_ssh_tab(profile, password, window, cx)?;
-            let directory = unix_path(&bot.working_dir);
-            (id, format!("cd -- {}{}\r", directory, remote_resume))
+            let command = remote_resume
+                .map(|command| format!("sh -c {}\r", sq(&command)))
+                .unwrap_or_else(|| format!("cd -- {}\r", unix_path(&bot.working_dir)));
+            (id, command)
         };
         if let Some(origin) = &resume {
-            self.bot_handoffs.insert(origin.task.clone());
+            self.bot_handoffs.insert(origin.task.clone(), id);
         }
         self.select_tab(id, window, cx);
         self.set_bot_mode(false, window, cx);
@@ -899,11 +893,9 @@ impl Workbench {
                     Err(_) => return,
                 }
             }
-            let _ = view.update_in(cx, |v, window, c| {
-                if let Some(origin) = &resume {
-                    v.bot_handoffs.remove(&origin.task);
-                }
+            let _ = view.update(cx, |v, c| {
                 if let Err(error) = result {
+                    v.release_bot_handoff(id);
                     v.announce(error, c);
                 } else if let Some(origin) = resume {
                     let room = origin.room;
@@ -916,32 +908,19 @@ impl Workbench {
                                 .find(|r| r.id == room)
                                 .context("会话已不存在。")?;
                             let row = thread.task(&task).context("任务已不存在。")?;
-                            let (turn_id, seq, waiting) = (
-                                row.turn_id.clone(),
-                                row.seq,
-                                row.status == crate::bot::board::TaskStatus::WaitingUser,
-                            );
+                            let (turn_id, seq) = (row.turn_id.clone(), row.seq);
                             if let Some(turn) = thread.turn_mut(&turn_id) {
                                 turn.record_event(
-                                    format!("你在终端中接管了 #{seq}"),
+                                    format!("已向终端发送 #{seq} 的会话恢复命令"),
                                     Some(task.clone()),
-                                );
-                            }
-                            if waiting {
-                                store.finish_task(
-                                    &room,
-                                    &task,
-                                    crate::bot::board::TaskStatus::Cancelled,
-                                    Some("已在终端中接管。".into()),
                                 );
                             }
                             Ok(())
                         },
                         c,
                     );
-                    match result {
-                        Ok(()) => v.settle_bot_round(&room, window, c),
-                        Err(e) => v.announce(format!("无法保存接管记录：{e:#}"), c),
+                    if let Err(e) = result {
+                        v.announce(format!("无法保存接管记录：{e:#}"), c);
                     }
                 }
                 v.release_idle_bot_store();
@@ -949,6 +928,14 @@ impl Workbench {
         })
         .detach();
         Ok(())
+    }
+
+    pub(super) fn release_bot_handoff(&mut self, tab: u64) {
+        let original = self.bot_handoffs.len();
+        self.bot_handoffs.retain(|_, id| *id != tab);
+        if self.bot_handoffs.len() != original {
+            self.release_idle_bot_store();
+        }
     }
 
     pub(super) fn cancel_bot_task(&mut self, run_id: &str, cx: &mut Context<Self>) {
@@ -1093,6 +1080,7 @@ impl Workbench {
                     self.bot_problem = Some(format!("无法保存任务结果：{error:#}"));
                 }
                 self.worker_finished(&task.conversation, &id, window, cx);
+                self.open_scheduled_bot_takeover(&id, status, window, cx);
             }
         }
         if update_notices {
@@ -1102,6 +1090,13 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+fn unix_resume_command(directory: &str, executable: &str, args: Vec<String>) -> String {
+    let args = args.join(" ");
+    format!(
+        "if cd -- {directory}; then {executable} {args} || printf '%s\\n' 'CapTerm: CLI session resume failed.' >&2; fi"
+    )
 }
 
 async fn relay_bot_output(id: &str, events: &async_channel::Sender<Event>, output: TaskOutput) {

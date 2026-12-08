@@ -260,7 +260,11 @@ impl Workbench {
                     },
                 )
         } else if let Some(action) = latest {
-            flow_activity_text(action).to_owned()
+            flow_activity_text(action)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         } else {
             deps.or_else(|| task.progress.clone())
                 .unwrap_or_else(|| task.status.label().to_owned())

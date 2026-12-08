@@ -801,7 +801,11 @@
   const sw = (on) => `<span class="switch" role="switch" aria-checked="${on}"></span>`;
   function settingsBody(sec) {
     if (sec === 'appearance') {
-      return `<div class="form-sec"><div class="sec-title">主题</div><div class="sec-desc">深色、浅色两套主题等价设计；终端配色、图表和代码高亮随主题一起切换。快捷键 Ctrl+Shift+L。</div>
+      let startup;
+      try { startup = localStorage.getItem('capterm-prototype-startup-mode'); } catch (_) { /* Storage can be disabled. */ }
+      return `<div class="form-sec"><div class="sec-title">启动</div>
+        ${setGrid('启动模式', '下次打开 CapTerm 时使用。', `<select class="field" id="startup-preference" aria-label="启动模式"><option value="bot">Bot 模式</option><option value="terminal" ${startup === 'terminal' ? 'selected' : ''}>终端模式</option></select>`)}</div>
+        <div class="form-sec"><div class="sec-title">主题</div><div class="sec-desc">深色、浅色两套主题等价设计；终端配色、图表和代码高亮随主题一起切换。快捷键 Ctrl+Shift+L。</div>
         <div class="theme-cards" role="radiogroup" aria-label="主题">
           <button class="theme-card" role="radio" aria-checked="false">${miniPreview('dark')}<span class="cap"><span class="radio"></span>深色<small>夜航</small></span></button>
           <button class="theme-card" role="radio" aria-checked="false">${miniPreview('light')}<span class="cap"><span class="radio"></span>浅色<small>白昼</small></span></button>
@@ -1065,6 +1069,12 @@
     if (e.target.id === 'draft') { S.draft = e.target.value; autosize(e.target); }
     if (e.target.id === 'find-input') { S.find.q = e.target.value; S.find.cur = 1; const pos = e.target.selectionStart; renderViewport(); const fi = $('#find-input'); fi.focus(); fi.setSelectionRange(pos, pos); }
     if (e.target.id === 'pal-input') { S.palQ = e.target.value; renderLayer(); }
+  });
+
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'startup-preference') {
+      try { localStorage.setItem('capterm-prototype-startup-mode', e.target.value); } catch (_) { /* Storage can be disabled. */ }
+    }
   });
 
   document.addEventListener('keydown', (e) => {

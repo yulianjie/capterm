@@ -530,22 +530,28 @@ impl Workbench {
                     .when(selected_item, |row| row.bg(p.hover))
                     .when_some(item.bot.as_ref(), |row, bot| {
                         let (status, color) = self.bot_display_status(bot, p);
-                        row.child(bot_avatar(&bot.name, avatar_color(&bot.color), 22., p))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(heading(bot.name.clone()))
-                                    .when(!bot.role.is_empty(), |row| {
-                                        row.child(muted(bot.role.clone(), p).truncate())
-                                    }),
-                            )
-                            .child(
-                                muted(status, p)
-                                    .text_color(color)
-                                    .max_w(px(112.))
-                                    .truncate(),
-                            )
+                        row.child(bot_avatar(
+                            &bot.name,
+                            avatar_color(&bot.color),
+                            bot.avatar.as_ref(),
+                            22.,
+                            p,
+                        ))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(heading(bot.name.clone()))
+                                .when(!bot.role.is_empty(), |row| {
+                                    row.child(muted(bot.role.clone(), p).truncate())
+                                }),
+                        )
+                        .child(
+                            muted(status, p)
+                                .text_color(color)
+                                .max_w(px(112.))
+                                .truncate(),
+                        )
                     })
                     .when(item.bot.is_none(), |row| {
                         row.child(icon(IconName::Users, 15., p.muted))

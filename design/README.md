@@ -6,7 +6,8 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | --- | --- |
 | 全部画板与设计要点 | [`index.html`](index.html) |
 | 可点击的交互原型 | [`prototype/index.html`](prototype/index.html) |
-| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [画板 12–20](bot.md#14-画板) |
+| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [画板 12–23](bot.md#14-画板) |
+| 首次启动模式选择 | [交互原型](prototype/startup.html) · [画板 24](exports/24-startup-mode-dark.png) |
 | 导出的 PNG 画板（2 倍图） | [`exports/`](exports/) |
 | 默认应用图标「破浪船艏」 | [SVG 源稿](icon/capterm.svg) · [512 px PNG](icon/capterm.png) · [Windows ICO](icon/capterm.ico) |
 | 新图标「舵轮」：黄铜舵轮，轮毂是终端屏幕 | [设计说明](icon/helm/README.md) · [SVG 源稿](icon/helm/capterm-helm.svg) · [预览](icon/helm/preview.png) · [Windows ICO](icon/helm/capterm-helm.ico) |
@@ -27,7 +28,7 @@ design/
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
 │                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
-├── exports/               20 张 PNG 画板（12–20 为 Bot）
+├── exports/               24 张 PNG 画板（12–23 为 Bot，24 为首次启动）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
 └── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标
@@ -63,6 +64,12 @@ design/
 - 动效：只用于响应操作（连接时航线逐跳点亮、展开折叠），不做装饰性动画；系统开启「减少动态效果」时全部关闭。
 
 ## 3. 整体布局
+
+### 首次启动
+
+首次打开 CapTerm 时先显示「选择启动模式」。两张纵向排列的选项卡分别介绍 **Bot 模式**和**终端模式**，默认选中 Bot。点击「继续」后保存选择并打开对应工作台。已有配置里没有启动模式偏好时，也显示一次选择界面。
+
+后续启动直接进入保存的模式。「设置 → 外观 → 启动模式」可以修改下次打开的界面；标题栏的模式切换用于当前窗口。首次选择完成后再恢复已有会话标签。窗口缩小时，选项保持上下排列，正文可滚动。
 
 参考 WindTerm 的停靠式布局：左右两栏和底部输入栏围绕中间的终端，信息密度高但层次清楚。
 

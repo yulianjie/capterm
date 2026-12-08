@@ -132,6 +132,7 @@ fn profile() -> ConnectionProfile {
 
 fn definition(cli: BotCli) -> BotDefinition {
     BotDefinition {
+        avatar: None,
         id: String::new(),
         name: cli.label().into(),
         role: String::new(),
@@ -921,6 +922,41 @@ fn enqueue_keeps_shared_historical_tasks_and_sequence_monotonic() -> Result<()> 
     ));
     assert_eq!(store.conversations[0].task(&first).unwrap().seq, 1);
     assert_eq!(store.conversations[0].task(&second).unwrap().seq, 2);
+    Ok(())
+}
+
+#[test]
+fn board_tasks_share_an_assistant_without_sharing_a_live_or_completed_cli_session() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Parallel tasks")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Runner")?;
+    let task = |store: &mut BotStore, title| {
+        store.enqueue_task(&room, &turn, &bot, title, None, TaskCaller::Coordinator)
+    };
+    let first = task(&mut store, "First")?;
+    let second = task(&mut store, "Second")?;
+    let third = task(&mut store, "Third")?;
+    let a = store.begin_task(&room, &first, None)?;
+    let b = store.begin_task(&room, &second, None)?;
+    assert_ne!(a.run_id, b.run_id);
+    assert!(store.begin_task(&room, &first, None).is_err());
+    let session = "71362bcd-d3ca-4306-a11d-90b1b83e2226";
+    BotOutputParser::new(BotCli::Codex).stdout(
+        store.run_mut(&room, &b.run_id).unwrap(),
+        format!("{{\"type\":\"thread.started\",\"thread_id\":\"{session}\"}}\n").as_bytes(),
+    );
+    assert_eq!(
+        store.run_mut(&room, &b.run_id).unwrap().native_session_id(),
+        Some(session)
+    );
+    assert!(store.finish_run(&room, &b.run_id, BotRunStatus::Succeeded, None));
+    let c = store.begin_task(&room, &third, None)?;
+    assert!(!c.native.unwrap().args.iter().any(|arg| arg == session));
+    assert_eq!(
+        store.conversations[0].task(&first).unwrap().status,
+        TaskStatus::Running
+    );
     Ok(())
 }
 

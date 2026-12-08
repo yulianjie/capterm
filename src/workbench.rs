@@ -10,6 +10,7 @@ mod markdown;
 mod monitor;
 mod sender;
 mod sessions;
+mod startup;
 mod trim;
 mod ui;
 mod vnc_viewer;
@@ -31,7 +32,9 @@ use gpui_kit::*;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::task::AbortHandle;
 
-use crate::config::{self, AuthMethod, ConnectionProfile, Protocol, Settings, ThemePreference};
+use crate::config::{
+    self, AuthMethod, ConnectionProfile, Protocol, Settings, StartupMode, ThemePreference,
+};
 use crate::local::{self, LocalShell};
 use crate::ssh::{
     Connection, ConnectionPrompt, HopProgress, HopStage, HostKeySettings, Metrics,
@@ -354,6 +357,8 @@ enum Event {
 
 struct Workbench {
     bot_mode: bool,
+    startup_choice: Option<StartupMode>,
+    startup_error: Option<String>,
     bot_store: crate::bot::BotStore,
     bot_store_lock: Option<std::fs::File>,
     bot_unsaved: bool,
@@ -361,7 +366,8 @@ struct Workbench {
     bot_ui: bot_ui::BotWorkspaceUi,
     bot_problem: Option<String>,
     bot_runs: HashMap<String, bots::ActiveRun>,
-    bot_handoffs: HashSet<String>,
+    bot_takeovers: HashMap<String, bots::BotResume>,
+    bot_handoffs: HashMap<String, u64>,
     main_turns: HashMap<String, bot_chat::LiveTurn>,
     bot_summaries: HashMap<String, bot_profiles::SummaryJob>,
     bot_discovery: bot_discovery::DiscoveryState,
@@ -463,6 +469,9 @@ impl Workbench {
             };
         let mut this = Self {
             bot_mode: false,
+            startup_choice: (settings.startup_mode.is_none() && load_error.is_none())
+                .then_some(StartupMode::default()),
+            startup_error: None,
             bot_store: Default::default(),
             bot_store_lock: None,
             bot_unsaved: false,
@@ -470,7 +479,8 @@ impl Workbench {
             bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
             bot_problem: None,
             bot_runs: HashMap::new(),
-            bot_handoffs: HashSet::new(),
+            bot_takeovers: HashMap::new(),
+            bot_handoffs: HashMap::new(),
             main_turns: HashMap::new(),
             bot_summaries: HashMap::new(),
             bot_discovery: Default::default(),
@@ -525,7 +535,6 @@ impl Workbench {
             ],
             runtime,
         };
-        this.restore_bot_badge(cx);
         this.start_linked_config_sync(window, cx);
         this._subscriptions.push(cx.on_release(|view, _| {
             if view.bot_store_lock.is_some()
@@ -535,7 +544,13 @@ impl Workbench {
                 eprintln!("无法保存进行中的 Bot 任务：{error:#}");
             }
         }));
-        this.restore_on_open(window, cx);
+        if this.startup_choice.is_none() {
+            this.open_startup_workspace(
+                this.settings.startup_mode.unwrap_or(StartupMode::Terminal),
+                window,
+                cx,
+            );
+        }
         this.trim_schedule(cx);
         this
     }
@@ -730,6 +745,10 @@ impl Workbench {
             cx.notify();
             return;
         }
+        self.activate_tab(id, window, cx);
+    }
+
+    fn activate_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab(id) {
             if self.active != Some(id) {
                 self.release_active_vnc_input(cx);
@@ -794,6 +813,7 @@ impl Workbench {
         };
         self.cancel_file_transfers(id, cx);
         let mut tab = self.tabs.remove(index);
+        self.release_bot_handoff(id);
         if let Some(connection) = tab.connection.take() {
             self.disconnect(connection);
         }
@@ -1871,7 +1891,9 @@ impl Workbench {
             });
         }
         let notice = format!("{} · {reason}", tab.name());
-        if let Some(profile_id) = tab.ssh_profile().map(|p| p.id.clone()) {
+        let profile = tab.ssh_profile().map(|p| p.id.clone());
+        self.release_bot_handoff(id);
+        if let Some(profile_id) = profile {
             if self.bot_mode {
                 self.bot_problem = Some(notice.clone());
             }

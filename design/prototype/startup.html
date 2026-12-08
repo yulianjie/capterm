@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CapTerm · 选择启动模式</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="styles.css">
+  <script src="icons.js"></script>
+  <style>
+    body { margin: 0; min-height: 100vh; overflow-y: auto; background: var(--bg-app); }
+    .startup-shell { min-height: 100vh; display: flex; flex-direction: column; }
+    .startup-bar { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 12px;
+      border-bottom: 1px solid var(--line); font-weight: 600; }
+    .startup-bar img { width: 22px; height: 22px; }
+    .startup-main { flex: 1; display: flex; padding: 16px; }
+    .startup-panel { margin: auto; width: min(456px, 100%); padding: 22px; border: 1px solid var(--line);
+      border-radius: var(--r-lg); background: var(--bg-panel); }
+    .startup-panel h1 { margin: 0 0 16px; font-size: 20px; line-height: 28px; font-weight: 600; }
+    .startup-choices { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+    .startup-choice { display: grid; grid-template-columns: auto 30px minmax(0, 1fr); gap: 10px; align-items: center;
+      padding: 11px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg-raised); cursor: pointer; }
+    .startup-choice:has(input:checked) { background: var(--bg-sel); border-color: var(--accent); }
+    .startup-choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .startup-choice input { margin: 0; accent-color: var(--accent); }
+    .startup-icon { display: grid; width: 30px; height: 30px; place-items: center; border-radius: 6px; color: var(--accent); background: var(--accent-soft); }
+    .startup-choice strong { display: block; font-size: 13px; font-weight: 600; }
+    .startup-detail { display: block; margin-top: 2px; color: var(--text-2); font-size: 12px; line-height: 18px; }
+    .startup-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--text-2); font-size: 12px; }
+    .startup-footer button { min-width: 72px; }
+  </style>
+</head>
+<body>
+  <div class="startup-shell">
+    <header class="startup-bar"><img src="../icon/capterm.png" alt="">CapTerm</header>
+    <main class="startup-main">
+      <form class="startup-panel" aria-labelledby="startup-title">
+        <h1 id="startup-title">选择启动模式</h1>
+        <fieldset class="startup-choices" aria-labelledby="startup-title">
+          <label class="startup-choice">
+            <input type="radio" name="mode" value="bot" checked>
+            <span class="startup-icon"><svg class="i" aria-hidden="true"><use href="#i-bot"/></svg></span>
+            <span><strong>Bot 模式</strong><span class="startup-detail">与主助手对话、派工并查看任务进度。</span></span>
+          </label>
+          <label class="startup-choice">
+            <input type="radio" name="mode" value="terminal">
+            <span class="startup-icon"><svg class="i" aria-hidden="true"><use href="#i-square-terminal"/></svg></span>
+            <span><strong>终端模式</strong><span class="startup-detail">打开本地终端，或管理 SSH 会话与文件。</span></span>
+          </label>
+        </fieldset>
+        <div class="startup-footer"><span>以后可在「设置 → 外观」修改。</span><button class="btn primary" type="submit">继续</button></div>
+      </form>
+    </main>
+  </div>
+  <script>
+    const query = new URLSearchParams(location.search);
+    const theme = query.get('theme') === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = theme;
+    const key = 'capterm-prototype-startup-mode';
+    function enter(mode) {
+      location.replace(`${mode === 'bot' ? 'bot.html?scene=group' : 'index.html?scene=workbench'}&theme=${theme}`);
+    }
+    if (!query.has('static')) {
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved === 'bot' || saved === 'terminal') enter(saved);
+      } catch (_) { /* The preview also works without browser storage. */ }
+    }
+    document.querySelector('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const mode = new FormData(event.currentTarget).get('mode');
+      try { localStorage.setItem(key, mode); } catch (_) { /* Keep opening the selected workspace. */ }
+      enter(mode);
+    });
+  </script>
+</body>
+</html>

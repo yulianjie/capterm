@@ -192,7 +192,7 @@
 <section class="blk" id="bot">
   <div class="wrap">
     <h2>Bot 协作工作台</h2>
-    <p class="lead">参考 Grok Bot「多个 Bot 一起干活」的方式：主助手负责拆解、分派和汇总，成员助手在各自的机器（本机、WSL、SSH 主机）上并行执行；交接、等待你决定、阶段汇总都在一条协作流里，右栏是任务板、调用图和成员。画板 12–20 由 Bot 原型导出，完整规则见 <a class="lnk" href="bot.md">bot.md</a>。</p>
+    <p class="lead">参考 Grok Bot「多个 Bot 一起干活」的方式：主助手负责拆解、分派和汇总，成员助手在各自的机器（本机、WSL、SSH 主机）上并行执行；交接、等待你决定、阶段汇总都在一条协作流里，右栏是任务板、调用图和成员。画板 12–23 由 Bot 原型导出，完整规则见 <a class="lnk" href="bot.md">bot.md</a>。</p>
     <div class="bot-actions"><a class="btn primary" href="prototype/bot.html">打开 Bot 原型</a><a class="btn" href="bot.md">Bot 设计说明</a></div>
 
     <h3 class="sub-h">按窗口宽度分 5 档</h3>
@@ -310,13 +310,14 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['07', '会话编辑 · 跳板链路', '纵向航线编辑多级跳板，每一跳单独认证并显示测试结果，下方给出等效 OpenSSH 命令。', '07-session-jump-dark', 'scene=session&theme=dark'],
     ['08', '导入 SSH 配置', '自定义配置文件路径、自动展开 Include；选择「链接并自动同步」或「复制为本地会话」，逐条预览导入结果。', '08-import-ssh-config-light', 'scene=import&theme=light'],
     ['09', '首次连接', '逐跳建立连接，航线条显示进度；第 3 跳首次连接，展示指纹请求确认。', '09-first-connect-dark', 'scene=connect&theme=dark'],
-    ['10', '设置', '主题三选一（深色 / 浅色 / 跟随系统）、字体，以及行号与时间戳的显示规则。', '10-settings-light', 'scene=settings&theme=light'],
-    ['11', '窄窗口', '宽度小于 1200px 时右栏收成图标栏，终端保持完整宽度。', '11-compact-dark', 'scene=workbench&theme=dark', true]
+    ['10', '设置', '启动模式、主题、字体，以及行号与时间戳的显示规则。', '10-settings-light', 'scene=settings&theme=light'],
+    ['11', '窄窗口', '宽度小于 1200px 时右栏收成图标栏，终端保持完整宽度。', '11-compact-dark', 'scene=workbench&theme=dark', true],
+    ['24', '首次启动', '默认选中 Bot，确认后记住启动模式。', '24-startup-mode-dark', 'theme=dark&static=1', false, 'startup.html']
   ];
-  $('#board-list').innerHTML = boards.map(([no, title, desc, file, q, wide]) => `
+  $('#board-list').innerHTML = boards.map(([no, title, desc, file, q, wide, page = 'index.html']) => `
     <div class="board${wide ? ' wide' : ''}"><figure>
       <a class="shot" href="exports/${file}.png" title="查看原图"><img src="exports/${file}.png" alt="${no} ${title}" loading="lazy"></a>
-      <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/index.html?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
+      <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/${page}?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
     </figure></div>`).join('');
 
   // Bot 协作画板（prototype/bot.html 导出）
@@ -325,7 +326,10 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['13', '任务详情 · 深色', '点开 #26：右栏切到详情（状态、负责、发起、位置、模型、原生会话 ID、完整动态），协作流里对应的工作卡高亮；进度条展开为每位助手一行。', '13-bot-task-dark', 'scene=task&theme=dark'],
     ['14', '私聊 · 浅色', '私聊直接派活给 ops-dev，不经过主助手、没有进度条；技能加载失败以「等待你处理」卡片给出重试或不用技能继续。右栏是助手资料和跨会话的历史任务。', '14-bot-dm-light', 'scene=dm&theme=light'],
     ['19', '新建协作会话 · 深色', '为主助手选择运行环境和 CLI，可设置工作目录、默认提示词，或附上第一条消息。', '19-bot-new-dark', 'scene=new&theme=dark'],
-    ['20', '会话设置 · 浅色', '从协作会话的齿轮打开，编辑或清空该会话的工作目录和默认提示词。', '20-bot-conversation-settings-light', 'scene=group&theme=light&dialog=settings']
+    ['20', '会话设置 · 浅色', '从协作会话的齿轮打开，编辑或清空该会话的工作目录和默认提示词。', '20-bot-conversation-settings-light', 'scene=group&theme=light&dialog=settings'],
+    ['21', '新建助手 · 浅色', '填表时可以直接选择头像图片，右侧同步预览。', '21-bot-new-assistant-light', 'scene=group&theme=light&dialog=new-assistant', [1200, 800]],
+    ['22', '编辑助手 · 深色', '窄窗口也能直接更换图片或恢复默认助手头像。', '22-bot-edit-assistant-dark', 'scene=dm&theme=dark&dialog=edit-assistant', [560, 720]],
+    ['23', '主助手头像 · 浅色', '在主助手设置中预览和更换头像，保存后用于所有协作会话。', '23-bot-coordinator-avatar-light', 'scene=group&theme=light&dialog=coordinator-avatar', [1024, 720]]
   ];
   const botTiers = [
     ['15', '本轮完成 · 1280×800', 'L 档。执行过程折叠成一行，只留请求和汇总；成员页展开数据库助手，多跳位置按跳换行。', '15-bot-done-standard-dark', 'scene=done&theme=dark&tab=members', [1280, 800]],

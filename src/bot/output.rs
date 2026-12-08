@@ -436,7 +436,7 @@ fn record_activity(
     let text: String = text
         .trim()
         .chars()
-        .filter(|c| !c.is_control() || *c == '\t')
+        .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
         .take(1024)
         .collect();
     if text.is_empty()

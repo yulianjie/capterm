@@ -11,8 +11,9 @@ use gpui_kit::component::{IndexPath, Sizable};
 use self::idle_input::IdleInput;
 use super::*;
 use crate::config::{
-    self, Osc52WritePreference, Settings, ShiftEnterPreference, TerminalNotificationPreference,
-    ThemePreference, TimestampPreference, TransferConflictPreference, UI_FONT_SIZE_RANGE,
+    self, Osc52WritePreference, Settings, ShiftEnterPreference, StartupMode,
+    TerminalNotificationPreference, ThemePreference, TimestampPreference,
+    TransferConflictPreference, UI_FONT_SIZE_RANGE,
 };
 use crate::updates;
 use crate::workbench::ui::font_family_index;
@@ -734,6 +735,33 @@ fn appearance(
         .filter(|&spacing| font_size * (spacing as f32 / 10.) <= 56.);
     col()
         .flex_shrink_0()
+        .child(
+            settings_section("启动", "", palette).child(setting_line(
+                "启动模式",
+                "下次打开 CapTerm 时使用。",
+                dropdown_field(
+                    "settings-startup-mode",
+                    settings.startup_mode.unwrap_or_default().label().to_owned(),
+                    StartupMode::OPTIONS
+                        .into_iter()
+                        .map(|mode| (mode, mode.label().to_owned()))
+                        .collect(),
+                    128.,
+                    palette,
+                    {
+                        let view = view.clone();
+                        move |mode, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                let mut settings = this.settings.clone();
+                                settings.startup_mode = Some(mode);
+                                this.persist(settings, cx);
+                            });
+                        }
+                    },
+                ),
+                palette,
+            )),
+        )
         .child(
             settings_section(
                 "主题",

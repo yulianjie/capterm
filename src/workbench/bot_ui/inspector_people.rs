@@ -111,7 +111,7 @@ impl Workbench {
                         .child(
                             panel_member_row(
                                 "bot-panel-coordinator-member",
-                                super::navigation::coordinator_avatar(28., p),
+                                self.coordinator_avatar(28., p),
                                 "主助手",
                                 format!("{status} · {location} · {cli}"),
                                 coordinator_expanded,
@@ -146,7 +146,9 @@ impl Workbench {
                                         panel_text(cli, 12., p.ink),
                                         52.,
                                         p,
-                                    )),
+                                    ))
+                                    .child(panel_action("bot-member-coordinator-avatar", IconName::Pencil, "更换头像", true, p)
+                                        .on_click(cx.listener(|view, _, window, cx| view.open_coordinator_avatar(window, cx)))),
                             )
                         }),
                 )

@@ -180,7 +180,7 @@ impl Workbench {
             }
         }
         if let Some(id) = active.or_else(|| self.tabs.first().map(|tab| tab.id)) {
-            self.select_tab(id, window, cx);
+            self.activate_tab(id, window, cx);
         }
     }
 

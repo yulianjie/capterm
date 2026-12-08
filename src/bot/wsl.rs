@@ -519,6 +519,7 @@ mod tests {
             .context("项目目录没有出现在选择器中")?
             .1;
         let bot = BotDefinition {
+            avatar: None,
             id: "worker".into(),
             name: "WSL worker".into(),
             role: String::new(),

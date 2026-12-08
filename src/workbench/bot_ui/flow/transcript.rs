@@ -120,9 +120,9 @@ impl Workbench {
                                         .skip(legacy_start)
                                         .take(legacy_end - legacy_start)
                                         .map(|run| {
-                                            let target = bot_avatar(
+                                            let target = self.saved_assistant_avatar(
+                                                &run.bot_id,
                                                 &run.bot_name,
-                                                self.flow_avatar_color(&run.bot_id),
                                                 16.,
                                                 p,
                                             );
@@ -142,6 +142,7 @@ impl Workbench {
                                                     cx,
                                                 ))
                                                 .child(self.bot_transcript_run(
+                                                    thread,
                                                     run,
                                                     avatar_size,
                                                     p,
@@ -550,7 +551,7 @@ impl Workbench {
                 row()
                     .items_start()
                     .gap(px(10.))
-                    .child(navigation::coordinator_avatar(avatar_size, p))
+                    .child(self.coordinator_avatar(avatar_size, p))
                     .child(
                         self.bot_flow_plan(room, turn, &tasks, width, p, cx)
                             .flex_1()
@@ -744,7 +745,7 @@ impl Workbench {
                             row()
                                 .items_start()
                                 .gap(px(10.))
-                                .child(navigation::coordinator_avatar(avatar_size, p))
+                                .child(self.coordinator_avatar(avatar_size, p))
                                 .child(
                                     col()
                                         .min_w_0()
@@ -757,7 +758,7 @@ impl Workbench {
                     }
                 }
                 TurnEntry::Run(run) => {
-                    entry.child(self.bot_transcript_run(run, avatar_size, p, cx))
+                    entry.child(self.bot_transcript_run(room, run, avatar_size, p, cx))
                 }
                 TurnEntry::System(event) => {
                     entry.child(self.bot_turn_system_event(room, event, inset, p, cx))
@@ -879,7 +880,13 @@ impl Workbench {
             return row()
                 .gap(px(4.))
                 .min_w_0()
-                .child(bot_avatar(&bot.name, avatar_color(&bot.color), 16., p))
+                .child(bot_avatar(
+                    &bot.name,
+                    avatar_color(&bot.color),
+                    bot.avatar.as_ref(),
+                    16.,
+                    p,
+                ))
                 .child(muted(format!("@{}", bot.name), p).truncate());
         }
         if let Ok(addressed) = parse_message(text, None, &self.bot_store.bots) {
@@ -905,7 +912,7 @@ impl Workbench {
         row()
             .gap(px(4.))
             .flex_shrink_0()
-            .child(navigation::coordinator_avatar(16., p))
+            .child(self.coordinator_avatar(16., p))
             .child(muted("主助手", p))
     }
 
@@ -995,6 +1002,7 @@ impl Workbench {
         let logs_bot = task.bot_id.clone();
         let takeover_room = room.id.clone();
         let takeover_task = task.id.clone();
+        let selected_avatar = task.avatar.clone();
         let task_uuid = task.id.clone();
         let copy = self
             .flow_task_run(room, task)
@@ -1065,7 +1073,7 @@ impl Workbench {
             )
             .child(
                 icon_tool(format!("{id}-more"), IconName::Ellipsis, "更多任务操作", p)
-                    .dropdown_menu(move |mut menu, _, _| {
+                    .dropdown_menu(move |mut menu, window, cx| {
                         let task_id = task_uuid.clone();
                         let room = takeover_room.clone();
                         let task = takeover_task.clone();
@@ -1084,6 +1092,19 @@ impl Workbench {
                                     }
                                 },
                             ));
+                        let avatar_room = takeover_room.clone();
+                        let avatar_task = takeover_task.clone();
+                        let avatar_owner = weak.clone();
+                        let selected_avatar = selected_avatar.clone();
+                        menu = menu.submenu("更换任务头像", window, cx, move |menu, _, _| {
+                            super::super::task_avatar::build_avatar_menu(
+                                menu,
+                                avatar_room.clone(),
+                                avatar_task.clone(),
+                                selected_avatar.clone(),
+                                avatar_owner.clone(),
+                            )
+                        });
                         if can_reassign {
                             for (bot, name) in &choices {
                                 let room = reassign_room.clone();
@@ -1165,7 +1186,7 @@ impl Workbench {
                     .size_full(),
                 )
             })
-            .child(navigation::coordinator_avatar(avatar_size, p))
+            .child(self.coordinator_avatar(avatar_size, p))
             .child(
                 col()
                     .flex_1()
@@ -1365,6 +1386,7 @@ impl Workbench {
 
     fn bot_transcript_run(
         &self,
+        room: &BotConversation,
         run: &BotRun,
         avatar_size: f32,
         p: Palette,
@@ -1373,14 +1395,17 @@ impl Workbench {
         let activity_key = format!("flow-run-activity:{}", run.id);
         let has_activity = !run.activity.is_empty();
         let activity_open = has_activity && self.flow_pref(&activity_key, true);
+        let task_avatar = run
+            .task_id
+            .as_deref()
+            .and_then(|id| room.task(id))
+            .filter(|task| task.avatar.is_some());
         row()
             .items_start()
             .gap(px(10.))
-            .child(bot_avatar(
-                &run.bot_name,
-                self.flow_avatar_color(&run.bot_id),
-                avatar_size,
-                p,
+            .child(task_avatar.map_or_else(
+                || self.saved_assistant_avatar(&run.bot_id, &run.bot_name, avatar_size, p),
+                |task| self.task_avatar(task, avatar_size, p),
             ))
             .child(
                 col()

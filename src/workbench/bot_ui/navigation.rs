@@ -229,10 +229,16 @@ impl Workbench {
         let cell = (sz - 8.) / 2.;
         let avatar = |index: usize, width: f32, height: f32| {
             let member = members[index];
-            bot_avatar(&member.name, avatar_color(&member.color), width, p)
-                .h(px(height))
-                .rounded(px(3.))
-                .text_size(px(if sz > 28. { 9. } else { 8. }))
+            bot_avatar(
+                &member.name,
+                avatar_color(&member.color),
+                member.avatar.as_ref(),
+                width,
+                p,
+            )
+            .h(px(height))
+            .rounded(px(3.))
+            .text_size(px(if sz > 28. { 9. } else { 8. }))
         };
         match members.len() {
             0 => group.child(icon(IconName::Users, sz * 0.55, p.muted)),
@@ -508,12 +514,6 @@ impl Workbench {
                         .question
                         .as_ref()
                         .map_or(label, |q| q.question.as_str());
-                    let color = self
-                        .bot_store
-                        .bots
-                        .iter()
-                        .find(|b| b.id == task.bot_id)
-                        .and_then(|b| avatar_color(&b.color));
                     let full_label = format!("{} · {label}", task.bot_name);
                     list = list.child(
                         Button::new(format!("wait-{tid}"))
@@ -528,7 +528,7 @@ impl Workbench {
                                 row()
                                     .w_full()
                                     .gap(px(9.))
-                                    .child(bot_avatar(&task.bot_name, color, 20., p))
+                                    .child(self.task_avatar(task, 20., p))
                                     .child(
                                         col()
                                             .flex_1()
@@ -621,25 +621,41 @@ impl Workbench {
                     if working { "工作中" } else { "待命" },
                     self.selected_coordinator().label()
                 );
-                let tooltip = format!("主助手 · {status}");
+                let tooltip = format!("更换主助手头像 · {status}");
                 list = list.child(
-                    row()
-                        .id("bot-nav-coordinator")
+                    Button::new("bot-nav-coordinator")
+                        .ghost()
                         .h(px(if rail { 40. } else { 44. }))
                         .w(if rail { px(40.) } else { px(width - 13.) })
                         .flex_shrink_0()
-                        .px(px(if rail { 4. } else { 8. }))
-                        .gap(px(9.))
-                        .child(coordinator_avatar(if rail { 32. } else { 28. }, p))
-                        .when(!rail, |r| {
-                            r.child(
-                                col()
-                                    .flex_1()
-                                    .child(navigation_text("主助手", p.ink, 13.))
-                                    .child(navigation_text(status, p.dim, 11.5)),
-                            )
-                        })
-                        .tooltip(move |w, c| Tooltip::new(tooltip.clone()).build(w, c)),
+                        .px(px(0.))
+                        .rounded(px(6.))
+                        .accessibility_label("更换主助手头像")
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(px(9.))
+                                .px(px(if rail { 4. } else { 8. }))
+                                .child(self.coordinator_avatar(if rail { 32. } else { 28. }, p))
+                                .when(!rail, |r| {
+                                    r.child(
+                                        col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(navigation_text("主助手", p.ink, 13.))
+                                            .child(navigation_text(status, p.dim, 11.5)),
+                                    )
+                                    .child(icon(
+                                        IconName::Pencil,
+                                        12.,
+                                        p.dim,
+                                    ))
+                                }),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_coordinator_avatar(window, cx)
+                        }))
+                        .tooltip(tooltip),
                 );
             }
             if open {
@@ -825,6 +841,7 @@ impl Workbench {
                             .child(bot_avatar(
                                 &profile.name,
                                 avatar_color(&profile.color),
+                                profile.avatar.as_ref(),
                                 40.,
                                 p,
                             ))

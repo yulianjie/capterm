@@ -145,10 +145,10 @@ impl Workbench {
             .copied()
             .unwrap_or(initially_open);
         let task_id = task.id.clone();
-        let (from, color) = match &task.caller {
+        let (from, origin) = match &task.caller {
             TaskCaller::Assistant {
                 bot_id, bot_name, ..
-            } => (bot_name.as_str(), self.flow_avatar_color(bot_id)),
+            } => (bot_name.as_str(), Some(bot_id.as_str())),
             _ => ("主助手", None),
         };
         let Some(handoff) = &task.handoff else {
@@ -180,7 +180,10 @@ impl Workbench {
                             row()
                                 .gap(px(5.))
                                 .min_w_0()
-                                .child(bot_avatar(from, color, 18., p))
+                                .child(origin.map_or_else(
+                                    || self.coordinator_avatar(18., p),
+                                    |id| self.saved_assistant_avatar(id, from, 18., p),
+                                ))
                                 .child(muted(from.to_owned(), p).truncate())
                                 .child(icon(IconName::ArrowRight, 11., p.muted))
                                 .child(self.flow_task_avatar(task, 18., p))
@@ -313,7 +316,10 @@ impl Workbench {
             ("等待你回答", false)
         } else if let Some(activity) = last {
             (
-                flow_activity_text(activity),
+                flow_activity_text(activity)
+                    .lines()
+                    .next()
+                    .unwrap_or_default(),
                 flow_activity_kind(activity) == ActivityKind::Command,
             )
         } else {
@@ -435,11 +441,16 @@ impl Workbench {
                     })
                     .when(run.is_some(), |footer| {
                         footer.child(
-                            button(format!("{card_id}-takeover"), "在终端中接管", p)
-                                .icon(icon(IconName::SquareTerminal, 13., p.muted))
-                                .bg(p.raised)
-                                .h(px(22.))
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                            button(
+                                format!("{card_id}-takeover"),
+                                self.bot_takeover_label(task),
+                                p,
+                            )
+                            .icon(icon(IconName::SquareTerminal, 13., p.muted))
+                            .bg(p.raised)
+                            .h(px(22.))
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
                                     if let Err(error) = view.takeover_bot_task(
                                         &takeover_room,
                                         &takeover_id,
@@ -448,7 +459,8 @@ impl Workbench {
                                     ) {
                                         view.show_bot_ui_error(error, cx);
                                     }
-                                })),
+                                },
+                            )),
                         )
                     }),
             )
@@ -709,7 +721,7 @@ impl Workbench {
                             if system {
                                 "在终端中打开目录"
                             } else {
-                                "在终端中接管"
+                                self.bot_takeover_label(task)
                             },
                             IconName::SquareTerminal,
                             p,
@@ -1014,10 +1026,17 @@ pub(super) fn flow_activity_lines(
                     }
                 })
                 .or_else(|| running.then(|| flow_elapsed(event.at, None)));
+            let text = flow_activity_text(event);
+            let text = if timeline {
+                text
+            } else {
+                text.lines().next().unwrap_or_default()
+            };
             row()
                 .px(px(10.))
                 .gap(px(8.))
                 .min_h(px(24.))
+                .flex_shrink_0()
                 .when(timeline, |row| {
                     row.child(
                         muted(flow_time(event.at, "%H:%M:%S").unwrap_or_default(), p)
@@ -1040,7 +1059,7 @@ pub(super) fn flow_activity_lines(
                             text.font_family(Theme::global(cx).mono_font_family.clone())
                         })
                         .when(!timeline, |text| text.truncate())
-                        .child(flow_activity_text(event).to_owned()),
+                        .child(text.to_owned()),
                 )
                 .children(duration.map(|time| muted(time, p).flex_shrink_0()))
         }))

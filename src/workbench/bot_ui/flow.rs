@@ -457,11 +457,15 @@ impl Workbench {
                             .flex_shrink_0()
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, _, cx| view.show_bot_members(cx)))
-                            .children(
-                                members.iter().take(limit).map(|bot| {
-                                    bot_avatar(&bot.name, avatar_color(&bot.color), 24., p)
-                                }),
-                            )
+                            .children(members.iter().take(limit).map(|bot| {
+                                bot_avatar(
+                                    &bot.name,
+                                    avatar_color(&bot.color),
+                                    bot.avatar.as_ref(),
+                                    24.,
+                                    p,
+                                )
+                            }))
                             .when(members.len() > limit, |group| {
                                 group.child(
                                     muted(format!("+{}", members.len() - limit), p).ml(px(3.)),
@@ -647,7 +651,7 @@ impl Workbench {
                     .border_1()
                     .border_color(p.line)
                     .bg(p.raised)
-                    .child(navigation::coordinator_avatar(20., p))
+                    .child(self.coordinator_avatar(20., p))
                     .child(heading("主助手").flex_shrink_0())
                     .when(width >= 1200., |button| {
                         button.child(muted(chosen.label(), p).truncate())
@@ -655,7 +659,7 @@ impl Workbench {
                     .dropdown_caret(true)
             })
             .when(width < 900., |button| {
-                button.icon(icon(IconName::Star, 15., p.muted))
+                button.child(self.coordinator_avatar(18., p))
             })
             .tooltip(format!("主助手 · {}", chosen.label()))
             .accessibility_label("选择主对话的运行环境和 CLI")
@@ -693,7 +697,13 @@ impl Workbench {
                         |view, window, cx| view.refresh_wsl_distributions(true, window, cx),
                     ));
                 }
-                menu
+                menu.separator().item(menu_action(
+                    "主助手头像…",
+                    &weak,
+                    |view, window, cx| {
+                        view.open_coordinator_avatar(window, cx);
+                    },
+                ))
             })
     }
 
@@ -758,21 +768,8 @@ impl Workbench {
 }
 
 impl Workbench {
-    fn flow_avatar_color(&self, bot_id: &str) -> Option<u8> {
-        self.bot_store
-            .bots
-            .iter()
-            .find(|bot| bot.id == bot_id)
-            .and_then(|bot| avatar_color(&bot.color))
-    }
-
     fn flow_task_avatar(&self, task: &BoardTask, size: f32, p: Palette) -> Div {
-        bot_avatar(
-            &task.bot_name,
-            self.flow_avatar_color(&task.bot_id),
-            size,
-            p,
-        )
+        self.task_avatar(task, size, p)
     }
 
     fn flow_bot_location(&self, bot: &BotDefinition) -> String {

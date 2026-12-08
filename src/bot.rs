@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{self, ConnectionProfile, Protocol};
 
+pub(crate) mod avatar_image;
 pub(crate) mod board;
 mod cli;
 pub(crate) mod conversation;
@@ -71,6 +72,12 @@ pub(crate) struct BotDefinition {
     pub(crate) role: String,
     #[serde(default)]
     pub(crate) color: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "avatar_image::optional"
+    )]
+    pub(crate) avatar: Option<Arc<gpui_kit::Image>>,
     #[serde(default)]
     pub(crate) hidden: bool,
     #[serde(default)]
@@ -520,6 +527,12 @@ impl BotConversation {
 #[serde(default)]
 pub(crate) struct BotStore {
     pub(crate) default_coordinator: CoordinatorChoice,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "avatar_image::optional"
+    )]
+    pub(crate) coordinator_avatar: Option<Arc<gpui_kit::Image>>,
     pub(crate) bots: Vec<BotDefinition>,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
@@ -991,8 +1004,11 @@ impl BotStore {
             .rev()
             .filter(|(_, run)| run.bot_id == bot_id);
         ensure!(
-            !bot_runs.clone().any(|(_, run)| run.status.is_running()),
-            "此机器人在当前会话中已有任务运行"
+            !bot_runs.clone().any(|(_, run)| run.status.is_running()
+                && (task_id.is_none()
+                    || run.task_id.is_none()
+                    || run.task_id.as_deref() == task_id)),
+            "该任务的原生会话正在运行。"
         );
 
         let continuation_run = task_id
@@ -1012,6 +1028,7 @@ impl BotStore {
         let resume = bot_runs
             .find(|(_, run)| {
                 !fresh_retry
+                    && (task_id.is_none() || continuation_run.is_some())
                     && run.execution_scope == execution_scope
                     && run.model.as_deref() == model
                     && continuation_run.is_none_or(|id| run.id == id)

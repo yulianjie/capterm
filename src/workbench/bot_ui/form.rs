@@ -19,6 +19,7 @@ struct BotForm {
     name: Entity<InputState>,
     role: Entity<InputState>,
     color: RefCell<String>,
+    avatar: Rc<Lookup<Arc<Image>>>,
     hidden: bool,
     description: Entity<TextareaState>,
     default_model: Entity<InputState>,
@@ -138,6 +139,66 @@ impl Workbench {
         self.open_bot_form_impl(None, true, window, cx);
     }
 
+    pub(super) fn open_coordinator_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let avatar = Rc::new(Lookup {
+            value: RefCell::new(self.bot_store.coordinator_avatar.clone()),
+            ..Lookup::default()
+        });
+        let weak = cx.weak_entity();
+        let p = Palette::new(self.settings.light);
+        window.open_dialog(cx, move |dialog, window, _| {
+            let closed = avatar.clone();
+            let save = avatar.clone();
+            let view = weak.clone();
+            bot_dialog(dialog, "主助手头像", window, p)
+                .on_close(move |_, _, _| closed.closed.set(true))
+                .child(
+                    col()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .child(avatar_form_field(
+                            &avatar,
+                            &weak,
+                            navigation::coordinator_avatar(avatar.value.borrow().as_ref(), 40., p),
+                            "选择主助手头像图片",
+                            p,
+                        ))
+                        .child(muted("头像适用于所有协作会话。", p).text_size(ui_text(11.))),
+                )
+                .footer(
+                    dialog_buttons(p).child(cancel_button(p)).child(
+                        primary("save-coordinator-avatar", "保存", p)
+                            .disabled(avatar.pending.get())
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    let result = view.change_bot_store(
+                                        |store| {
+                                            Ok(std::mem::replace(
+                                                &mut store.coordinator_avatar,
+                                                save.value.borrow().clone(),
+                                            ))
+                                        },
+                                        cx,
+                                    );
+                                    match result {
+                                        Ok(old) => {
+                                            if let Some(image) = old {
+                                                view.release_unused_avatar(image, cx);
+                                            }
+                                            window.close_dialog(cx);
+                                        }
+                                        Err(error) => {
+                                            save.error.replace(Some(format!("{error:#}")));
+                                            window.refresh();
+                                        }
+                                    }
+                                });
+                            }),
+                    ),
+                )
+        });
+    }
+
     fn open_bot_form_impl(
         &mut self,
         id: Option<&str>,
@@ -205,6 +266,10 @@ impl Workbench {
                     .default_value(definition.map_or("", |bot| &bot.role).to_owned())
             }),
             color: RefCell::new(definition.map(|bot| bot.color.clone()).unwrap_or_default()),
+            avatar: Rc::new(Lookup {
+                value: RefCell::new(definition.and_then(|bot| bot.avatar.clone())),
+                ..Lookup::default()
+            }),
             hidden: definition.is_some_and(|b| b.hidden),
             description: cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -227,16 +292,12 @@ impl Workbench {
         });
         let p = Palette::new(self.settings.light);
         let view = cx.weak_entity();
-        let focus = Cell::new(true);
         let refresh_name =
             cx.subscribe_in(&form.name, window, |_, _, _: &InputEvent, w, _| w.refresh());
         let refresh_role =
             cx.subscribe_in(&form.role, window, |_, _, _: &InputEvent, w, _| w.refresh());
         window.open_dialog(cx, move |dialog, window, cx| {
             let _keep = (&refresh_name, &refresh_role);
-            if focus.replace(false) && (form.editing.is_some() || from_room) {
-                form.name.focus_handle(cx).focus(window, cx);
-            }
             let editing = form.editing.is_some();
             let cli = form.cli.get();
             let mono = Theme::global(cx).mono_font_family.clone();
@@ -258,6 +319,21 @@ impl Workbench {
                 .p(px(20.))
                 .max_h((window.viewport_size().height - px(145.)).max(px(170.)))
                 .overflow_y_scroll()
+                .child(
+                    assistant_form_section("助手头像", p).child(avatar_form_field(
+                        &form.avatar,
+                        &view,
+                        bot_avatar(
+                            &form.name.read(cx).value(),
+                            avatar_color(&form.color.borrow()),
+                            form.avatar.value.borrow().as_ref(),
+                            40.,
+                            p,
+                        ),
+                        "选择助手头像图片",
+                        p,
+                    )),
+                )
                 .child(
                     assistant_form_section("执行位置", p).child(form_field(
                         "运行环境",
@@ -463,45 +539,34 @@ impl Workbench {
                         .child(form_field("助手名称", p, input(&form.name, "助手名称", p)))
                         .child(form_field("角色", p, input(&form.role, "角色", p)))
                         .child(form_field(
-                            "头像",
+                            "默认头像颜色",
                             p,
-                            row()
-                                .gap(px(8.))
-                                .child(bot_avatar(
-                                    &form.name.read(cx).value(),
-                                    avatar_color(&form.color.borrow()),
-                                    32.,
-                                    p,
-                                ))
-                                .child(
-                                    button("bot-identity-color", "身份色", p)
-                                        .dropdown_caret(true)
-                                        .dropdown_menu({
-                                            let form = form.clone();
-                                            move |mut menu, _, _| {
-                                                for (key, label) in std::iter::once((
-                                                    "",
-                                                    "按名称分配",
-                                                ))
-                                                .chain(navigation::COLORS.into_iter().zip([
+                            button("bot-identity-color", "身份色", p)
+                                .dropdown_caret(true)
+                                .dropdown_menu({
+                                    let form = form.clone();
+                                    move |mut menu, _, _| {
+                                        for (key, label) in std::iter::once(("", "按名称分配"))
+                                            .chain(
+                                                navigation::COLORS.into_iter().zip([
                                                     "靛", "紫", "青绿", "沙", "珊瑚", "石板",
-                                                ])) {
-                                                    let form = form.clone();
-                                                    let selected =
-                                                        form.color.borrow().as_str() == key;
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(label)
-                                                            .checked(selected)
-                                                            .on_click(move |_, w, _| {
-                                                                form.color.replace(key.into());
-                                                                w.refresh();
-                                                            }),
-                                                    );
-                                                }
-                                                menu
-                                            }
-                                        }),
-                                ),
+                                                ]),
+                                            )
+                                        {
+                                            let form = form.clone();
+                                            let selected = form.color.borrow().as_str() == key;
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(selected)
+                                                    .on_click(move |_, w, _| {
+                                                        form.color.replace(key.into());
+                                                        w.refresh();
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }
+                                }),
                         ))
                         .child(form_field(
                             "助手介绍（可选）",
@@ -530,7 +595,7 @@ impl Workbench {
                 if editing { "保存" } else { "创建助手" },
                 p,
             )
-            .disabled(cwd.is_none())
+            .disabled(cwd.is_none() || form.avatar.pending.get())
             .on_click(move |_, window, cx| {
                 let Some(working_dir) = submit_form.directory.borrow().clone() else {
                     return;
@@ -547,6 +612,7 @@ impl Workbench {
                     name,
                     role: submit_form.role.read(cx).value().trim().to_owned(),
                     color: submit_form.color.borrow().clone(),
+                    avatar: submit_form.avatar.value.borrow().clone(),
                     hidden: submit_form.hidden,
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
@@ -570,6 +636,7 @@ impl Workbench {
                     }
                 });
             });
+            let close_form = form.clone();
             bot_dialog(
                 dialog,
                 if editing {
@@ -581,6 +648,7 @@ impl Workbench {
                 p,
             )
             .w(px(if wide { 650. } else { 448. }).min(window.viewport_size().width - px(30.)))
+            .on_close(move |_, _, _| close_form.avatar.closed.set(true))
             .child(row().items_start().child(fields).when(wide, |r| {
                 r.child(
                     col()
@@ -602,6 +670,7 @@ impl Workbench {
                                 .child(bot_avatar(
                                     &form.name.read(cx).value(),
                                     avatar_color(&form.color.borrow()),
+                                    form.avatar.value.borrow().as_ref(),
                                     40.,
                                     p,
                                 ))
@@ -614,7 +683,7 @@ impl Workbench {
                         ),
                 )
             }))
-            .child(dialog_buttons(p).child(cancel_button(p)).child(submit))
+            .footer(dialog_buttons(p).child(cancel_button(p)).child(submit))
         });
     }
 
@@ -1178,6 +1247,84 @@ fn model_page_controls(picker: &Rc<ModelPicker>, page: usize, pages: usize, p: P
                 next.page.set(page + 1);
                 window.refresh();
             }),
+        )
+}
+
+fn avatar_form_field(
+    avatar: &Rc<Lookup<Arc<Image>>>,
+    view: &WeakEntity<Workbench>,
+    preview: Div,
+    prompt: &'static str,
+    p: Palette,
+) -> Div {
+    let choose_avatar = avatar.clone();
+    let choose_view = view.clone();
+    let reset_avatar = avatar.clone();
+    let pending = avatar.pending.get();
+    col()
+        .gap(px(7.))
+        .child(
+            row()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(preview)
+                .child(
+                    button("bot-form-avatar-select", "选择图片…", p)
+                        .icon(icon(IconName::FolderOpen, 13., p.muted))
+                        .disabled(pending)
+                        .on_click(move |_, window, cx| {
+                            let avatar = choose_avatar.clone();
+                            let _ = choose_view.update(cx, |view, cx| {
+                                let ticket = avatar.start();
+                                window.refresh();
+                                view.choose_bot_avatar_image(
+                                    prompt,
+                                    window,
+                                    cx,
+                                    move |_, loaded, window, _| {
+                                        if avatar.is_current(ticket) {
+                                            match loaded {
+                                                Some(result) => avatar.apply(result, window),
+                                                None => {
+                                                    avatar.pending.set(false);
+                                                    window.refresh();
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }),
+                )
+                .when(avatar.value.borrow().is_some(), |row| {
+                    row.child(
+                        button("bot-form-avatar-reset", "恢复默认头像", p)
+                            .disabled(pending)
+                            .on_click(move |_, window, _| {
+                                reset_avatar.value.replace(None);
+                                reset_avatar.error.replace(None);
+                                window.refresh();
+                            }),
+                    )
+                }),
+        )
+        .child(
+            muted(
+                if pending {
+                    "正在读取头像图片…"
+                } else {
+                    "PNG、JPG 或 WebP，最多 8 MiB。"
+                },
+                p,
+            )
+            .text_size(ui_text(11.)),
+        )
+        .children(
+            avatar
+                .error
+                .borrow()
+                .as_ref()
+                .map(|error| muted(error.clone(), p).text_color(p.warn)),
         )
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub(in crate::workbench::bot_ui) const COLORS: [&str; 6] =
     ["indigo", "violet", "teal", "sand", "coral", "slate"];
@@ -29,9 +29,29 @@ fn initials(name: &str) -> String {
 pub(in crate::workbench::bot_ui) fn bot_avatar(
     name: &str,
     color: Option<u8>,
+    image: Option<&Arc<Image>>,
     sz: f32,
     p: Palette,
 ) -> Div {
+    if let Some(image) = image.filter(|image| !image.bytes.is_empty()) {
+        let name = name.to_owned();
+        return row()
+            .size(px(sz))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px((sz * 0.22).max(3.)))
+            .child(
+                img(image.clone())
+                    .size_full()
+                    .rounded(px((sz * 0.22).max(3.)))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(move || initials_avatar(&name, color, sz, p).into_any_element()),
+            );
+    }
+    initials_avatar(name, color, sz, p)
+}
+
+fn initials_avatar(name: &str, color: Option<u8>, sz: f32, p: Palette) -> Div {
     let idx = color.map(usize::from).unwrap_or_else(|| {
         name.bytes()
             .fold(0_usize, |v, b| v.wrapping_mul(31).wrapping_add(b as usize))
@@ -71,14 +91,27 @@ pub(in crate::workbench::bot_ui) fn bot_avatar(
         .child(initials)
 }
 
-pub(in crate::workbench::bot_ui) fn coordinator_avatar(size: f32, p: Palette) -> Div {
+pub(in crate::workbench::bot_ui) fn coordinator_avatar(
+    image: Option<&Arc<Image>>,
+    size: f32,
+    p: Palette,
+) -> Div {
+    let default = move || crate::workbench::ui::bot_brand_mark(size * 0.62, p).into_any_element();
     let mark = row()
         .size(px(size))
         .flex_shrink_0()
         .justify_center()
         .rounded_full()
         .bg(p.route.opacity(if p.base.l > 0.5 { 0.09 } else { 0.15 }))
-        .child(crate::workbench::ui::bot_brand_mark(size * 0.62, p));
+        .child(match image.filter(|image| !image.bytes.is_empty()) {
+            Some(image) => img(image.clone())
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(default)
+                .into_any_element(),
+            None => default(),
+        });
     let badge_size = if size < 24. { 10. } else { 12. };
     div()
         .relative()
@@ -149,7 +182,13 @@ pub(in crate::workbench::bot_ui) fn presence_avatar(
         .size(px(size))
         .relative()
         .flex_shrink_0()
-        .child(bot_avatar(&bot.name, avatar_color(&bot.color), size, p));
+        .child(bot_avatar(
+            &bot.name,
+            avatar_color(&bot.color),
+            bot.avatar.as_ref(),
+            size,
+            p,
+        ));
     if state.kind == PresenceKind::Working {
         let frame = div()
             .absolute()
@@ -241,6 +280,27 @@ pub(in crate::workbench::bot_ui) fn presence_avatar(
 }
 
 impl Workbench {
+    pub(in crate::workbench::bot_ui) fn coordinator_avatar(&self, size: f32, p: Palette) -> Div {
+        coordinator_avatar(self.bot_store.coordinator_avatar.as_ref(), size, p)
+    }
+
+    pub(in crate::workbench::bot_ui) fn saved_assistant_avatar(
+        &self,
+        bot_id: &str,
+        name: &str,
+        size: f32,
+        p: Palette,
+    ) -> Div {
+        let bot = self.bot_store.bots.iter().find(|bot| bot.id == bot_id);
+        bot_avatar(
+            name,
+            bot.and_then(|bot| avatar_color(&bot.color)),
+            bot.and_then(|bot| bot.avatar.as_ref()),
+            size,
+            p,
+        )
+    }
+
     pub(in crate::workbench::bot_ui) fn bot_host_label(&self, bot: &BotDefinition) -> String {
         if let Some(distribution) = crate::bot::wsl::distribution(&bot.profile_id) {
             return format!("WSL · {distribution}");

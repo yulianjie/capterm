@@ -31,6 +31,10 @@ impl Workbench {
             kind: HistoryKind::Task(task),
         };
         let run = record.run();
+        let avatar_room = room.id.clone();
+        let avatar_task = task.id.clone();
+        let avatar_owner = cx.weak_entity();
+        let selected_avatar = task.avatar.clone();
         let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
         let description = task
             .question
@@ -196,8 +200,13 @@ impl Workbench {
                         "负责",
                         row()
                             .gap(px(6.))
+                            .flex_wrap()
                             .child(self.panel_task_avatar(task, 16., p))
-                            .child(panel_text(task.bot_name.clone(), 12., p.ink)),
+                            .child(panel_text(task.bot_name.clone(), 12., p.ink))
+                            .child(panel_action("task-avatar-picker", IconName::Pencil, "更换头像", true, p)
+                                .dropdown_menu(move |menu, _, _| {
+                                    super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
+                                })),
                         52.,
                         p,
                     ))
@@ -255,7 +264,7 @@ impl Workbench {
                 .child(panel_text("你", 12., p.ink)),
             TaskCaller::Coordinator => row()
                 .gap(px(6.))
-                .child(super::navigation::coordinator_avatar(16., p))
+                .child(self.coordinator_avatar(16., p))
                 .child(panel_text("主助手", 12., p.ink)),
             TaskCaller::Assistant {
                 task_id,
@@ -268,16 +277,7 @@ impl Workbench {
                 row()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(bot_avatar(
-                        bot_name,
-                        self.bot_store
-                            .bots
-                            .iter()
-                            .find(|bot| bot.id == *bot_id)
-                            .and_then(|bot| avatar_color(&bot.color)),
-                        16.,
-                        p,
-                    ))
+                    .child(self.saved_assistant_avatar(bot_id, bot_name, 16., p))
                     .child(panel_text(bot_name.clone(), 12., p.ink))
                     .when_some(room.task(task_id), |el, parent| {
                         let id = parent.id.clone();
@@ -322,6 +322,8 @@ impl Workbench {
         let body = match tab {
             DetailTab::Calls => body.children(task_timeline(record).into_iter().map(|entry| {
                 row()
+                    .w_full()
+                    .flex_shrink_0()
                     .min_h(px(25.))
                     .pl(px(12.))
                     .pr(px(14.))
@@ -337,22 +339,17 @@ impl Workbench {
                         .w(px(58.))
                         .flex_shrink_0(),
                     )
-                    .child(div().mt(px(2.)).child(icon(
+                    .child(div().flex_shrink_0().mt(px(2.)).child(icon(
                         entry.glyph,
                         13.,
                         if entry.running { p.accent } else { p.dim },
                     )))
                     .child(
-                        if entry.command {
-                            panel_mono(entry.text, 11.5, p.ink)
-                        } else {
-                            panel_text(entry.text, 12., p.muted)
-                        }
-                        .line_height(px(17.))
-                        .min_w_0()
-                        .flex_1(),
-                    )
-                    .when_some(entry.duration, |el, seconds| {
+                        col().min_w_0().flex_1().overflow_hidden()
+                        .child((if entry.command { panel_mono(entry.text, 11.5, p.ink) }
+                            else { panel_text(entry.text, 12., p.muted) })
+                            .w_full().flex_shrink_0().whitespace_normal().line_height(px(18.)))
+                        .when_some(entry.duration, |el, seconds| {
                         let duration = if entry.running && entry.command {
                             panel_duration(seconds as u64)
                         } else if seconds < 1. {
@@ -363,7 +360,8 @@ impl Workbench {
                             panel_duration(seconds as u64)
                         };
                         el.child(panel_text(duration, 11., p.dim).flex_shrink_0())
-                    })
+                        }),
+                    )
             })),
             DetailTab::Message => {
                 let text = record.request().to_owned();
@@ -463,7 +461,7 @@ impl Workbench {
                 panel_action(
                     "bot-detail-takeover",
                     IconName::SquareTerminal,
-                    "在终端中接管",
+                    self.bot_takeover_label(task),
                     false,
                     p,
                 )

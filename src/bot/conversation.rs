@@ -332,6 +332,7 @@ mod tests {
 
     fn bot(name: &str) -> BotDefinition {
         BotDefinition {
+            avatar: None,
             id: name.into(),
             name: name.into(),
             role: String::new(),

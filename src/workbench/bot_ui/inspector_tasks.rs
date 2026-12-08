@@ -815,6 +815,7 @@ impl Workbench {
         } else {
             Vec::new()
         };
+        let selected_avatar = task.avatar.clone();
         let (room, task) = (room.id.clone(), task.id.clone());
         panel_icon(
             format!("bot-task-actions-{task}"),
@@ -842,6 +843,13 @@ impl Workbench {
                         }
                     },
                 ));
+            let avatar_room = destination_room.clone();
+            let avatar_task = destination_task.clone();
+            let avatar_owner = weak.clone();
+            let selected_avatar = selected_avatar.clone();
+            let menu = menu.submenu("更换任务头像", window, cx, move |menu, _, _| {
+                super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
+            });
             if alternatives.is_empty() {
                 menu
             } else {
@@ -870,16 +878,7 @@ impl Workbench {
     }
 
     fn panel_task_avatar(&self, task: &BoardTask, size: f32, p: Palette) -> Div {
-        bot_avatar(
-            &task.bot_name,
-            self.bot_store
-                .bots
-                .iter()
-                .find(|bot| bot.id == task.bot_id)
-                .and_then(|bot| avatar_color(&bot.color)),
-            size,
-            p,
-        )
+        self.task_avatar(task, size, p)
     }
 }
 

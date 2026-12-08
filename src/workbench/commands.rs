@@ -308,6 +308,9 @@ impl Workbench {
     }
 
     fn shortcut(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.startup_choice.is_some() {
+            return false;
+        }
         let action = self.settings.shortcuts.action(key);
         if action == Some(ShortcutAction::ToggleBot) {
             self.set_bot_mode(!self.bot_mode, window, cx);

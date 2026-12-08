@@ -91,6 +91,16 @@ impl ReportedStatus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskAvatar {
+    Code,
+    Review,
+    Document,
+    Tool,
+    Image(#[serde(with = "super::avatar_image")] Arc<gpui_kit::Image>),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BoardTask {
     pub(crate) id: String,
@@ -98,6 +108,8 @@ pub(crate) struct BoardTask {
     pub(crate) seq: u64,
     #[serde(default)]
     pub(crate) title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) avatar: Option<TaskAvatar>,
     #[serde(default)]
     pub(crate) depends_on: Vec<String>,
     #[serde(default)]
@@ -367,6 +379,7 @@ impl BotConversation {
         ensure!(seq != 0, "任务编号尚未初始化");
         self.next_task_seq = seq.checked_add(1).context("任务编号已用尽")?;
         self.tasks.push(Arc::new(BoardTask {
+            avatar: None,
             id: id.clone(),
             seq,
             title: task_title(request),
@@ -525,6 +538,22 @@ impl BotConversation {
 }
 
 impl BotStore {
+    pub(crate) fn set_task_avatar(
+        &mut self,
+        room: &str,
+        task: &str,
+        avatar: Option<TaskAvatar>,
+    ) -> Result<()> {
+        let row = self
+            .conversations
+            .iter_mut()
+            .find(|entry| entry.id == room)
+            .and_then(|entry| entry.task_mut(task))
+            .context("任务已不存在。")?;
+        row.avatar = avatar;
+        Ok(())
+    }
+
     pub(crate) fn reassign_task(&mut self, room: &str, id: &str, new_bot_id: &str) -> Result<()> {
         let bot = self
             .bots

@@ -93,6 +93,23 @@ impl BotCli {
         Ok(vec![flag.to_owned(), id])
     }
 
+    pub(crate) fn interactive_resume_args(
+        self,
+        session_id: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let mut args = self.resume_args(session_id)?;
+        if let Some(model) = model {
+            self.validate_model(model)?;
+            ensure!(
+                self != Self::Dsh,
+                "此 DeepSeek Harness 会话指定了模型，请在工作目录中手动恢复。"
+            );
+            args.extend(["--model".to_owned(), model.to_owned()]);
+        }
+        Ok(args)
+    }
+
     pub(crate) fn invocation(
         self,
         executable: &str,

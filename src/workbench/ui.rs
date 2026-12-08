@@ -437,6 +437,9 @@ impl Render for Workbench {
         let p = Palette::new(self.settings.light);
         let mono = Theme::global(cx).mono_font_family.clone();
         let font = Theme::global(cx).font_family.clone();
+        if let Some(choice) = self.startup_choice {
+            return self.render_startup(choice, p, font, cx);
+        }
         if self.bot_mode {
             let workspace = self.render_bot_workspace(p, window, cx);
             return col()
