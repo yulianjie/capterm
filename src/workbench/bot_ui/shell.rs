@@ -1,6 +1,7 @@
 use super::*;
 mod layout;
 use layout::PaneGeometry;
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -11,6 +12,7 @@ pub(super) struct BotShell {
     height_tier: usize,
     drag: Option<PaneDrag>,
     pub(super) nav_overlay: bool,
+    pub(super) archived_projects: HashSet<String>,
     panel_overlay: bool,
     layout_save: Option<Task<()>>,
     pub(super) wait_cursor: Option<String>,
@@ -435,13 +437,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.active_bot_conversation().is_none() {
-            self.bot_ui.active = self
-                .bot_store
-                .conversations
-                .iter()
-                .rev()
-                .find(|r| !r.archived && r.direct_bot_id.is_none())
-                .map(|r| r.id.clone());
+            self.bot_ui.active = self.latest_bot_project_thread();
         }
         self.sync_bot_flow_tick(cx);
         let viewport = window.viewport_size();

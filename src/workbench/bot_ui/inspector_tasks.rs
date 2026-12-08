@@ -539,6 +539,7 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let tasks = bot_history(&self.bot_store.conversations, bot, None, true)
+            .filter(|record| record.room.project_id == room.project_id)
             .filter_map(|record| match record.kind {
                 HistoryKind::Task(task) => Some(task),
                 _ => None,
@@ -738,7 +739,7 @@ impl Workbench {
                     .children(
                         task.run_id
                             .as_ref()
-                            .filter(|_| status == TaskStatus::Running)
+                            .filter(|_| !room.archived && status == TaskStatus::Running)
                             .map(|run| {
                                 let run = run.clone();
                                 panel_icon(
@@ -758,10 +759,13 @@ impl Workbench {
                             }),
                     )
                     .when(
-                        matches!(
-                            status,
-                            TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
-                        ),
+                        !room.archived
+                            && matches!(
+                                status,
+                                TaskStatus::Failed
+                                    | TaskStatus::Cancelled
+                                    | TaskStatus::Interrupted
+                            ),
                         |el| {
                             let (room, task) = (room_id.clone(), id.clone());
                             el.child(
@@ -801,7 +805,9 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let weak = cx.weak_entity();
-        let alternatives = if matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser) {
+        let alternatives = if !room.archived
+            && matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser)
+        {
             room.members
                 .iter()
                 .filter_map(|id| {

@@ -1,6 +1,7 @@
 use super::cards::flow_activity_lines;
 use super::*;
 use crate::bot::conversation::TurnEventKind;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 enum TurnEntry<'a> {
     Work(&'a BoardTask, Option<&'a BotRun>),
@@ -76,6 +77,10 @@ impl Workbench {
             let count = legacy_count + thread.turns.len();
             let pages = count.div_ceil(TRANSCRIPT_PAGE).max(1);
             let page = self.bot_ui.history_page.min(pages - 1);
+            let show_jump = self.bot_ui.can_jump_to_latest(page);
+            let follow_end = self.bot_ui.flow.pending_scroll.is_none()
+                && self.bot_ui.flow.pending_round.is_none()
+                && self.bot_ui.flow.pending_summary.is_none();
             let end = count.saturating_sub(page * TRANSCRIPT_PAGE);
             let start = end.saturating_sub(TRANSCRIPT_PAGE);
             let legacy_start = start.min(legacy_count);
@@ -83,6 +88,7 @@ impl Workbench {
             let turn_start = start.saturating_sub(legacy_count);
             let turns = &thread.turns[turn_start..end.saturating_sub(legacy_count)];
             return col()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .when(pages > 1, |transcript| {
@@ -91,7 +97,8 @@ impl Workbench {
                 .child(
                     col()
                         .when(page == 0, |element| {
-                            self.bot_ui.follow_transcript_end(element)
+                            self.bot_ui
+                                .track_transcript_layout(element, follow_end, show_jump)
                         })
                         .id("bot-transcript")
                         .flex_1()
@@ -155,9 +162,63 @@ impl Workbench {
                                     self.bot_turn(thread, turn, number, width, mono, p, cx)
                                 })),
                         ),
-                );
+                )
+                .child(
+                    Scrollbar::vertical(&self.bot_ui.scroll)
+                        .mode(ScrollbarMode::Always)
+                        .styles(|styles| {
+                            styles
+                                .track(|style| style.width(px(12.)))
+                                .thumb(|style| {
+                                    style
+                                        .bg(p.line_strong)
+                                        .width(px(6.))
+                                        .inset(px(3.))
+                                        .radius(px(3.))
+                                })
+                                .thumb_hover(|style| style.bg(p.dim))
+                                .thumb_active(|style| style.bg(p.muted))
+                        }),
+                )
+                .when(show_jump, |transcript| {
+                    transcript.child(
+                        row()
+                            .absolute()
+                            .bottom(px(8.))
+                            .left_0()
+                            .right_0()
+                            .justify_center()
+                            .child(
+                                icon_tool(
+                                    "bot-transcript-latest",
+                                    IconName::ArrowDownToLine,
+                                    "回到最新消息",
+                                    p,
+                                )
+                                .size(px(32.))
+                                .min_w(px(32.))
+                                .rounded_full()
+                                .bg(p.raised)
+                                .border_1()
+                                .border_color(p.line_strong)
+                                .text_color(p.ink)
+                                .shadow_sm()
+                                .tab_stop(true)
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.bot_ui.flow.pending_scroll = None;
+                                        view.bot_ui.flow.pending_round = None;
+                                        view.bot_ui.flow.pending_summary = None;
+                                        view.bot_ui.jump_to_latest();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                });
         }
 
+        let archived = thread.is_some_and(|room| room.archived);
         col()
             .flex_1()
             .items_center()
@@ -174,24 +235,28 @@ impl Workbench {
                     .child(icon(IconName::MessageSquare, 22., p.accent)),
             )
             .child(
-                heading(
+                heading(if archived {
+                    "暂无消息".to_owned()
+                } else {
                     direct
                         .and_then(|id| self.bot_store.bots.iter().find(|bot| bot.id == id))
                         .map_or_else(
                             || "与主助手开始对话".to_owned(),
                             |bot| format!("与 {} 开始私聊", bot.name),
-                        ),
-                )
+                        )
+                })
                 .text_size(ui_text(16.)),
             )
-            .child(muted(
-                if direct.is_some() {
-                    "消息将直接交给这位助手处理。"
-                } else {
-                    "主助手可以直接回答，也可以把任务交给会话成员。"
-                },
-                p,
-            ))
+            .when(!archived, |empty| {
+                empty.child(muted(
+                    if direct.is_some() {
+                        "消息将直接交给这位助手处理。"
+                    } else {
+                        "主助手可以直接回答，也可以把任务交给会话成员。"
+                    },
+                    p,
+                ))
+            })
     }
 
     fn bot_flow_pager(&self, page: usize, pages: usize, p: Palette, cx: &Context<Self>) -> Div {
@@ -217,10 +282,10 @@ impl Workbench {
                 flow_link("bot-transcript-newer", "较新消息", IconName::ChevronDown, p)
                     .disabled(page == 0)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.bot_ui.show_history_page(page.saturating_sub(1));
                         if page == 1 {
-                            view.bot_ui.scroll.scroll_to_bottom();
+                            view.bot_ui.jump_to_latest();
                         } else {
+                            view.bot_ui.show_history_page(page - 1);
                             view.bot_ui.scroll.set_offset(point(px(0.), px(0.)));
                         }
                         cx.notify();
@@ -233,7 +298,10 @@ impl Workbench {
             .bot_store
             .conversations
             .iter()
-            .filter(|room| room.direct_bot_id.as_deref() != Some(bot_id))
+            .filter(|room| {
+                room.project_id == self.bot_store.active_project_id
+                    && room.direct_bot_id.as_deref() != Some(bot_id)
+            })
             .flat_map(|room| {
                 room.tasks
                     .iter()
@@ -1026,7 +1094,8 @@ impl Workbench {
             .collect::<Vec<_>>();
         let reassign_room = room.id.clone();
         let reassign_task = task.id.clone();
-        let can_reassign = task.status == TaskStatus::WaitingUser
+        let can_reassign = !room.archived
+            && task.status == TaskStatus::WaitingUser
             && task
                 .question
                 .as_ref()
@@ -1043,16 +1112,18 @@ impl Workbench {
             .border_color(p.line)
             .invisible()
             .group_hover(id.clone(), |style| style.visible())
-            .child(
-                icon_tool(format!("{id}-reply"), IconName::Reply, "回复", p).on_click(cx.listener(
-                    move |view, _, window, cx| {
-                        view.bot_ui.flow.reply =
-                            Some((reply_room.clone(), reply_task.clone(), reply_name.clone()));
-                        view.focus_bot_composer(window, cx);
-                        cx.notify();
-                    },
-                )),
-            )
+            .when(!room.archived, |row| {
+                row.child(
+                    icon_tool(format!("{id}-reply"), IconName::Reply, "回复", p).on_click(
+                        cx.listener(move |view, _, window, cx| {
+                            view.bot_ui.flow.reply =
+                                Some((reply_room.clone(), reply_task.clone(), reply_name.clone()));
+                            view.focus_bot_composer(window, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
             .child(
                 icon_tool(format!("{id}-copy"), IconName::Copy, "复制", p).on_click(
                     move |_, _, cx| {
@@ -1360,7 +1431,7 @@ impl Workbench {
                     .task_id
                     .as_ref()
                     .and_then(|id| room.task(id))
-                    .filter(|task| task.status == TaskStatus::Interrupted),
+                    .filter(|task| !room.archived && task.status == TaskStatus::Interrupted),
                 |row, task| {
                     let task_id = task.id.clone();
                     row.child(

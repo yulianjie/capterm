@@ -83,23 +83,23 @@ impl ConversationFields {
                     )
                     .child(muted("切换运行环境时会清空工作目录。", p).text_size(ui_text(11.))),
             )
+            .child(self.render_instructions(p))
+    }
+
+    pub(super) fn render_instructions(&self, p: Palette) -> Div {
+        col()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .child(optional_field_label("默认提示词", p))
             .child(
-                col()
-                    .gap(px(5.))
-                    .child(optional_field_label("默认提示词", p))
-                    .child(
-                        Textarea::new(&self.instructions)
-                            .aria_label("默认提示词")
-                            .w_full()
-                            .bg(p.input)
-                            .border_color(p.line)
-                            .rounded(px(6.)),
-                    )
-                    .child(
-                        muted("应用于当前会话。留空时使用主助手的内置指令。", p)
-                            .text_size(ui_text(11.)),
-                    ),
+                Textarea::new(&self.instructions)
+                    .aria_label("默认提示词")
+                    .w_full()
+                    .bg(p.input)
+                    .border_color(p.line)
+                    .rounded(px(6.)),
             )
+            .child(muted("应用于当前会话。留空时使用主助手的内置指令。", p).text_size(ui_text(11.)))
     }
 }
 
@@ -125,23 +125,35 @@ impl Workbench {
         else {
             return;
         };
+        if room.archived {
+            return;
+        }
+        let project = self.bot_store.project(&room.project_id).cloned();
         let profile = room.coordinator.profile_id();
-        let fields = ConversationFields::new(&room.working_dir, &room.instructions, window, cx);
+        let directory = project
+            .as_ref()
+            .map_or(room.working_dir.as_str(), |p| &p.working_dir);
+        let fields = ConversationFields::new(directory, &room.instructions, window, cx);
         let room_id = room_id.to_owned();
         let weak = cx.weak_entity();
         let error = Rc::new(RefCell::new(None::<String>));
         let p = Palette::new(self.settings.light);
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let save_fields = fields.clone();
             let save_view = weak.clone();
             let save_room = room_id.clone();
             let save_error = error.clone();
+            let project_scope = weak
+                .read_with(cx, |view, _| view.bot_project_scope(project.as_ref(), p))
+                .ok();
             bot_dialog(dialog, "会话设置", window, p)
-                .child(
-                    div()
-                        .p(px(14.))
-                        .child(fields.render(profile.clone(), &weak, p)),
-                )
+                .child(col().gap(px(14.)).p(px(14.)).children(project_scope).child(
+                    if project.is_some() {
+                        fields.render_instructions(p)
+                    } else {
+                        fields.render(profile.clone(), &weak, p)
+                    },
+                ))
                 .footer(
                     col()
                         .children(

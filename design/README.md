@@ -6,8 +6,9 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | --- | --- |
 | 全部画板与设计要点 | [`index.html`](index.html) |
 | 可点击的交互原型 | [`prototype/index.html`](prototype/index.html) |
-| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [画板 12–23](bot.md#14-画板) |
+| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [Bot 画板](bot.md#14-画板) |
 | 首次启动模式选择 | [交互原型](prototype/startup.html) · [画板 24](exports/24-startup-mode-dark.png) |
+| Windows 安装完成页 | [设计说明](#windows-安装完成) |
 | 导出的 PNG 画板（2 倍图） | [`exports/`](exports/) |
 | 默认应用图标「破浪船艏」 | [SVG 源稿](icon/capterm.svg) · [512 px PNG](icon/capterm.png) · [Windows ICO](icon/capterm.ico) |
 | 新图标「舵轮」：黄铜舵轮，轮毂是终端屏幕 | [设计说明](icon/helm/README.md) · [SVG 源稿](icon/helm/capterm-helm.svg) · [预览](icon/helm/preview.png) · [Windows ICO](icon/helm/capterm-helm.ico) |
@@ -28,7 +29,7 @@ design/
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
 │                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
-├── exports/               24 张 PNG 画板（12–23 为 Bot，24 为首次启动）
+├── exports/               27 张 PNG 画板（12–23、25–27 为 Bot，24 为首次启动）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
 └── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标
@@ -70,6 +71,10 @@ design/
 首次打开 CapTerm 时先显示「选择启动模式」。两张纵向排列的选项卡分别介绍 **Bot 模式**和**终端模式**，默认选中 Bot。点击「继续」后保存选择并打开对应工作台。已有配置里没有启动模式偏好时，也显示一次选择界面。
 
 后续启动直接进入保存的模式。「设置 → 外观 → 启动模式」可以修改下次打开的界面；标题栏的模式切换用于当前窗口。首次选择完成后再恢复已有会话标签。窗口缩小时，选项保持上下排列，正文可滚动。
+
+### Windows 安装完成
+
+沿用 Inno Setup 原生完成页。在完成说明下显示默认勾选的「启动 CapTerm」，保留右下角「完成」按钮。勾选时点击「完成」会启动刚安装的 CapTerm；用户可取消勾选后仅关闭向导。静默安装跳过启动动作。需要重启 Windows 时，保留向导的原生重启流程。
 
 参考 WindTerm 的停靠式布局：左右两栏和底部输入栏围绕中间的终端，信息密度高但层次清楚。
 
@@ -140,6 +145,7 @@ design/
 - **拖拽下载**：把文件行拖到桌面或资源管理器。Windows 上用 `IDataObject` 的延迟渲染：放下时才开始下载到临时目录，完成后交给系统完成复制；macOS 用 file promise。也可以右键「下载到…」。把文件行拖进终端或输入栏，会插入带引号的远端路径。
 - **传输队列**：每项显示方向、名称、进度条、百分比、速度、剩余时间、目标位置；可暂停 / 取消。**同名冲突不弹模态框**，而是在队列项里原地询问「覆盖 / 跳过 / 保留两者」，并可勾选「其余冲突同样处理」，其它传输继续进行。默认同时传输 3 个文件，保留修改时间与权限。
 - **右键菜单**：打开 / 编辑、下载到…、复制路径、在终端中 cd 到此处、重命名、删除、修改权限（chmod）、新建文件 / 文件夹、刷新。
+- **复制相对路径**：仅显示在 SFTP 文件夹的右键菜单中，位于「复制路径」下方。以地址栏对应的当前已加载目录为基准，地址栏里的未提交编辑不会改变基准。例如当前目录为 `/srv/api/current`，在展开的 `logs` 下右键点击 `历史 归档`，会复制 `logs/历史 归档`。目录为 `/` 时直接复制去掉开头斜杠的路径。剪贴板保留原始空格与字符。
 
 ### 4.3 终端
 

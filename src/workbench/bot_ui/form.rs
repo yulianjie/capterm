@@ -132,77 +132,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_bot_form_impl(id, false, window, cx);
+        self.open_bot_form_impl(id, None, window, cx);
     }
 
-    pub(super) fn open_bot_form_from_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_bot_form_impl(None, true, window, cx);
-    }
-
-    pub(super) fn open_coordinator_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let avatar = Rc::new(Lookup {
-            value: RefCell::new(self.bot_store.coordinator_avatar.clone()),
-            ..Lookup::default()
-        });
-        let weak = cx.weak_entity();
-        let p = Palette::new(self.settings.light);
-        window.open_dialog(cx, move |dialog, window, _| {
-            let closed = avatar.clone();
-            let save = avatar.clone();
-            let view = weak.clone();
-            bot_dialog(dialog, "主助手头像", window, p)
-                .on_close(move |_, _, _| closed.closed.set(true))
-                .child(
-                    col()
-                        .p(px(14.))
-                        .gap(px(8.))
-                        .child(avatar_form_field(
-                            &avatar,
-                            &weak,
-                            navigation::coordinator_avatar(avatar.value.borrow().as_ref(), 40., p),
-                            "选择主助手头像图片",
-                            p,
-                        ))
-                        .child(muted("头像适用于所有协作会话。", p).text_size(ui_text(11.))),
-                )
-                .footer(
-                    dialog_buttons(p).child(cancel_button(p)).child(
-                        primary("save-coordinator-avatar", "保存", p)
-                            .disabled(avatar.pending.get())
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    let result = view.change_bot_store(
-                                        |store| {
-                                            Ok(std::mem::replace(
-                                                &mut store.coordinator_avatar,
-                                                save.value.borrow().clone(),
-                                            ))
-                                        },
-                                        cx,
-                                    );
-                                    match result {
-                                        Ok(old) => {
-                                            if let Some(image) = old {
-                                                view.release_unused_avatar(image, cx);
-                                            }
-                                            window.close_dialog(cx);
-                                        }
-                                        Err(error) => {
-                                            save.error.replace(Some(format!("{error:#}")));
-                                            window.refresh();
-                                        }
-                                    }
-                                });
-                            }),
-                    ),
-                )
-        });
+    pub(super) fn open_bot_form_from_room(
+        &mut self,
+        on_created: impl Fn(String) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bot_form_impl(None, Some(Rc::new(on_created)), window, cx);
     }
 
     fn open_bot_form_impl(
         &mut self,
         id: Option<&str>,
-        from_room: bool,
+        on_created: Option<Rc<dyn Fn(String)>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -590,6 +535,7 @@ impl Workbench {
                 );
             let submit_form = form.clone();
             let submit_view = view.clone();
+            let on_created = on_created.clone();
             let submit = primary(
                 "bot-form-create",
                 if editing { "保存" } else { "创建助手" },
@@ -623,9 +569,11 @@ impl Workbench {
                 };
                 let _ = submit_view.update(cx, |view, cx| {
                     match view.save_bot_definition(definition, window, cx) {
-                        Ok(_) => {
+                        Ok(id) => {
                             window.close_dialog(cx);
-                            if !from_room {
+                            if let Some(on_created) = &on_created {
+                                on_created(id);
+                            } else {
                                 view.focus_bot_composer(window, cx);
                             }
                         }
@@ -868,19 +816,21 @@ impl Workbench {
             }
         } else {
             let choice = self.selected_coordinator();
+            let project = self.active_bot_project();
             ModelTarget {
-                profile: choice
-                    .distribution
-                    .as_ref()
-                    .map_or_else(|| LOCAL_PROFILE.to_owned(), |name| format!("wsl:{name}")),
+                profile: project.map_or_else(|| choice.profile_id(), |p| p.profile_id.clone()),
                 cli: choice.cli,
                 executable: choice.executable.clone(),
-                cwd: self
-                    .active_bot_conversation()
-                    .map(|room| room.working_dir.as_str())
-                    .filter(|cwd| !cwd.is_empty())
-                    .unwrap_or("~")
-                    .to_owned(),
+                cwd: project.map_or_else(
+                    || {
+                        self.active_bot_conversation()
+                            .map(|room| room.working_dir.as_str())
+                            .filter(|cwd| !cwd.is_empty())
+                            .unwrap_or("~")
+                            .to_owned()
+                    },
+                    |p| p.working_dir.clone(),
+                ),
             }
         };
         let field = self.bot_ui.model.clone();

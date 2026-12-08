@@ -6,8 +6,9 @@ use gpui_kit::component::menu::ContextMenuExt;
 use std::{cmp::Reverse, time::Duration};
 
 mod presence;
+mod projects;
 
-pub(super) use presence::{COLORS, avatar_color, bot_avatar, coordinator_avatar, presence_avatar};
+pub(super) use presence::{COLORS, avatar_color, bot_avatar, presence_avatar};
 
 fn elapsed_label(at: u64, now: u64) -> String {
     let elapsed = now.saturating_sub(at);
@@ -153,6 +154,14 @@ fn room_latest_activity(room: &BotConversation) -> Option<u64> {
 }
 
 fn room_preview(room: &BotConversation) -> (Option<TaskStatus>, String, Option<u64>) {
+    let snippet = |text: &str| {
+        preview(
+            text.lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default(),
+            60,
+        )
+    };
     let turn = room.turns.last();
     let waiting = current_room_tasks(room)
         .filter(|task| task.status == TaskStatus::WaitingUser)
@@ -165,7 +174,7 @@ fn room_preview(room: &BotConversation) -> (Option<TaskStatus>, String, Option<u
             .map_or(task.title.as_str(), |question| question.question.as_str());
         return (
             Some(TaskStatus::WaitingUser),
-            format!("{}：{}", task.bot_name, preview(message, 60)),
+            format!("{}：{}", task.bot_name, snippet(message)),
             at,
         );
     }
@@ -186,7 +195,7 @@ fn room_preview(room: &BotConversation) -> (Option<TaskStatus>, String, Option<u
     };
     let text = if let Some(task) = failed.filter(|_| !running) {
         let detail = task.detail.as_deref().unwrap_or(&task.title);
-        format!("{}：{}", task.bot_name, preview(detail, 60))
+        format!("{}：{}", task.bot_name, snippet(detail))
     } else if let Some(run) = current_room_runs(room)
         .filter(|run| !run.output.trim().is_empty())
         .max_by_key(|run| run_activity(run))
@@ -199,12 +208,12 @@ fn room_preview(room: &BotConversation) -> (Option<TaskStatus>, String, Option<u
             })
         })
     {
-        format!("{}：{}", run.bot_name, preview(&run.output, 60))
+        format!("{}：{}", run.bot_name, snippet(&run.output))
     } else if let Some(turn) = turn {
         if turn.reply.trim().is_empty() {
-            format!("你：{}", preview(&turn.prompt, 60))
+            format!("你：{}", snippet(&turn.prompt))
         } else {
-            format!("主助手：{}", preview(&turn.reply, 60))
+            format!("主助手：{}", snippet(&turn.reply))
         }
     } else {
         "暂无消息".into()
@@ -347,8 +356,9 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let query = self.bot_ui.search.read(cx).value().to_lowercase();
+        let query = self.bot_ui.search.read(cx).value().trim().to_lowercase();
         let matches = |s: &str| rail || s.to_lowercase().contains(&query);
+        let project_id = &self.bot_store.active_project_id;
         let weak = cx.weak_entity();
         let add = row()
             .h(px(28.))
@@ -417,7 +427,7 @@ impl Workbench {
             })
             .when(!rail, |r| {
                 r.child(div().flex_1().min_w_0().child(
-                    input(&self.bot_ui.search, "搜索会话和助手", p).prefix(icon(
+                    input(&self.bot_ui.search, "搜索项目、会话和助手", p).prefix(icon(
                         IconName::Search,
                         14.,
                         p.dim,
@@ -446,6 +456,7 @@ impl Workbench {
             .bot_store
             .conversations
             .iter()
+            .filter(|room| !room.archived && &room.project_id == project_id)
             .flat_map(|room| {
                 room.tasks
                     .iter()
@@ -454,16 +465,22 @@ impl Workbench {
             })
             .collect();
         if rail {
-            list = list.child(
-                icon_tool(
-                    "bot-rail-new",
-                    IconName::SquarePen,
-                    "新建协作会话 (Ctrl+Shift+N)",
-                    p,
+            list = list
+                .child(
+                    icon_tool("bot-rail-projects", IconName::Folder, "展开项目列表", p)
+                        .size(px(40.))
+                        .on_click(cx.listener(|v, _, _, c| v.expand_bot_nav(c))),
                 )
-                .size(px(40.))
-                .on_click(cx.listener(|v, _, w, c| v.open_new_bot_thread(w, c))),
-            );
+                .child(
+                    icon_tool(
+                        "bot-rail-new",
+                        IconName::SquarePen,
+                        "新建协作会话 (Ctrl+Shift+N)",
+                        p,
+                    )
+                    .size(px(40.))
+                    .on_click(cx.listener(|v, _, w, c| v.open_new_bot_thread(w, c))),
+                );
             if !waiting.is_empty() {
                 let count = waiting.len();
                 list = list.child(
@@ -478,7 +495,7 @@ impl Workbench {
                                 p,
                             )
                             .size(px(40.))
-                            .on_click(cx.listener(|v, _, w, c| v.next_bot_question(w, c))),
+                            .on_click(cx.listener(|v, _, w, c| v.next_project_bot_question(w, c))),
                         )
                         .child(
                             row()
@@ -561,23 +578,25 @@ impl Workbench {
             list = list.child(div().h(px(6.)).flex_shrink_0());
         }
 
-        let mut rooms: Vec<_> = self
-            .bot_store
-            .conversations
-            .iter()
-            .rev()
-            .filter(|r| r.direct_bot_id.is_none() && !r.archived && matches(&r.title))
-            .collect();
-        rooms.sort_by_key(|r| (!r.pinned, Reverse(room_latest_activity(r))));
-        let (open, header) = self.nav_section("rooms", "协作会话", rooms.len(), rail, p, cx);
-        list = list.child(header);
-        if open {
-            for room in rooms {
-                list = list.child(self.bot_nav_room(room, rail, p, cx));
-            }
-        }
-        if !rail {
-            list = list.child(div().h(px(6.)).flex_shrink_0());
+        if rail {
+            let mut rooms: Vec<_> = self
+                .bot_store
+                .conversations
+                .iter()
+                .rev()
+                .filter(|room| {
+                    &room.project_id == project_id && !room.archived && room.direct_bot_id.is_none()
+                })
+                .collect();
+            rooms.sort_by_key(|room| (!room.pinned, Reverse(room_latest_activity(room))));
+            let (_, divider) = self.nav_section("rooms", "协作会话", rooms.len(), true, p, cx);
+            list = list.child(divider).children(
+                rooms
+                    .into_iter()
+                    .map(|room| self.bot_nav_room(room, true, p, cx)),
+            );
+        } else {
+            list = list.child(self.bot_project_groups(&query, p, cx));
         }
         for hidden in [false, true] {
             if hidden && rail {
@@ -606,12 +625,13 @@ impl Workbench {
             let (open, header) = self.nav_section(key, label, count, rail, p, cx);
             list = list.child(header);
             if open && !hidden && matches("主助手") {
-                let working = self.active_bot_conversation().is_some_and(|room| {
-                    room.direct_bot_id.is_none()
-                        && room
-                            .turns
-                            .last()
-                            .is_some_and(|turn| turn.status.is_running())
+                let active_group = self
+                    .active_bot_conversation()
+                    .filter(|room| room.direct_bot_id.is_none());
+                let working = active_group.is_some_and(|room| {
+                    room.turns
+                        .last()
+                        .is_some_and(|turn| turn.status.is_running())
                         && !room.tasks.iter().any(|task| {
                             matches!(task.status, TaskStatus::Running | TaskStatus::WaitingUser)
                         })
@@ -619,44 +639,54 @@ impl Workbench {
                 let status = format!(
                     "{} · {}",
                     if working { "工作中" } else { "待命" },
-                    self.selected_coordinator().label()
+                    self.bot_coordinator_label(
+                        self.selected_coordinator(),
+                        self.active_bot_project()
+                    )
                 );
-                let tooltip = format!("更换主助手头像 · {status}");
-                list = list.child(
-                    Button::new("bot-nav-coordinator")
-                        .ghost()
-                        .h(px(if rail { 40. } else { 44. }))
-                        .w(if rail { px(40.) } else { px(width - 13.) })
-                        .flex_shrink_0()
-                        .px(px(0.))
-                        .rounded(px(6.))
-                        .accessibility_label("更换主助手头像")
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(px(9.))
-                                .px(px(if rail { 4. } else { 8. }))
-                                .child(self.coordinator_avatar(if rail { 32. } else { 28. }, p))
-                                .when(!rail, |r| {
-                                    r.child(
-                                        col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(navigation_text("主助手", p.ink, 13.))
-                                            .child(navigation_text(status, p.dim, 11.5)),
-                                    )
-                                    .child(icon(
-                                        IconName::Pencil,
-                                        12.,
-                                        p.dim,
-                                    ))
-                                }),
+                let tooltip = format!("会话设置 · {status}");
+                let settings_room = active_group.filter(|room| !room.archived);
+                let entry_height = px(if rail { 40. } else { 44. });
+                let entry_width = px(if rail { 40. } else { width - 13. });
+                let entry = row()
+                    .h(entry_height)
+                    .w(entry_width)
+                    .flex_shrink_0()
+                    .gap(px(9.))
+                    .px(px(if rail { 4. } else { 8. }))
+                    .child(self.coordinator_avatar(if rail { 32. } else { 28. }, p))
+                    .when(!rail, |row| {
+                        row.child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(navigation_text("主助手", p.ink, 13.))
+                                .child(navigation_text(status, p.dim, 11.5)),
                         )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_coordinator_avatar(window, cx)
-                        }))
-                        .tooltip(tooltip),
-                );
+                        .when(settings_room.is_some(), |row| {
+                            row.child(icon(IconName::Settings, 12., p.dim))
+                        })
+                    });
+                list = if let Some(room) = settings_room {
+                    let room_id = room.id.clone();
+                    list.child(
+                        Button::new("bot-nav-coordinator")
+                            .ghost()
+                            .h(entry_height)
+                            .w(entry_width)
+                            .flex_shrink_0()
+                            .p_0()
+                            .rounded(px(6.))
+                            .accessibility_label("主助手 · 会话设置")
+                            .tooltip(tooltip)
+                            .child(entry)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_conversation_settings(&room_id, window, cx);
+                            })),
+                    )
+                } else {
+                    list.child(entry)
+                };
             }
             if open {
                 for bot in bots {
@@ -686,9 +716,12 @@ impl Workbench {
         let menu_id = id.clone();
         let weak = cx.weak_entity();
         let pinned = room.pinned;
+        let archived = room.archived;
+        let archive_disabled = !archived && !self.can_archive_bot_room(room);
         let (status, preview, at) = room_preview(room);
         let selected = self.bot_ui.active.as_ref() == Some(&id);
-        let unread = !selected
+        let unread = !archived
+            && !selected
             && self
                 .bot_ui
                 .shell
@@ -733,6 +766,7 @@ impl Workbench {
                 e.child(
                     col()
                         .flex_1()
+                        .min_w_0()
                         .child(
                             row()
                                 .gap(px(6.))
@@ -770,6 +804,25 @@ impl Workbench {
                         ),
                 )
             })
+            .when(archived && !rail, |el| {
+                let restore = id.clone();
+                el.child(
+                    Button::new(format!("bot-restore-room-{id}"))
+                        .ghost()
+                        .h(px(26.))
+                        .px(px(4.))
+                        .flex_shrink_0()
+                        .text_size(ui_text(12.))
+                        .text_color(p.route)
+                        .label("恢复")
+                        .accessibility_label(format!("恢复会话 {title}"))
+                        .tooltip(format!("取消归档 · {title}"))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.set_bot_room_archived(&restore, false, window, cx);
+                        })),
+                )
+            })
             .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c))
             .on_click(cx.listener(move |v, _, w, c| v.select_bot_thread(id.clone(), w, c)))
             .context_menu(move |m, _, _| {
@@ -785,9 +838,14 @@ impl Workbench {
                     &weak,
                     move |v, _, c| v.edit_bot_room(&b, |r| r.pinned = !pinned, c),
                 ))
-                .item(menu_action("归档", &weak, move |v, _, c| {
-                    v.archive_bot_room(&d, c)
-                }))
+                .item(
+                    menu_action(
+                        if archived { "取消归档" } else { "归档" },
+                        &weak,
+                        move |v, w, c| v.set_bot_room_archived(&d, !archived, w, c),
+                    )
+                    .disabled(archive_disabled),
+                )
                 .item(menu_action("删除", &weak, move |v, w, c| {
                     v.confirm_bot_removal(&e, Removal::Conversation, w, c)
                 }))
@@ -808,6 +866,9 @@ impl Workbench {
         let name = b.name.clone();
         let hidden = b.hidden;
         let to_mention = name.clone();
+        let archived = self
+            .active_bot_conversation()
+            .is_some_and(|room| room.archived);
         let selected = self
             .active_bot_conversation()
             .and_then(|r| r.direct_bot_id.as_deref())
@@ -904,7 +965,7 @@ impl Workbench {
                         )),
                 )
             })
-            .when(!rail, |r| {
+            .when(!rail && !archived, |r| {
                 r.child(
                     div()
                         .absolute()
@@ -945,14 +1006,18 @@ impl Workbench {
                 m.item(menu_action("私聊", &weak, move |v, w, c| {
                     v.open_bot_dm(&id, w, c)
                 }))
-                .item(menu_action("@ 提及", &weak, move |v, w, c| {
-                    v.insert_bot_mention(&mention, w, c)
-                }))
-                .item(menu_action(
-                    "邀请到当前会话",
-                    &weak,
-                    move |v, _, c| v.invite_bot_to_active(&invite, c),
-                ))
+                .item(
+                    menu_action("@ 提及", &weak, move |v, w, c| {
+                        v.insert_bot_mention(&mention, w, c)
+                    })
+                    .disabled(archived),
+                )
+                .item(
+                    menu_action("邀请到当前会话", &weak, move |v, _, c| {
+                        v.invite_bot_to_active(&invite, c)
+                    })
+                    .disabled(archived),
+                )
                 .item(menu_action(
                     "在终端中打开目录",
                     &weak,

@@ -34,6 +34,11 @@ const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_BYTES: usize = 24 * 1024;
 const MAX_LOCAL_CONTEXT_BYTES: usize = 8 * 1024;
 pub(crate) const LOCAL_PROFILE: &str = "local:";
+pub(crate) const DEFAULT_PROJECT_ID: &str = "default";
+
+fn default_project_id() -> String {
+    DEFAULT_PROJECT_ID.to_owned()
+}
 
 pub(crate) fn on_device(profile: &str) -> bool {
     profile == LOCAL_PROFILE || wsl::distribution(profile).is_some()
@@ -61,6 +66,50 @@ impl CoordinatorChoice {
             Some(name) => format!("WSL · {name} · {cli}"),
             None => format!("本机 · {cli}"),
         }
+    }
+
+    fn validate(&self, profile: &str) -> Result<()> {
+        ensure!(
+            self.cli != Some(BotCli::Custom),
+            "请选择支持主对话调度的 CLI。"
+        );
+        if let Some(distribution) = &self.distribution {
+            ensure!(wsl::valid_name(distribution), "WSL 发行版名称无效。");
+        }
+        if !self.executable.is_empty() {
+            validate_line(&self.executable, "CLI 程序路径", 4096)?;
+            ensure!(
+                self.cli.is_some() && is_absolute_for(profile, &self.executable),
+                "请填写所选环境中的绝对路径。"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BotProject {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) profile_id: String,
+    pub(crate) working_dir: String,
+    #[serde(default)]
+    pub(crate) coordinator: CoordinatorChoice,
+}
+
+fn is_absolute_for(profile: &str, path: &str) -> bool {
+    if profile == LOCAL_PROFILE {
+        Path::new(path).is_absolute()
+    } else {
+        path.starts_with('/')
+    }
+}
+
+fn same_project_directory(profile: &str, lhs: &str, rhs: &str) -> bool {
+    if cfg!(windows) && profile == LOCAL_PROFILE {
+        config::display_path(lhs).to_lowercase() == config::display_path(rhs).to_lowercase()
+    } else {
+        lhs == rhs
     }
 }
 
@@ -323,6 +372,7 @@ impl BotRun {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "StoredBotConversation")]
 pub(crate) struct BotConversation {
+    pub(crate) project_id: String,
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
     #[serde(default)]
@@ -357,6 +407,8 @@ pub(crate) struct BotConversation {
 
 #[derive(Deserialize)]
 struct StoredBotConversation {
+    #[serde(default = "default_project_id")]
+    project_id: String,
     #[serde(default)]
     coordinator: CoordinatorChoice,
     #[serde(default)]
@@ -391,6 +443,7 @@ impl From<StoredBotConversation> for BotConversation {
     fn from(stored: StoredBotConversation) -> Self {
         let legacy_members_missing = stored.members.is_none();
         Self {
+            project_id: stored.project_id,
             coordinator: stored.coordinator,
             instructions: stored.instructions,
             working_dir: stored.working_dir,
@@ -523,9 +576,15 @@ impl BotConversation {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BotStore {
+    pub(crate) projects: Vec<BotProject>,
+    #[serde(
+        default = "default_project_id",
+        skip_serializing_if = "is_default_project"
+    )]
+    pub(crate) active_project_id: String,
     pub(crate) default_coordinator: CoordinatorChoice,
     #[serde(
         default,
@@ -536,6 +595,24 @@ pub(crate) struct BotStore {
     pub(crate) bots: Vec<BotDefinition>,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
+}
+
+impl Default for BotStore {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            active_project_id: default_project_id(),
+            default_coordinator: CoordinatorChoice::default(),
+            coordinator_avatar: None,
+            bots: Vec::new(),
+            conversations: Vec::new(),
+            quick_hosts: Vec::new(),
+        }
+    }
+}
+
+fn is_default_project(id: &str) -> bool {
+    id == DEFAULT_PROJECT_ID
 }
 
 pub(crate) struct BotInvocation {
@@ -556,40 +633,137 @@ struct RunRequest<'a> {
 }
 
 impl BotStore {
+    pub(crate) fn project(&self, id: &str) -> Option<&BotProject> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    pub(crate) fn create_project(
+        &mut self,
+        name: &str,
+        profile_id: &str,
+        working_dir: &str,
+        mut coordinator: CoordinatorChoice,
+    ) -> Result<String> {
+        validate_line(profile_id, "运行位置", 1024)?;
+        ensure!(
+            !profile_id.starts_with("wsl:") || wsl::distribution(profile_id).is_some(),
+            "WSL 发行版名称无效。"
+        );
+        validate_line(working_dir, "项目文件夹", 4096)?;
+        ensure!(
+            is_absolute_for(profile_id, working_dir),
+            "请输入所选环境中的绝对文件夹路径。"
+        );
+        let local = profile_id == LOCAL_PROFILE;
+        let working_dir = if local {
+            let directory = fs::canonicalize(working_dir)
+                .with_context(|| format!("无法访问本机项目文件夹：{working_dir}"))?;
+            ensure!(directory.is_dir(), "本机项目路径不是文件夹：{working_dir}");
+            directory
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow!("本机项目文件夹路径不是 UTF-8"))?
+        } else {
+            let components = working_dir
+                .split('/')
+                .filter(|part| !matches!(*part, "" | "."))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("/{components}")
+        };
+        ensure!(
+            !self.projects.iter().any(|project| {
+                project.profile_id == profile_id
+                    && same_project_directory(profile_id, &project.working_dir, &working_dir)
+            }),
+            "此文件夹已创建项目。"
+        );
+        let name = name.trim();
+        let name = if name.is_empty() {
+            if local {
+                Path::new(&working_dir)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&working_dir)
+            } else {
+                working_dir
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+            }
+        } else {
+            name
+        };
+        validate_line(name, "项目名称", 256)?;
+        coordinator.distribution = wsl::distribution(profile_id).map(str::to_owned);
+        coordinator.validate(profile_id)?;
+        let id = Uuid::new_v4().to_string();
+        self.projects.push(BotProject {
+            id: id.clone(),
+            name: name.to_owned(),
+            profile_id: profile_id.to_owned(),
+            working_dir,
+            coordinator,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn select_project(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            is_default_project(id) || self.project(id).is_some(),
+            "项目已不存在。"
+        );
+        self.active_project_id = id.to_owned();
+        Ok(())
+    }
+
+    pub(crate) fn choose_project_coordinator(
+        &mut self,
+        project_id: &str,
+        mut choice: CoordinatorChoice,
+    ) -> Result<()> {
+        if is_default_project(project_id) {
+            return self.choose_coordinator(None, choice);
+        }
+        let project = self
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .context("项目已不存在。")?;
+        choice.distribution = wsl::distribution(&project.profile_id).map(str::to_owned);
+        choice.validate(&project.profile_id)?;
+        project.coordinator = choice;
+        Ok(())
+    }
+
     pub(crate) fn choose_coordinator(
         &mut self,
         room: Option<&str>,
-        choice: CoordinatorChoice,
+        mut choice: CoordinatorChoice,
     ) -> Result<()> {
-        ensure!(
-            choice.cli != Some(BotCli::Custom),
-            "请选择支持主对话调度的 CLI。"
-        );
-        if let Some(distro) = &choice.distribution {
-            ensure!(wsl::valid_name(distro), "WSL 发行版名称无效。");
-        }
-        if !choice.executable.is_empty() {
-            validate_line(&choice.executable, "CLI 程序路径", 4096)?;
-            ensure!(
-                choice.cli.is_some()
-                    && if choice.distribution.is_some() {
-                        choice.executable.starts_with('/')
-                    } else {
-                        Path::new(&choice.executable).is_absolute()
-                    },
-                "请填写所选环境中的绝对路径。"
-            );
-        }
         if let Some(id) = room {
-            let thread = self
+            let index = self
                 .conversations
-                .iter_mut()
-                .find(|r| r.id == id)
+                .iter()
+                .position(|r| r.id == id)
                 .context("会话已不存在。")?;
+            let project_id = &self.conversations[index].project_id;
+            if !is_default_project(project_id) {
+                let project = self.project(project_id).context("会话所属项目已不存在。")?;
+                choice.distribution = wsl::distribution(&project.profile_id).map(str::to_owned);
+                choice.validate(&project.profile_id)?;
+                self.conversations[index].coordinator = choice;
+                return Ok(());
+            }
+            choice.validate(&choice.profile_id())?;
+            let thread = &mut self.conversations[index];
             if thread.coordinator.distribution != choice.distribution {
                 thread.working_dir.clear();
             }
             thread.coordinator = choice.clone();
+        } else {
+            choice.validate(&choice.profile_id())?;
         }
         self.default_coordinator = choice;
         Ok(())
@@ -666,6 +840,11 @@ impl BotStore {
         };
         let mut store: Self = serde_json::from_reader(std::io::BufReader::new(file))
             .with_context(|| format!("读取 {}", path.display()))?;
+        if !is_default_project(&store.active_project_id)
+            && store.project(&store.active_project_id).is_none()
+        {
+            store.active_project_id = default_project_id();
+        }
         let legacy_members: Vec<_> = store.bots.iter().map(|bot| bot.id.clone()).collect();
         let interrupted_detail = "CapTerm 已重新启动，远端任务状态未知。";
         for room in &mut store.conversations {
@@ -834,27 +1013,49 @@ impl BotStore {
             !working_dir.chars().any(char::is_control),
             "工作目录不能包含控制字符。"
         );
-        let room = self
+        let index = self
             .conversations
-            .iter_mut()
-            .find(|room| room.id == id)
+            .iter()
+            .position(|room| room.id == id)
             .context("会话已不存在")?;
-        let is_wsl = room.coordinator.distribution.is_some();
-        ensure!(
-            working_dir.is_empty()
-                || if is_wsl {
-                    working_dir.starts_with('/')
-                } else {
-                    Path::new(&working_dir).is_absolute()
-                },
-            "请输入当前运行环境中的绝对路径。"
-        );
+        let room = &self.conversations[index];
+        let working_dir = if is_default_project(&room.project_id) {
+            ensure!(
+                working_dir.is_empty()
+                    || is_absolute_for(&room.coordinator.profile_id(), &working_dir),
+                "请输入当前运行环境中的绝对路径。"
+            );
+            working_dir
+        } else {
+            let project = self
+                .project(&room.project_id)
+                .context("会话所属项目已不存在。")?;
+            ensure!(
+                working_dir.is_empty() || working_dir == project.working_dir,
+                "请使用项目文件夹。"
+            );
+            project.working_dir.clone()
+        };
+        let room = &mut self.conversations[index];
         room.working_dir = working_dir;
         room.instructions = instructions;
         Ok(())
     }
 
+    pub(crate) fn default_conversation_members(&self) -> Vec<String> {
+        self.bots.iter().map(|bot| bot.id.clone()).collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn create_conversation(&mut self, title: &str) -> Result<String> {
+        self.create_conversation_in_project(DEFAULT_PROJECT_ID, title)
+    }
+
+    pub(crate) fn create_conversation_in_project(
+        &mut self,
+        project_id: &str,
+        title: &str,
+    ) -> Result<String> {
         let title = title.trim();
         let title = if title.is_empty() {
             DEFAULT_TITLE
@@ -863,14 +1064,22 @@ impl BotStore {
         };
         validate_line(title, "会话标题", 256)?;
 
+        let (coordinator, working_dir) = if is_default_project(project_id) {
+            (self.default_coordinator.clone(), String::new())
+        } else {
+            let project = self.project(project_id).context("项目已不存在。")?;
+            (project.coordinator.clone(), project.working_dir.clone())
+        };
+
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
-            coordinator: self.default_coordinator.clone(),
+            project_id: project_id.to_owned(),
+            coordinator,
             instructions: String::new(),
-            working_dir: String::new(),
+            working_dir,
             id: id.clone(),
             title: title.to_owned(),
-            members: Vec::new(),
+            members: self.default_conversation_members(),
             direct_bot_id: None,
             pinned: false,
             archived: false,

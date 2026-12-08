@@ -1,10 +1,10 @@
-use std::{io::ErrorKind, path::Path};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use tokio::{fs, process::Command};
 
-use super::{ConfigEnvironment, read_limited};
+use super::{ConfigEnvironment, environment::ConfigPath};
 
 const AGENT: &str = "capterm-coordinator";
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -128,13 +128,13 @@ async fn copy_provider_defaults(
     let mut defaults = Map::new();
     for directory in directories {
         for name in ["opencode.json", "opencode.jsonc"] {
-            if let Some(config) = read_config(&directory.join(name)).await? {
+            if let Some(config) = read_config(environment, &directory.join(name)).await? {
                 merge_defaults(&mut defaults, config);
             }
         }
     }
     if let Some(path) = environment.var("OPENCODE_CONFIG").await?
-        && let Some(config) = read_config(&environment.access(path)?).await?
+        && let Some(config) = read_config(environment, &environment.access(path)?).await?
     {
         merge_defaults(&mut defaults, config);
     }
@@ -260,18 +260,16 @@ fn validate_adapter(version: Version, provider: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn read_config(path: &Path) -> Result<Option<Value>> {
-    let file = match fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("无法打开本机 OpenCode 配置"),
-    };
-    parse_config(
-        read_limited(file, MAX_CONFIG_BYTES)
-            .await
-            .context("本机 OpenCode 配置过长")?,
-    )
-    .map(Some)
+async fn read_config(
+    environment: &ConfigEnvironment<'_>,
+    path: &ConfigPath,
+) -> Result<Option<Value>> {
+    environment
+        .read_config(path, MAX_CONFIG_BYTES)
+        .await
+        .context("无法读取 OpenCode 配置")?
+        .map(parse_config)
+        .transpose()
 }
 
 fn parse_config(mut bytes: Vec<u8>) -> Result<Value> {

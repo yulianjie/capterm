@@ -16,6 +16,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+use crate::ssh::Connection;
+
 use super::{
     AgentOutput, BotCli, BotOutputParser, CoordinatorChoice, excerpt_head, excerpt_tail,
     shell_quote, wsl,
@@ -26,6 +28,7 @@ use super::worker::{Launch, candidate_dirs, resolve_launch};
 mod codex_config;
 mod environment;
 mod opencode_config;
+mod remote;
 use environment::{ConfigEnvironment, run_wsl_plan, wsl_engine};
 
 const LOCAL_AGENT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -88,6 +91,7 @@ pub(crate) struct LocalEngine {
     pub(crate) cli: BotCli,
     pub(crate) used_account_default: bool,
     distribution: Option<String>,
+    remote: bool,
 }
 
 impl LocalEngine {
@@ -96,9 +100,13 @@ impl LocalEngine {
             true => format!("{} · 账户默认模型", self.cli.label()),
             false => self.cli.label().to_owned(),
         };
-        self.distribution
-            .as_ref()
-            .map_or_else(|| label.clone(), |d| format!("WSL · {d} · {label}"))
+        if self.remote {
+            format!("SSH · {label}")
+        } else if let Some(d) = &self.distribution {
+            format!("WSL · {d} · {label}")
+        } else {
+            label
+        }
     }
 }
 
@@ -149,6 +157,7 @@ struct DecisionResponse {
 
 pub(crate) async fn coordinate(
     choice: &CoordinatorChoice,
+    connection: Option<&Connection>,
     user_request: &str,
     instructions: &str,
     working_dir: &str,
@@ -167,6 +176,7 @@ pub(crate) async fn coordinate(
     );
     let (cli, response) = infer(
         choice,
+        connection,
         &prompt,
         COORDINATOR_SCHEMA,
         working_dir,
@@ -208,7 +218,7 @@ pub(crate) async fn summarize_agent(
     ensure!(!agent_md.trim().is_empty(), "agent.md 内容为空");
     let data = serde_json::json!({ "agent_md": excerpt_head(agent_md, MAX_AGENT_FILE_BYTES) });
     let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\n{data}");
-    let (_, response) = infer(choice, &prompt, SUMMARY_SCHEMA, "", None, cancel).await?;
+    let (_, response) = infer(choice, None, &prompt, SUMMARY_SCHEMA, "", None, cancel).await?;
     let summary: SummaryResponse =
         serde_json::from_str(json_response(&response)).context("本机 Agent 返回的简介格式无效")?;
     checked_text(Some(summary.summary), MAX_SUMMARY_BYTES, "助手简介")
@@ -221,7 +231,7 @@ fn parse_decision(
     allow_assignment: bool,
 ) -> Result<CoordinatorDecision> {
     let output: DecisionResponse =
-        serde_json::from_str(json_response(response)).context("本机 Agent 返回的调度格式无效")?;
+        serde_json::from_str(json_response(response)).context("主助手返回的调度格式无效")?;
     match output.action {
         Action::Reply => {
             ensure!(
@@ -238,10 +248,10 @@ fn parse_decision(
             ensure!(allow_assignment, "本轮已达到任务委派上限");
             ensure!(output.assignments.is_none(), "单项派工不能包含计划");
             ensure!(output.text.is_none(), "任务包含额外的回复字段");
-            let bot_id = output.bot_id.context("本机 Agent 未指定助手")?;
+            let bot_id = output.bot_id.context("主助手未指定助手")?;
             ensure!(
                 assistants.iter().any(|assistant| assistant.id == bot_id),
-                "本机 Agent 选择了未登记的助手"
+                "主助手选择了未登记的助手"
             );
             let task = checked_text(output.task, MAX_REPLY_BYTES, "委派任务")?;
             let model = output
@@ -304,14 +314,14 @@ fn json_response(response: &str) -> &str {
 }
 
 fn checked_text(value: Option<String>, limit: usize, label: &str) -> Result<String> {
-    let text = value.as_deref().context("本机 Agent 缺少必要字段")?.trim();
+    let text = value.as_deref().context("主助手缺少必要字段")?.trim();
     ensure!(
         !text.is_empty()
             && text.len() <= limit
             && text
                 .chars()
                 .all(|character| !character.is_control() || "\r\n\t".contains(character)),
-        "本机 Agent 返回的{label}无效或过长"
+        "主助手返回的{label}无效或过长"
     );
     Ok(text.to_owned())
 }
@@ -338,6 +348,23 @@ pub(crate) async fn resolve_coordinator_cli(choice: &CoordinatorChoice) -> Resul
     let scratch = tempfile::tempdir().context("创建本机 Agent 临时目录")?;
     Ok(
         local_engine(choice, &candidate_dirs(), scratch.path(), &mut cancel)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn resolve_remote_coordinator_cli(
+    connection: &Connection,
+    executable: &str,
+    working_dir: &str,
+) -> Result<BotCli> {
+    let (_keep, mut cancel) = oneshot::channel();
+    let choice = CoordinatorChoice {
+        executable: executable.to_owned(),
+        ..Default::default()
+    };
+    Ok(
+        remote::resolve_cli(connection, &choice, working_dir, &mut cancel)
             .await?
             .0,
     )
@@ -393,25 +420,26 @@ async fn local_engine(
 
 async fn infer(
     choice: &CoordinatorChoice,
+    connection: Option<&Connection>,
     prompt: &str,
     schema: &str,
     working_dir: &str,
     model: Option<&str>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, String)> {
-    ensure!(prompt.len() <= MAX_PROMPT_BYTES, "本机 Agent 请求过长");
+    ensure!(prompt.len() <= MAX_PROMPT_BYTES, "主助手请求过长");
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-        bail!("已取消本机 Agent 请求");
+        bail!("已取消主助手请求");
     }
-    if !working_dir.is_empty() && choice.distribution.is_none() {
+    if !working_dir.is_empty() && choice.distribution.is_none() && connection.is_none() {
         let metadata = fs::metadata(working_dir)
             .await
             .with_context(|| format!("无法访问主会话工作目录：{working_dir}"))?;
         ensure!(metadata.is_dir(), "主会话工作目录不是目录：{working_dir}");
     }
-    let guest = match &choice.distribution {
-        Some(d) => Some(wsl::Scratch::create(d).await?),
-        None => None,
+    let guest = match (&choice.distribution, connection) {
+        (Some(d), None) => Some(wsl::Scratch::create(d).await?),
+        _ => None,
     };
     let native_workspace = if guest.is_none() {
         Some(tempfile::tempdir().context("创建本机 Agent 临时目录")?)
@@ -425,10 +453,16 @@ async fn infer(
         .unwrap();
     let environment = ConfigEnvironment {
         guest: guest.as_ref(),
+        remote: connection,
+        remote_workspace: connection.map(|_| format!("/tmp/capterm-{}", uuid::Uuid::new_v4())),
         workspace,
     };
     let directories = candidate_dirs();
-    let (cli, launch, opencode_version) = if let Some(guest) = &guest {
+    let (cli, launch, opencode_version) = if let Some(connection) = connection {
+        let (cli, version) =
+            remote::resolve_cli(connection, choice, working_dir, &mut cancel).await?;
+        (cli, None, version)
+    } else if let Some(guest) = &guest {
         let (cli, version) = wsl_engine(&guest.distro, choice, &mut cancel).await?;
         (cli, None, version)
     } else {
@@ -449,7 +483,9 @@ async fn infer(
             Some(launch) => launch.on_path(&directories)?,
         };
         command.arg("--version");
-        let output = if let Some(guest) = &guest {
+        let output = if let Some(connection) = connection {
+            remote::run_version(connection, choice, cli, working_dir, &mut cancel).await?
+        } else if let Some(guest) = &guest {
             run_wsl_plan(
                 guest,
                 &command,
@@ -485,6 +521,7 @@ async fn infer(
         cli,
         used_account_default: false,
         distribution: choice.distribution.clone(),
+        remote: connection.is_some(),
     };
     let deadline = Instant::now() + LOCAL_AGENT_TIMEOUT;
     let (output, output_file) = loop {
@@ -510,7 +547,19 @@ async fn infer(
         )
         .await?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let result = if let Some(guest) = &guest {
+        let result = if let Some(connection) = connection {
+            remote::run_plan(
+                connection,
+                &environment,
+                &command,
+                input,
+                working_dir,
+                output_file.as_deref(),
+                &mut cancel,
+                remaining,
+            )
+            .await
+        } else if let Some(guest) = &guest {
             run_wsl_plan(guest, &command, input, working_dir, &mut cancel, remaining).await
         } else {
             command.current_dir(if working_dir.is_empty() {
@@ -531,14 +580,18 @@ async fn infer(
                 engine.used_account_default = true;
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("运行本机 {}", engine.label()));
+                return Err(error).with_context(|| format!("运行 {}", engine.label()));
             }
         }
     };
     let response = if let Some(path) = output_file {
-        let file = fs::File::open(path).await.context("Codex 未返回最终回复")?;
-        String::from_utf8(read_limited(file, MAX_STDOUT_BYTES).await?)
-            .context("本机 Agent 回复不是 UTF-8")?
+        let bytes = if connection.is_some() {
+            output.stdout
+        } else {
+            let file = fs::File::open(path).await.context("Codex 未返回最终回复")?;
+            read_limited(file, MAX_STDOUT_BYTES).await?
+        };
+        String::from_utf8(bytes).context("主助手回复不是 UTF-8")?
     } else {
         let mut parsed = AgentOutput::default();
         let mut parser = BotOutputParser::new(cli);
@@ -546,15 +599,11 @@ async fn infer(
         parser.stderr_to(&mut parsed, &output.stderr);
         parser.finish_to(&mut parsed);
         if let Some(error) = parser.failure() {
-            bail!("本机 {} 任务失败：{error}", cli.label());
+            bail!("{} 任务失败：{error}", cli.label());
         }
         parsed.text
     };
-    ensure!(
-        !response.trim().is_empty(),
-        "本机 {} 返回空回复",
-        cli.label()
-    );
+    ensure!(!response.trim().is_empty(), "{} 返回空回复", cli.label());
     Ok((engine, response))
 }
 
@@ -571,7 +620,7 @@ async fn configure_command(
     let workspace = environment.workspace;
     match cli {
         BotCli::Codex => {
-            let (settings, account_default) = codex.context("找不到 Codex 本机配置")?;
+            let (settings, account_default) = codex.context("找不到 Codex CLI 配置")?;
             let output_path = workspace.join(if account_default {
                 "default-response.json"
             } else {
@@ -646,7 +695,7 @@ async fn configure_command(
         }
         BotCli::OpenCode => {
             command.args(cli.invocation("", None, model, vec![])?.args);
-            let version = opencode_version.context("找不到 OpenCode 本机 CLI 版本")?;
+            let version = opencode_version.context("找不到 OpenCode CLI 版本")?;
             opencode_config::apply(version, command, workspace, environment, prompt, model).await?;
             Ok((None, false))
         }
@@ -670,7 +719,11 @@ async fn configure_command(
             fs::create_dir(&profile_directory).await?;
             let plugin = workspace.join("dsh-guard.mjs");
             fs::write(&plugin, DSH_TOOL_GUARD).await?;
-            let plugin = if let Some(guest) = environment.guest {
+            let plugin = if let Some(remote_workspace) = &environment.remote_workspace {
+                let mut url = reqwest::Url::parse("file:///")?;
+                url.set_path(&format!("{remote_workspace}/dsh-guard.mjs"));
+                url
+            } else if let Some(guest) = environment.guest {
                 let mut url = reqwest::Url::parse("file:///")?;
                 url.set_path(&guest.guest_path(&plugin)?);
                 url
@@ -703,7 +756,7 @@ async fn configure_command(
                 .args(invocation.args);
             Ok((None, false))
         }
-        BotCli::Custom => bail!("自定义 CLI 无法用于本机调度"),
+        BotCli::Custom => bail!("自定义 CLI 无法用于主助手调度"),
     }
 }
 
@@ -851,6 +904,7 @@ mod tests {
         let (_keep, cancel) = oneshot::channel();
         let (engine, result) = coordinate(
             &choice,
+            None,
             "Reply with exactly CAPTERM-PICK-452. Do not use tools.",
             "",
             "",

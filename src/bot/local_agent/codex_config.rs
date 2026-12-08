@@ -1,10 +1,10 @@
-use std::{collections::HashSet, env, io::ErrorKind, path::Path};
+use std::{collections::HashSet, env, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use tokio::{fs, process::Command};
+use tokio::process::Command;
 use toml::{Table, Value};
 
-use super::{ConfigEnvironment, read_limited};
+use super::{ConfigEnvironment, environment::ConfigPath};
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -44,7 +44,7 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
         Some(path) => environment.access(path)?,
         None => environment.home().await?.join(".codex"),
     };
-    let config = read_config(&home.join("config.toml"))
+    let config = read_config(environment, &home.join("config.toml"))
         .await?
         .unwrap_or_default();
     let profile = match config.get("profile").and_then(Value::as_str) {
@@ -56,7 +56,7 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
                         .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)),
                 "本机 Codex 配置的 profile 名称无效"
             );
-            let profile = read_config(&home.join(format!("{name}.config.toml")))
+            let profile = read_config(environment, &home.join(&format!("{name}.config.toml")))
                 .await?
                 .or_else(|| config.get("profiles")?.get(name)?.as_table().cloned())
                 .context("找不到本机 Codex 配置指定的 profile")?;
@@ -64,7 +64,7 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
         }
         None => None,
     };
-    let guest_variables = if let Some(guest) = environment.guest {
+    let guest_variables = if environment.guest.is_some() || environment.remote.is_some() {
         let mut names = HashSet::from(["OPENAI_BASE_URL"]);
         for table in std::iter::once(&config).chain(profile.iter()) {
             if let Some(providers) = table.get("model_providers").and_then(Value::as_table) {
@@ -88,7 +88,7 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
             .collect::<Vec<_>>()
             .join("\n");
         Some(
-            std::str::from_utf8(&crate::bot::wsl::query(&guest.distro, &script, 65536).await?)?
+            std::str::from_utf8(&environment.login_query(&script, 65536).await?)?
                 .lines()
                 .map(str::to_owned)
                 .collect(),
@@ -103,15 +103,17 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
     })
 }
 
-async fn read_config(path: &Path) -> Result<Option<Table>> {
-    let file = match fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("无法打开本机 Codex 配置"),
-    };
-    let bytes = read_limited(file, MAX_CONFIG_BYTES)
+async fn read_config(
+    environment: &ConfigEnvironment<'_>,
+    path: &ConfigPath,
+) -> Result<Option<Table>> {
+    let Some(bytes) = environment
+        .read_config(path, MAX_CONFIG_BYTES)
         .await
-        .context("本机 Codex 配置过长")?;
+        .context("无法读取 Codex 配置")?
+    else {
+        return Ok(None);
+    };
     let config = std::str::from_utf8(&bytes).context("本机 Codex 配置不是 UTF-8")?;
     // TOML errors include source text, which can contain provider credentials.
     let table = config

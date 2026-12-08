@@ -111,7 +111,14 @@ impl Workbench {
             })
             .collect();
         for (id, ticket, directory, connection, distro) in ready {
-            let choice = self.selected_coordinator().clone();
+            let choice = if self
+                .active_bot_project()
+                .is_some_and(|project| !on_device(&project.profile_id))
+            {
+                self.bot_store.default_coordinator.clone()
+            } else {
+                self.selected_coordinator().clone()
+            };
             let (cancel, mut cancelled) = oneshot::channel();
             self.bot_summaries.get_mut(&id).unwrap().stage =
                 SummaryStage::Generating { _cancel: cancel };

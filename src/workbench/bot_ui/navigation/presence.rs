@@ -91,48 +91,6 @@ fn initials_avatar(name: &str, color: Option<u8>, sz: f32, p: Palette) -> Div {
         .child(initials)
 }
 
-pub(in crate::workbench::bot_ui) fn coordinator_avatar(
-    image: Option<&Arc<Image>>,
-    size: f32,
-    p: Palette,
-) -> Div {
-    let default = move || crate::workbench::ui::bot_brand_mark(size * 0.62, p).into_any_element();
-    let mark = row()
-        .size(px(size))
-        .flex_shrink_0()
-        .justify_center()
-        .rounded_full()
-        .bg(p.route.opacity(if p.base.l > 0.5 { 0.09 } else { 0.15 }))
-        .child(match image.filter(|image| !image.bytes.is_empty()) {
-            Some(image) => img(image.clone())
-                .size_full()
-                .rounded_full()
-                .object_fit(ObjectFit::Cover)
-                .with_fallback(default)
-                .into_any_element(),
-            None => default(),
-        });
-    let badge_size = if size < 24. { 10. } else { 12. };
-    div()
-        .relative()
-        .size(px(size))
-        .flex_shrink_0()
-        .child(mark)
-        .child(
-            row()
-                .absolute()
-                .right(px(-3.))
-                .bottom(px(-3.))
-                .size(px(badge_size))
-                .justify_center()
-                .rounded_full()
-                .bg(p.panel)
-                .border_1()
-                .border_color(p.line)
-                .child(icon(IconName::Star, badge_size - 3., p.muted)),
-        )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PresenceKind {
     Waiting,
@@ -281,7 +239,28 @@ pub(in crate::workbench::bot_ui) fn presence_avatar(
 
 impl Workbench {
     pub(in crate::workbench::bot_ui) fn coordinator_avatar(&self, size: f32, p: Palette) -> Div {
-        coordinator_avatar(self.bot_store.coordinator_avatar.as_ref(), size, p)
+        let badge_size = if size < 24. { 10. } else { 12. };
+        row()
+            .relative()
+            .size(px(size))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_full()
+            .bg(p.route.opacity(if p.base.l > 0.5 { 0.09 } else { 0.15 }))
+            .child(icon(IconName::BotMessageSquare, size * 0.62, p.route))
+            .child(
+                row()
+                    .absolute()
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .size(px(badge_size))
+                    .justify_center()
+                    .rounded_full()
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(icon(IconName::Star, badge_size - 3., p.muted)),
+            )
     }
 
     pub(in crate::workbench::bot_ui) fn saved_assistant_avatar(

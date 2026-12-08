@@ -70,11 +70,10 @@ impl Workbench {
             .get(&coordinator_key)
             .copied()
             .unwrap_or(false);
-        let location = room
-            .coordinator
-            .distribution
-            .as_ref()
-            .map_or_else(|| "本机".to_owned(), |name| format!("WSL · {name}"));
+        let location = self.bot_coordinator_location(
+            &room.coordinator,
+            self.bot_store.project(&room.project_id),
+        );
         let cli = room.coordinator.cli.map_or("自动", BotCli::label);
         let status = room
             .turns
@@ -147,8 +146,21 @@ impl Workbench {
                                         52.,
                                         p,
                                     ))
-                                    .child(panel_action("bot-member-coordinator-avatar", IconName::Pencil, "更换头像", true, p)
-                                        .on_click(cx.listener(|view, _, window, cx| view.open_coordinator_avatar(window, cx)))),
+                                    .when(!room.archived, |details| {
+                                        let room_id = room.id.clone();
+                                        details.child(
+                                            panel_action(
+                                                "bot-member-coordinator-settings",
+                                                IconName::Settings,
+                                                "会话设置",
+                                                true,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.open_conversation_settings(&room_id, window, cx);
+                                            })),
+                                        )
+                                    }),
                             )
                         }),
                 )

@@ -4,16 +4,15 @@ use super::*;
 use gpui_kit::component::{Placement, checkbox::Checkbox};
 
 struct NewRoomForm {
+    project_id: String,
     title: Entity<InputState>,
     filter: Entity<InputState>,
-    first: Entity<TextareaState>,
     conversation: ConversationFields,
     members: RefCell<Vec<String>>,
     coordinator: RefCell<CoordinatorChoice>,
     error: RefCell<Option<String>>,
-    show_hidden: Cell<bool>,
     fullscreen: bool,
-    _changes: [Subscription; 2],
+    _filter_changes: Subscription,
 }
 
 impl NewRoomForm {
@@ -66,42 +65,40 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let project_id = self.bot_store.active_project_id.clone();
+        self.open_new_bot_thread_in_project(&project_id, window, cx);
+    }
+
+    pub(in crate::workbench) fn open_new_bot_thread_in_project(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.bot_store.project(project_id);
+        if project.is_none() && project_id != crate::bot::DEFAULT_PROJECT_ID {
+            self.show_bot_ui_error("项目已不存在。", cx);
+            return;
+        }
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("例如：准备下一版发布"));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索助手、角色或主机"));
-        let first = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 4)
-                .placeholder("描述目标，@ 指定负责人")
-        });
-        let members = self
-            .bot_store
-            .conversations
-            .iter()
-            .rev()
-            .find(|r| r.direct_bot_id.is_none())
-            .map(|r| {
-                r.members
-                    .iter()
-                    .filter(|id| self.bot_store.bots.iter().any(|b| &b.id == *id))
-                    .take(8)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let coordinator = project.map_or_else(
+            || self.bot_store.default_coordinator.clone(),
+            |project| project.coordinator.clone(),
+        );
+        let members = self.bot_store.default_conversation_members();
         let fullscreen = window.viewport_size().width < px(640.);
         let form = Rc::new(NewRoomForm {
-            _changes: [
-                cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, w, _| w.refresh()),
-                cx.subscribe_in(&first, window, |_, _, _: &InputEvent, w, _| w.refresh()),
-            ],
+            _filter_changes: cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, w, _| {
+                w.refresh();
+            }),
+            project_id: project_id.to_owned(),
             title,
             filter,
-            first,
             conversation: ConversationFields::new("", "", window, cx),
             members: RefCell::new(members),
-            coordinator: RefCell::new(self.bot_store.default_coordinator.clone()),
+            coordinator: RefCell::new(coordinator),
             error: RefCell::new(None),
-            show_hidden: Cell::new(false),
             fullscreen,
         });
         let weak = cx.weak_entity();
@@ -121,7 +118,7 @@ impl Workbench {
                     .overlay_closable(false)
                     .title(room_dialog_heading(p))
                     .child(view.new_room_fields(&form, &weak, w, cx, p))
-                    .footer(view.new_room_actions(&form, &weak, cx, p))
+                    .footer(view.new_room_actions(&form, &weak, p))
             });
         } else {
             window.open_dialog(cx, move |dialog, w, cx| {
@@ -160,7 +157,7 @@ impl Workbench {
                             ),
                     )
                     .child(view.new_room_fields(&form, &weak, w, cx, p))
-                    .footer(view.new_room_actions(&form, &weak, cx, p))
+                    .footer(view.new_room_actions(&form, &weak, p))
             });
         }
     }
@@ -173,16 +170,18 @@ impl Workbench {
         cx: &App,
         p: Palette,
     ) -> Div {
+        let project = self.bot_store.project(&form.project_id);
         col()
             .flex_shrink_0()
             .gap(px(14.))
             .px(px(20.))
             .pt(px(16.))
             .pb(px(10.))
+            .child(self.bot_project_scope(project, p))
             .child(
                 col()
                     .flex_shrink_0()
-                    .child(room_field_label("标题", "可留空，用第一条消息生成", p))
+                    .child(room_field_label("标题", "可留空，使用「新会话」", p))
                     .child(
                         input(&form.title, "标题", p)
                             .h(px(32.))
@@ -193,28 +192,15 @@ impl Workbench {
                 col()
                     .flex_shrink_0()
                     .child(room_field_label("主助手", "负责拆解、分派和汇总", p))
-                    .child(self.new_room_coordinator(form, w, p)),
+                    .child(self.new_room_coordinator(form, project.is_some(), w, p)),
             )
-            .child(
+            .child(if project.is_some() {
+                form.conversation.render_instructions(p)
+            } else {
                 form.conversation
-                    .render(form.coordinator.borrow().profile_id(), weak, p),
-            )
+                    .render(form.coordinator.borrow().profile_id(), weak, p)
+            })
             .child(self.new_room_members(form, weak, w, cx, p))
-            .child(
-                col()
-                    .flex_shrink_0()
-                    .child(room_field_label("第一条消息", "可选", p))
-                    .child(
-                        Textarea::new(&form.first)
-                            .h(px(64.))
-                            .w_full()
-                            .aria_label("第一条消息")
-                            .border_color(p.line)
-                            .bg(p.input)
-                            .rounded(px(6.))
-                            .text_size(ui_text(13.)),
-                    ),
-            )
     }
 
     fn new_room_members(
@@ -226,12 +212,6 @@ impl Workbench {
         p: Palette,
     ) -> Div {
         let members = form.members.borrow();
-        let hidden_count = self
-            .bot_store
-            .bots
-            .iter()
-            .filter(|b| b.hidden && !members.contains(&b.id))
-            .count();
         let query = form.filter.read(cx).value().trim().to_lowercase();
         let mut list = col()
             .id("room-members-list")
@@ -241,11 +221,10 @@ impl Workbench {
         for bot in &self.bot_store.bots {
             let selected = members.contains(&bot.id);
             let host = self.bot_host_label(bot);
-            if (bot.hidden && !form.show_hidden.get() && !selected)
-                || !(query.is_empty()
-                    || [bot.name.as_str(), bot.role.as_str(), host.as_str()]
-                        .iter()
-                        .any(|text| text.to_lowercase().contains(&query)))
+            if !query.is_empty()
+                && ![bot.name.as_str(), bot.role.as_str(), host.as_str()]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query))
             {
                 continue;
             }
@@ -317,13 +296,10 @@ impl Workbench {
                         let mut members = form.members.borrow_mut();
                         if !selected {
                             members.retain(|member| member != &id);
-                            form.error.replace(None);
-                        } else if members.len() < 8 {
+                        } else if !members.contains(&id) {
                             members.push(id.clone());
-                            form.error.replace(None);
-                        } else {
-                            form.error.replace(Some("每个会话最多 8 位助手。".into()));
                         }
+                        form.error.replace(None);
                         w.refresh();
                     }),
             );
@@ -345,8 +321,8 @@ impl Workbench {
                     )),
             );
         }
-        let more = form.clone();
-        let new_bot = weak.clone();
+        let room_form = form.clone();
+        let owner = weak.clone();
         let footer = row()
             .gap(px(8.))
             .min_h(px(32.))
@@ -355,38 +331,6 @@ impl Workbench {
             .border_t_1()
             .border_color(p.line)
             .bg(p.panel)
-            .when(hidden_count > 0, |r| {
-                r.child(
-                    Button::new("new-room-hidden")
-                        .ghost()
-                        .h(px(26.))
-                        .p_0()
-                        .text_color(p.dim)
-                        .text_size(ui_text(12.))
-                        .child(
-                            row()
-                                .gap(px(7.))
-                                .child(icon(
-                                    if form.show_hidden.get() {
-                                        IconName::Eye
-                                    } else {
-                                        IconName::EyeOff
-                                    },
-                                    14.,
-                                    p.dim,
-                                ))
-                                .child(if form.show_hidden.get() {
-                                    "收起已隐藏的助手".into()
-                                } else {
-                                    format!("还有 {hidden_count} 位已隐藏的助手")
-                                }),
-                        )
-                        .on_click(move |_, w, _| {
-                            more.show_hidden.set(!more.show_hidden.get());
-                            w.refresh();
-                        }),
-                )
-            })
             .child(div().flex_1())
             .child(
                 Button::new("new-room-new-assistant")
@@ -402,14 +346,21 @@ impl Workbench {
                             .child("新建助手"),
                     )
                     .on_click(move |_, w, cx| {
-                        let _ = new_bot.update(cx, |v, cx| v.open_bot_form_from_room(w, cx));
+                        let form = room_form.clone();
+                        let _ = owner.update(cx, |view, cx| {
+                            view.open_bot_form_from_room(
+                                move |id| form.members.borrow_mut().push(id),
+                                w,
+                                cx,
+                            );
+                        });
                     }),
             );
         col()
             .flex_shrink_0()
             .child(room_field_label(
                 "成员",
-                format!("已选 {} 位，最多 8 位 · 默认勾选上次的成员", members.len()),
+                format!("已选 {} 位 · 默认勾选全部助手，可取消勾选", members.len()),
                 p,
             ))
             .child(
@@ -431,7 +382,13 @@ impl Workbench {
             )
     }
 
-    fn new_room_coordinator(&self, form: &Rc<NewRoomForm>, w: &Window, p: Palette) -> Div {
+    fn new_room_coordinator(
+        &self,
+        form: &Rc<NewRoomForm>,
+        fixed_location: bool,
+        w: &Window,
+        p: Palette,
+    ) -> Div {
         let field_width = if form.fullscreen {
             ((w.viewport_size().width - px(54.)) / 2.).max(px(96.))
         } else {
@@ -450,65 +407,70 @@ impl Workbench {
         let cli_form = form.clone();
         row()
             .gap(px(10.))
-            .child(
-                Button::new("new-room-host")
-                    .ghost()
-                    .h(px(32.))
-                    .w(field_width)
-                    .px(px(8.))
-                    .border_1()
-                    .border_color(p.line)
-                    .rounded(px(6.))
-                    .min_w_0()
-                    .bg(p.input)
-                    .dropdown_caret(true)
-                    .accessibility_label("主助手运行位置")
-                    .child(
-                        row()
-                            .flex_1()
-                            .gap(px(6.))
-                            .child(icon(IconName::Laptop, 14., p.muted))
-                            .child(
-                                div().truncate().text_size(ui_text(13.)).child(
-                                    choice
-                                        .distribution
-                                        .as_ref()
-                                        .map_or_else(|| "本机".into(), |d| format!("WSL · {d}")),
+            .when(!fixed_location, |layout| {
+                layout.child(
+                    Button::new("new-room-host")
+                        .ghost()
+                        .h(px(32.))
+                        .w(field_width)
+                        .px(px(8.))
+                        .border_1()
+                        .border_color(p.line)
+                        .rounded(px(6.))
+                        .min_w_0()
+                        .bg(p.input)
+                        .dropdown_caret(true)
+                        .accessibility_label("主助手运行位置")
+                        .child(
+                            row()
+                                .flex_1()
+                                .gap(px(6.))
+                                .child(icon(IconName::Laptop, 14., p.muted))
+                                .child(
+                                    div().truncate().text_size(ui_text(13.)).child(
+                                        choice.distribution.as_ref().map_or_else(
+                                            || "本机".into(),
+                                            |d| format!("WSL · {d}"),
+                                        ),
+                                    ),
                                 ),
-                            ),
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for location in
-                            std::iter::once(None).chain(locations.iter().cloned().map(Some))
-                        {
-                            let form = host_form.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(
-                                    location
-                                        .as_ref()
-                                        .map_or_else(|| "本机".into(), |d| format!("WSL · {d}")),
-                                )
-                                .checked(location == choice.distribution)
-                                .on_click(move |_, w, cx| {
-                                    let mut choice = form.coordinator.borrow_mut();
-                                    if choice.distribution != location {
-                                        choice.distribution.clone_from(&location);
-                                        choice.executable.clear();
-                                        form.conversation.clear_directory(w, cx);
-                                        form.error.replace(None);
-                                    }
-                                    w.refresh();
-                                }),
-                            );
-                        }
-                        menu
-                    }),
-            )
+                        )
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for location in
+                                std::iter::once(None).chain(locations.iter().cloned().map(Some))
+                            {
+                                let form = host_form.clone();
+                                menu =
+                                    menu.item(
+                                        PopupMenuItem::new(location.as_ref().map_or_else(
+                                            || "本机".into(),
+                                            |d| format!("WSL · {d}"),
+                                        ))
+                                        .checked(location == choice.distribution)
+                                        .on_click(
+                                            move |_, w, cx| {
+                                                let mut choice = form.coordinator.borrow_mut();
+                                                if choice.distribution != location {
+                                                    choice.distribution.clone_from(&location);
+                                                    choice.executable.clear();
+                                                    form.conversation.clear_directory(w, cx);
+                                                    form.error.replace(None);
+                                                }
+                                                w.refresh();
+                                            },
+                                        ),
+                                    );
+                            }
+                            menu
+                        }),
+                )
+            })
             .child(
                 Button::new("new-room-cli")
                     .ghost()
                     .h(px(32.))
-                    .w(field_width)
+                    .when(fixed_location, |button| button.w_full())
+                    .when(!fixed_location, |button| button.w(field_width))
                     .px(px(8.))
                     .border_1()
                     .border_color(p.line)
@@ -556,19 +518,11 @@ impl Workbench {
         &self,
         form: &Rc<NewRoomForm>,
         weak: &WeakEntity<Workbench>,
-        cx: &App,
         p: Palette,
     ) -> Div {
-        let create = |send| {
-            let form = form.clone();
-            let weak = weak.clone();
-            move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.create_room_from_dialog(&form, send, w, cx)
-                });
-            }
-        };
         let cancel = form.clone();
+        let create = form.clone();
+        let owner = weak.clone();
         let actions = row()
             .flex_shrink_0()
             .w_full()
@@ -598,17 +552,14 @@ impl Workbench {
                     .on_click(move |_, w, cx| cancel.close(w, cx)),
             )
             .child(
-                button("create-collaboration", "创建会话", p)
+                primary("create-collaboration", "创建会话", p)
                     .h(px(28.))
                     .px(px(12.))
-                    .on_click(create(false)),
-            )
-            .child(
-                primary("create-collaboration-send", "创建并发送", p)
-                    .h(px(28.))
-                    .px(px(12.))
-                    .disabled(form.first.read(cx).value().trim().is_empty())
-                    .on_click(create(true)),
+                    .on_click(move |_, w, cx| {
+                        let _ = owner.update(cx, |view, cx| {
+                            view.create_room_from_dialog(&create, w, cx);
+                        });
+                    }),
             );
         col()
             .w_full()
@@ -624,38 +575,22 @@ impl Workbench {
     fn create_room_from_dialog(
         &mut self,
         form: &NewRoomForm,
-        send: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut title = form.title.read(cx).value().trim().to_owned();
-        let first = form.first.read(cx).value().to_string();
-        if send && first.trim().is_empty() {
-            return;
-        }
-        if title.is_empty() {
-            title = first
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .unwrap_or_default()
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(36)
-                .collect();
-        }
+        let title = form.title.read(cx).value();
         let choice = form.coordinator.borrow().clone();
         let members = form.members.borrow().clone();
         let (instructions, directory) = form.conversation.values(cx);
+        let previous_project = self.bot_store.active_project_id.clone();
         match self.change_bot_store(
             |store| {
-                let id = store.create_conversation(&title)?;
+                let id = store.create_conversation_in_project(&form.project_id, &title)?;
                 store.choose_coordinator(Some(&id), choice)?;
                 store.configure_conversation(&id, instructions, directory)?;
                 let members = members
                     .into_iter()
                     .filter(|id| store.bots.iter().any(|b| &b.id == id))
-                    .take(8)
                     .collect();
                 let room = store
                     .conversations
@@ -663,21 +598,14 @@ impl Workbench {
                     .find(|r| r.id == id)
                     .context("会话已不存在")?;
                 room.members = members;
+                store.select_project(&form.project_id)?;
                 Ok(id)
             },
             cx,
         ) {
             Ok(id) => {
                 form.close(w, cx);
-                self.select_bot_thread(id, w, cx);
-                if !first.trim().is_empty() {
-                    self.bot_ui
-                        .composer
-                        .update(cx, |input, cx| input.set_value(first, w, cx));
-                    if send {
-                        self.send_bot_composer(w, cx);
-                    }
-                }
+                self.activate_created_bot_thread(id, &previous_project, w, cx);
             }
             Err(error) => {
                 form.error.replace(Some(error.to_string()));

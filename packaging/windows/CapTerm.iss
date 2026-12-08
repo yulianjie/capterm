@@ -1,4 +1,4 @@
-[Setup]
+﻿[Setup]
 AppId={{A59EEB91-7DC4-4938-BE60-79C23BA37FAE}
 AppName=CapTerm
 AppVersion={#ReleaseVersion}
@@ -25,3 +25,6 @@ Source: "{#PayloadDirectory}\licenses\*"; DestDir: "{app}\licenses"; Flags: igno
 
 [Icons]
 Name: "{autoprograms}\CapTerm"; Filename: "{app}\capterm.exe"
+
+[Run]
+Filename: "{app}\capterm.exe"; Description: "启动 CapTerm"; Flags: postinstall nowait skipifsilent

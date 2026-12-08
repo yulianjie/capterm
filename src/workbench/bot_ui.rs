@@ -5,6 +5,7 @@ mod form;
 mod inspector;
 mod navigation;
 mod notices;
+mod project;
 mod room;
 mod shell;
 mod task_avatar;
@@ -38,6 +39,7 @@ use inspector::{InsightState, preview};
 
 use navigation::{avatar_color, bot_avatar};
 const TRANSCRIPT_PAGE: usize = 14;
+const TRANSCRIPT_JUMP_DISTANCE: Pixels = px(48.);
 const LONG_MESSAGE_BYTES: usize = 16 * 1024;
 
 pub(super) struct BotWorkspaceUi {
@@ -104,7 +106,7 @@ impl BotWorkspaceUi {
                 cx.notify();
             }
         });
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话和助手"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索项目、会话和助手"));
         let search_events = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
         Self {
             active: None,
@@ -132,22 +134,37 @@ impl BotWorkspaceUi {
         self.scroll_extent.set(px(0.));
     }
 
-    fn follow_transcript_end(&self, transcript: Div) -> Div {
+    fn jump_to_latest(&mut self) {
+        self.show_history_page(0);
+        self.scroll
+            .set_offset(point(px(0.), -self.scroll.max_offset().y));
+        self.scroll.scroll_to_bottom();
+    }
+
+    fn can_jump_to_latest(&self, page: usize) -> bool {
+        page != 0 || self.scroll.max_offset().y + self.scroll.offset().y > TRANSCRIPT_JUMP_DISTANCE
+    }
+
+    fn track_transcript_layout(&self, transcript: Div, follow_end: bool, show_jump: bool) -> Div {
         let scroll = self.scroll.clone();
         let scroll_extent = self.scroll_extent.clone();
         transcript.on_children_prepainted(move |_, window, _| {
             let extent = scroll.max_offset().y;
             let previous = scroll_extent.replace(extent);
             let offset = scroll.offset().y;
-            // Markdown can reflow after its background parser finishes.
-            if extent > previous && previous + offset < px(32.) && extent + offset >= px(1.) {
+            let distance = extent + offset;
+            // Streaming and Markdown reflow can increase the extent after rendering.
+            let follow =
+                follow_end && extent > previous && previous + offset <= px(1.) && distance > px(1.);
+            if follow || show_jump != (distance > TRANSCRIPT_JUMP_DISTANCE) {
                 let scroll = scroll.clone();
                 let scroll_extent = scroll_extent.clone();
-                window.on_next_frame(move |window, _| {
-                    if scroll_extent.get() == extent && scroll.offset().y == offset {
+                let owner = window.current_view();
+                window.on_next_frame(move |_, cx| {
+                    if follow && scroll_extent.get() == extent && scroll.offset().y == offset {
                         scroll.scroll_to_bottom();
-                        window.refresh();
                     }
+                    cx.notify(owner);
                 });
             }
         })
@@ -195,23 +212,30 @@ impl Workbench {
     }
 
     pub(super) fn focus_bot_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bot_ui.composer.focus_handle(cx).focus(window, cx);
+        if !self
+            .active_bot_conversation()
+            .is_some_and(|room| room.archived)
+        {
+            self.bot_ui.composer.focus_handle(cx).focus(window, cx);
+        }
     }
 
     pub(super) fn active_bot_conversation(&self) -> Option<&BotConversation> {
         self.bot_ui.active.as_ref().and_then(|id| {
-            self.bot_store
-                .conversations
-                .iter()
-                .find(|thread| &thread.id == id)
+            self.bot_store.conversations.iter().find(|thread| {
+                &thread.id == id && thread.project_id == self.bot_store.active_project_id
+            })
         })
     }
 
     pub(super) fn selected_coordinator(&self) -> &CoordinatorChoice {
-        self.active_bot_conversation()
-            .map_or(&self.bot_store.default_coordinator, |room| {
-                &room.coordinator
-            })
+        if let Some(room) = self.active_bot_conversation() {
+            &room.coordinator
+        } else if let Some(project) = self.active_bot_project() {
+            &project.coordinator
+        } else {
+            &self.bot_store.default_coordinator
+        }
     }
 
     pub(super) fn select_bot_thread(
@@ -220,12 +244,57 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.bot_ui.active.as_ref() != Some(&id) {
+        let Some(room) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == id)
+        else {
+            return;
+        };
+        let previous_project = self.bot_store.active_project_id.clone();
+        let project = room.project_id.clone();
+        let archived = room.archived;
+        if project != previous_project
+            && let Err(error) = self.change_bot_store(|store| store.select_project(&project), cx)
+        {
+            self.show_bot_ui_error(error, cx);
+            return;
+        }
+        self.show_bot_project_archives(&project, archived, cx);
+        self.activate_bot_thread(Some(id), &previous_project, window, cx);
+    }
+
+    pub(super) fn activate_created_bot_thread(
+        &mut self,
+        id: String,
+        previous_project: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.bot_store.active_project_id.clone();
+        self.show_bot_project_archives(&project, false, cx);
+        self.activate_bot_thread(Some(id), previous_project, window, cx);
+    }
+
+    fn activate_bot_thread(
+        &mut self,
+        id: Option<String>,
+        previous_project: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_project = &self.bot_store.active_project_id;
+        if self.bot_ui.active != id || previous_project != next_project {
             let ui = &mut self.bot_ui;
-            let previous = ui.active.replace(id.clone()).unwrap_or_default();
-            let next_panel = ui.room_panels.remove(&id).unwrap_or_default();
+            let previous = std::mem::replace(&mut ui.active, id);
+            let next_panel = ui
+                .active
+                .as_ref()
+                .and_then(|id| ui.room_panels.remove(id))
+                .unwrap_or_default();
             let prev_panel = std::mem::replace(&mut ui.panel, next_panel);
-            if !previous.is_empty() {
+            if let Some(previous) = &previous {
                 ui.room_panels.insert(previous.clone(), prev_panel);
             }
             let draft = BotDraft {
@@ -233,19 +302,23 @@ impl Workbench {
                 message: ui.composer.read(cx).value().to_string(),
                 model: ui.model.read(cx).value().to_string(),
             };
+            let previous_key = previous.unwrap_or_else(|| format!("project:{previous_project}"));
             if draft.message.is_empty() && draft.model.is_empty() && draft.reply.is_none() {
-                ui.drafts.remove(&previous);
+                ui.drafts.remove(&previous_key);
             } else {
-                ui.drafts.insert(previous, draft);
+                ui.drafts.insert(previous_key, draft);
             }
-            let draft = ui.drafts.remove(&id).unwrap_or_default();
+            let next_key = ui
+                .active
+                .clone()
+                .unwrap_or_else(|| format!("project:{next_project}"));
+            let draft = ui.drafts.remove(&next_key).unwrap_or_default();
             ui.show_model = !draft.model.is_empty();
             ui.composer
                 .update(cx, |input, cx| input.set_value(draft.message, window, cx));
             ui.model
                 .update(cx, |input, cx| input.set_value(draft.model, window, cx));
-            ui.scroll.scroll_to_bottom();
-            ui.show_history_page(0);
+            ui.jump_to_latest();
             ui.error = None;
             ui.flow.reply = draft.reply;
         }
@@ -260,6 +333,12 @@ impl Workbench {
     }
 
     fn insert_bot_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_bot_conversation()
+            .is_some_and(|room| room.archived)
+        {
+            return;
+        }
         self.bot_ui.composer.update(cx, |input, cx| {
             if input.marked_text_range(window, cx).is_some() {
                 return;
@@ -292,6 +371,12 @@ impl Workbench {
     }
 
     fn send_bot_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_bot_conversation()
+            .is_some_and(|room| room.archived)
+        {
+            return;
+        }
         let prompt = self.bot_ui.composer.read(cx).value();
         if prompt.trim().is_empty() {
             self.focus_bot_composer(window, cx);
@@ -366,8 +451,7 @@ impl Workbench {
                     .model
                     .update(cx, |input, cx| input.clean(window, cx));
                 self.bot_ui.show_model = false;
-                self.bot_ui.show_history_page(0);
-                self.bot_ui.scroll.scroll_to_bottom();
+                self.bot_ui.jump_to_latest();
                 self.focus_bot_composer(window, cx);
                 cx.notify();
             }
@@ -380,6 +464,7 @@ fn coordinator_options(
     mut menu: PopupMenu,
     owner: &WeakEntity<Workbench>,
     room: Option<&str>,
+    project: Option<&str>,
     distro: Option<&str>,
     active: &CoordinatorChoice,
 ) -> PopupMenu {
@@ -395,6 +480,7 @@ fn coordinator_options(
         };
         let selected = &choice == active;
         let room = room.map(str::to_owned);
+        let project = project.map(str::to_owned);
         menu = menu.item(
             menu_action(
                 cli.map_or("自动选择", BotCli::label),
@@ -407,7 +493,12 @@ fn coordinator_options(
                         return;
                     }
                     let result = view.change_bot_store(
-                        |store| store.choose_coordinator(room.as_deref(), choice.clone()),
+                        |store| match (&room, &project) {
+                            (None, Some(project)) => {
+                                store.choose_project_coordinator(project, choice.clone())
+                            }
+                            _ => store.choose_coordinator(room.as_deref(), choice.clone()),
+                        },
                         cx,
                     );
                     if let Err(error) = result {
@@ -571,8 +662,8 @@ impl Workbench {
                                     .model
                                     .update(cx, |input, cx| input.clean(window, cx));
                                 view.bot_ui.show_model = false;
-                                if let Some(next) = view.bot_store.conversations.last() {
-                                    view.select_bot_thread(next.id.clone(), window, cx);
+                                if let Some(next) = view.latest_bot_project_thread() {
+                                    view.select_bot_thread(next, window, cx);
                                 } else {
                                     view.focus_bot_composer(window, cx);
                                 }

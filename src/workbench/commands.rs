@@ -512,17 +512,27 @@ impl Workbench {
         ];
         for r in self.bot_store.conversations.iter().rev() {
             let rid = r.id.clone();
+            let project = self
+                .bot_store
+                .project(&r.project_id)
+                .map_or("默认项目", |project| project.name.as_str());
+            let state = if r.archived { "已归档" } else { "会话" };
+            let context = format!("{project} · {state}");
             entries.push(Choice::new(
                 r.title.clone(),
-                if r.archived { "已归档" } else { "会话" },
-                IconName::MessageSquare,
+                context.clone(),
+                if r.archived {
+                    IconName::Archive
+                } else {
+                    IconName::MessageSquare
+                },
                 move |v, w, c| v.select_bot_thread(rid.clone(), w, c),
             ));
             for t in &r.tasks {
                 let (rid, id) = (r.id.clone(), t.id.clone());
                 entries.push(Choice::new(
                     format!("#{} {}", t.seq, t.title),
-                    format!("{} · {}", r.title, t.bot_name),
+                    format!("{} · {} · {context}", r.title, t.bot_name),
                     IconName::ListChecks,
                     move |v, w, c| v.jump_bot_task(&rid, &id, w, c),
                 ));
@@ -535,7 +545,7 @@ impl Workbench {
                     let (rid, tid) = (r.id.clone(), turn.id.clone());
                     let mut choice = Choice::new(
                         text.chars().take(80).collect::<String>(),
-                        r.title.clone(),
+                        format!("{} · {context}", r.title),
                         IconName::MessageSquare,
                         move |v, w, c| {
                             v.select_bot_thread(rid.clone(), w, c);
@@ -553,7 +563,7 @@ impl Workbench {
                 let (rid, id) = (r.id.clone(), run.task_id.clone());
                 let mut choice = Choice::new(
                     run.output.chars().take(80).collect::<String>(),
-                    format!("{} · {}", r.title, run.bot_name),
+                    format!("{} · {} · {context}", r.title, run.bot_name),
                     IconName::Bot,
                     move |v, w, c| {
                         if let Some(id) = &id {

@@ -11,18 +11,54 @@
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const STATIC = P.has('static');
   if (STATIC) root.setAttribute('data-static', '');
-  const SCENE = ['group', 'task', 'dm', 'done', 'new'].includes(P.get('scene')) ? P.get('scene') : 'group';
+  let SCENE = ['group', 'task', 'dm', 'done', 'new'].includes(P.get('scene')) ? P.get('scene') : 'group';
   const LIVE = SCENE === 'group' || SCENE === 'task' || SCENE === 'new';
 
   /* ============ 小工具 ============ */
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const ic = (n, c) => `<svg class="i${c ? ' ' + c : ''}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  const LOGO = '<svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="5" cy="16" r="2.6" fill="none" stroke="var(--route)" stroke-width="1.8"/><path d="M7.1 14.5 14.2 8.1" stroke="var(--route)" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.4" cy="6.2" r="3.4" fill="var(--route)"/></svg>';
 
   /* ============ 场景数据 ============ */
   const bots = JSON.parse(JSON.stringify(D.bots));
   const convs = D.conversations.map((c) => Object.assign({}, c));
+  const featuredConversation = convs[0];
+  const projects = [
+    { id: 'default', name: '默认项目' },
+    { id: 'capterm', name: 'CapTerm', environment: '本机', directory: 'C:\\Projects\\CapTerm' },
+    { id: 'shop-api', name: 'shop-api', environment: 'WSL · Ubuntu', directory: '/home/dev/projects/shop-api' }
+  ];
+  const projectEnvironments = ['本机', 'WSL · Ubuntu', 'SSH · db-staging', 'SSH · npu-01'];
+  const emptyRoom = { title: '', members: [], created: true };
+  const catalogProject = P.get('project');
+  for (const c of convs) {
+    c.project = 'default';
+    c.archived = c.id === 'c4';
+    if (c.id !== 'c1') Object.assign(c, { created: true, messages: [] });
+  }
+  convs.find((c) => c.id === 'c4').transcript = [
+    { author: 'me', body: '把本周发布记录和待跟进事项整理到周报。', time: '16:38' },
+    { author: 'docs', body: '周报已写入 weekly/2026-48.md。已补充发布链接、验证结果和待跟进事项。', time: '16:42' },
+    { author: 'coord', body: '周报已整理完成，可以在下次发布评审前复核待跟进事项。', time: '16:43' }
+  ];
+  for (const [id, projectId, title, members, preview, archived = false] of [
+    ['c5', 'capterm', 'Bot 工作台回归', ['verify', 'docs'], '验证助手：检查深浅主题的布局'],
+    ['c6', 'capterm', '发布说明', ['docs'], '文档助手：整理本次变更'],
+    ['c7', 'shop-api', '订单接口追踪', ['deploy', 'db'], '数据库助手：核对慢查询记录'],
+    ['c8', 'shop-api', '预发布检查', ['verify'], '验证助手：完成冒烟测试'],
+    ['c9', 'shop-api', '回滚演练记录', ['deploy'], '部署助手：验证了回滚步骤', true]
+  ]) {
+    const p = projects.find((candidate) => candidate.id === projectId);
+    convs.push({ id, project: projectId, title, members, preview, archived, environment: p.environment,
+      directory: p.directory, created: true, messages: [], status: 'done', time: '昨天' });
+  }
+  const project = (id = S.project) => projects.find((p) => p.id === id);
+  const room = () => convs.find((c) => c.id === S.room) || emptyRoom;
+  const projectRooms = (id = S.project) => convs
+    .filter((c) => c.project === id && c.archived === S.archivedProjects.has(id))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+  const projectWaits = () => S.project === 'default' && !room().archived ? waits : [];
+  const defaultProject = projects.some((p) => p.id === catalogProject) ? catalogProject : 'default';
   let tasks = D.tasks.map((t) => Object.assign({}, t));
   let waits = [];
 
@@ -34,7 +70,7 @@
     for (const b of Object.values(bots)) {
       if (!b.coordinator && b.state !== 'offline') { b.state = 'idle'; b.stateText = '待命 · ' + b.where; }
     }
-    Object.assign(convs[0], { status: 'done', time: '09:29', preview: '主助手：v0.2.2 已部署到 staging，冒烟测试 24 项通过' });
+    Object.assign(featuredConversation, { status: 'done', time: '09:29', preview: '主助手：v0.2.2 已部署到 staging，冒烟测试 24 项通过' });
     if (SCENE === 'dm') {
       Object.assign(bots.opsdev, { state: 'waiting', stateText: '等待你 · 技能加载失败' });
       waits = [{ task: 30, bot: 'opsdev', text: '技能加载失败', where: '私聊', since: '刚刚' }];
@@ -63,7 +99,7 @@
     if (id === 'me') return `<span class="av round me s${size}" title="你">你</span>`;
     const b = bots[id];
     if (b.coordinator) {
-      return `<span class="av round coord s${size}" title="主助手">${b.avatarImage ? avatarPicture(b.avatarImage, '主助手头像') : LOGO}${size >= 20 ? `<span class="star">${ic('star')}</span>` : ''}</span>`;
+      return `<span class="av round coord s${size}" title="主助手">${ic('bot-message-square')}${size >= 20 ? `<span class="star">${ic('star')}</span>` : ''}</span>`;
     }
     const latin = /^[A-Za-z]/.test(b.initial);
     const working = o.pres && b.state === 'working';
@@ -79,7 +115,7 @@
   }
   const convIcon = (s) => (s === 'waiting' ? st('waiting', false) : s === 'running' ? st('running', false) : s === 'failed' ? st('failed', false) : '');
   function route(b) {
-    if (b.coordinator) return `<span class="mroute"><span class="rhop origin">${ic('laptop')}本机</span></span>`;
+    if (b.coordinator) return `<span class="mroute"><span class="rhop origin">${ic('folder')}${esc(room().environment || '本机')}</span></span>`;
     if (b.kind !== 'ssh') return `<span class="mroute"><span class="rhop origin">${ic(b.kind === 'wsl' ? 'square-terminal' : 'laptop')}${esc(b.host)}</span></span>`;
     return `<span class="mroute">${b.route.map((h, i) => (i === 0
       ? `<span class="rhop origin">${ic('laptop')}${h}</span>`
@@ -113,7 +149,14 @@
     dtab: 'activity',
     strip: P.get('strip') ? P.get('strip') === 'open' : null, // null = 按 6.4 的默认规则
     stripGone: false,
-    nsec: { wait: true, conv: true, bots: true, hidden: false },
+    project: defaultProject,
+    openProjects: new Set(P.get('projects') === 'expanded' ? projects.map((p) => p.id) : [defaultProject]),
+    archivedProjects: new Set(P.has('archive') ? [defaultProject] : []),
+    newProject: defaultProject,
+    search: '',
+    room: convs.find((c) => c.project === defaultProject && c.archived === P.has('archive'))?.id,
+    drafts: new Map(),
+    nsec: { wait: true, projects: true, bots: true, hidden: false },
     tgroup: {},
     graph: null,                       // null = 按高度档默认
     turns: { 1: false, 2: false, 3: true },
@@ -224,60 +267,99 @@
     const overlay = S.navOverlay;
     nav.hidden = !overlay && L.left === 'hidden';
     nav.className = 'nav' + (overlay ? ' overlay' : L.left === 'rail' ? ' as-rail' : '');
+    const scrollTop = $('.nav-scroll', nav)?.scrollTop || 0;
     nav.innerHTML = nav.hidden ? '' : !overlay && L.left === 'rail' ? navRail() : navFull(overlay);
+    const scroll = $('.nav-scroll', nav);
+    if (scroll) scroll.scrollTop = scrollTop;
   }
-  const selConv = (id) => SCENE !== 'dm' && id === convs[0].id;
+  const selConv = (id) => SCENE !== 'dm' && id === S.room;
   const selBot = (id) => SCENE === 'dm' && id === 'opsdev';
+
   function navFull(overlay) {
-    const sec = (key, title, count, body, caution) => `
-      <section class="nsec${S.nsec[key] ? ' open' : ''}">
-        <div class="nsec-h" data-act="sec" data-key="${key}" role="button" aria-expanded="${S.nsec[key]}">${ic('chevron-right', 'chev')}<span>${title}</span><span class="cnt${caution ? ' caution' : ''}">${count}</span></div>
-        <div class="nsec-b">${S.nsec[key] ? body : ''}</div>
+    return `
+      <div class="nav-top">
+        <label class="field">${ic('search', 'sm')}<input id="nav-query" value="${esc(S.search)}" placeholder="项目 / 会话 / 助手" aria-label="搜索项目、会话和助手"></label>
+        <div class="newbtn"><button data-act="new" title="新建协作会话 (Ctrl+Shift+N)">${ic('square-pen', 'sm')}</button><button data-act="new-menu" title="新建…">${ic('chevron-down', 'xs')}</button></div>
+        ${overlay ? `<button class="icon-btn" data-act="nav-close" title="关闭 (Esc)">${ic('x')}</button>` : ''}
+      </div>
+      <div class="nav-scroll">${navSections()}</div>`;
+  }
+
+  function navSections() {
+    const search = S.search.trim().toLowerCase();
+    const matches = (...values) => values.some((value) => value?.toLowerCase().includes(search));
+    const sec = (key, title, count, body, caution, action = '') => {
+      const open = S.nsec[key] || Boolean(search);
+      return `<section class="nsec${open ? ' open' : ''}">
+        <div class="nsec-h"><button class="section-toggle" type="button" data-act="sec" data-key="${key}" aria-expanded="${open}">${ic('chevron-right', 'chev')}<span>${title}</span><span class="cnt${caution ? ' caution' : ''}">${count}</span></button>${action}</div>
+        <div class="nsec-b">${open ? body : ''}</div>
       </section>`;
-    const waitRows = waits.map((w) => `
+    };
+    const pending = waits.filter((w) => !search || matches(w.text, w.where, bots[w.bot].name));
+    const waitRows = pending.map((w) => `
       <div class="nrow wait" data-act="wait" data-task="${w.task}" title="打开并滚动到卡片">
         ${av(w.bot, 20)}
         <div class="nb"><div class="l1"><span class="nm">${esc(bots[w.bot].name)} · ${esc(w.text)}</span></div><div class="l2"><span class="tx">${esc(w.where)}</span></div></div>
         <span class="tm">${w.since}</span>
       </div>`).join('');
-    const convRows = convs.map((c) => `
-      <div class="nrow conv${selConv(c.id) ? ' sel' : ''}${c.unread ? ' unread' : ''}" data-act="conv" data-conv="${c.id}">
-        ${gav(c.members, 28)}
-        <div class="nb">
-          <div class="l1"><span class="nm">${esc(c.title)}</span>${c.pinned ? ic('pin', 'pin') : ''}<span class="tm">${c.time}</span></div>
-          <div class="l2${c.status === 'waiting' ? ' caution' : ''}">${convIcon(c.status)}<span class="tx">${esc(c.preview)}</span></div>
+    const convRow = (c) => `
+      <div class="project-conversation">
+        <button class="nrow conv${selConv(c.id) ? ' sel' : ''}${c.unread ? ' unread' : ''}" data-act="conv" data-conv="${c.id}" title="${esc(c.title)}">
+          ${gav(c.members, 28)}
+          <span class="nb">
+            <span class="l1"><span class="nm">${esc(c.title)}</span>${c.pinned ? ic('pin', 'pin') : ''}<span class="tm">${c.time}</span></span>
+            <span class="l2${c.status === 'waiting' ? ' caution' : ''}">${convIcon(c.status)}<span class="tx">${esc(c.preview)}</span></span>
+          </span>
+        </button>
+        ${c.archived ? `<button class="btn ghost restore-row" title="恢复会话：${esc(c.title)}" data-act="restore" data-conv="${c.id}">恢复</button>` : ''}
+      </div>`;
+    const projectRows = projects.map((p) => {
+      const projectMatch = !search || matches(p.name, p.environment, p.directory);
+      const rooms = projectRooms(p.id).filter((c) => projectMatch || matches(c.title, c.preview));
+      if (!projectMatch && !rooms.length) return '';
+      const open = search ? true : S.openProjects.has(p.id);
+      const archived = S.archivedProjects.has(p.id);
+      const archiveLabel = archived ? '返回活动会话' : '已归档会话';
+      return `<section class="project-group">
+        <div class="project-row${p.id === S.project && SCENE !== 'dm' ? ' current' : ''}">
+          <button class="project-name" data-act="project-toggle" data-project="${p.id}" aria-expanded="${open}"
+            title="${esc(p.directory ? p.name + ' · ' + p.environment + ' · ' + p.directory : p.name)}">
+            ${ic(open ? 'chevron-down' : 'chevron-right', 'xs')}${ic(open ? 'folder-open' : 'folder', 'sm')}<span>${esc(p.name)}</span>
+          </button>
+          <button class="icon-btn sm project-action" data-act="new" data-project="${p.id}" title="新建协作会话 · ${esc(p.name)}">${ic('plus', 'sm')}</button>
+          <button class="icon-btn sm project-action" data-act="archive-toggle" data-project="${p.id}" title="${archiveLabel} · ${esc(p.name)}" aria-pressed="${archived}">${ic(archived ? 'arrow-left' : 'archive', 'sm')}</button>
         </div>
-      </div>`).join('');
+        ${open ? `<div class="project-children">
+          ${archived ? `<div class="project-archive-label">已归档 <span>${rooms.length}</span></div>` : ''}
+          ${rooms.map(convRow).join('') || `<p class="nav-empty">${archived ? '暂无已归档会话' : '暂无协作会话'}</p>`}
+        </div>` : ''}
+      </section>`;
+    }).join('');
     const botRow = (b) => `
       <div class="nrow bot${selBot(b.id) ? ' sel' : ''}" data-act="bot" data-bot="${b.id}">
         ${av(b.id, 28, { pres: true })}
-        <div class="nb"><div class="l1"><span class="nm">${esc(b.name)}</span></div><div class="l2${b.state === 'waiting' ? ' caution' : ''}"><span class="tx">${esc(b.stateText)}</span></div></div>
+        <div class="nb"><div class="l1"><span class="nm">${esc(b.name)}</span></div><div class="l2${b.state === 'waiting' ? ' caution' : ''}"><span class="tx">${esc(b.coordinator && project().directory ? `待命 · ${project().environment}${room().cli ? ' · ' + room().cli : ''}` : b.stateText)}</span></div></div>
         ${b.coordinator ? '' : `<div class="hover-acts"><button class="icon-btn sm" data-act="mention" data-v="${esc(b.name)}" title="在输入栏 @${esc(b.name)}">${ic('at-sign', 'sm')}</button></div>`}
       </div>`;
-    const visible = Object.values(bots).filter((b) => !b.hidden);
-    const hidden = Object.values(bots).filter((b) => b.hidden);
-    return `
-      <div class="nav-top">
-        <label class="field">${ic('search', 'sm')}<input placeholder="搜索会话和助手" aria-label="搜索会话和助手"></label>
-        <div class="newbtn"><button data-act="new" title="新建协作会话 (Ctrl+Shift+N)">${ic('square-pen', 'sm')}</button><button data-act="new-menu" title="新建…">${ic('chevron-down', 'xs')}</button></div>
-        ${overlay ? `<button class="icon-btn" data-act="nav-close" title="关闭 (Esc)">${ic('x')}</button>` : ''}
-      </div>
-      <div class="nav-scroll">
-        ${waits.length ? sec('wait', '等待你', waits.length, waitRows, true) : ''}
-        ${sec('conv', '协作会话', convs.length, convRows)}
-        ${sec('bots', '助手', visible.length, visible.map(botRow).join(''))}
-        ${sec('hidden', '已隐藏', hidden.length, hidden.map(botRow).join(''))}
-      </div>`;
+    const filtered = Object.values(bots).filter((b) => !search || matches(b.name, b.role, b.where));
+    const visible = filtered.filter((b) => !b.hidden);
+    const hidden = filtered.filter((b) => b.hidden);
+    return `${pending.length ? sec('wait', '等待你', pending.length, waitRows, true) : ''}
+      ${sec('projects', '项目', '', projectRows || '<p class="nav-empty">无匹配项目或会话</p>', false,
+        `<button class="icon-btn add-project" data-act="project-new" title="添加项目">${ic('folder-plus', 'sm')}</button>`)}
+      ${visible.length ? sec('bots', '助手', visible.length, visible.map(botRow).join('')) : ''}
+      ${hidden.length ? sec('hidden', '已隐藏', hidden.length, hidden.map(botRow).join('')) : ''}`;
   }
   function navRail() {
     const convBadge = (s) => (convIcon(s) ? `<span class="sbadge">${convIcon(s)}</span>` : '');
     return `
       <div class="rail-top"><button class="rail-btn" data-act="nav-expand" title="展开左栏 (Ctrl+Shift+E)">${ic('panel-left-open')}</button></div>
       <div class="nav-scroll">
+        <button class="rail-btn" data-act="nav-expand" title="项目">${ic('folder')}</button>
         <button class="rail-btn" data-act="new" title="新建协作会话 (Ctrl+Shift+N)">${ic('square-pen')}</button>
         ${waits.length ? `<button class="rail-btn" data-act="wait" data-task="${waits[0].task}" title="等待你 · ${waits.length} 项">${ic('inbox')}<span class="num-badge">${waits.length}</span></button>` : ''}
         <span class="rail-sep"></span>
-        ${convs.map((c) => `<button class="rail-btn${selConv(c.id) ? ' sel' : ''}" data-act="conv" data-conv="${c.id}" title="${esc(c.title)}">${gav(c.members, 32, convBadge(c.status))}</button>`).join('')}
+        ${projectRooms().map((c) => `<button class="rail-btn${selConv(c.id) ? ' sel' : ''}" data-act="conv" data-conv="${c.id}" title="${esc(c.title)}">${gav(c.members, 32, convBadge(c.status))}</button>`).join('')}
         <span class="rail-sep"></span>
         ${Object.values(bots).filter((b) => !b.hidden).map((b) => `<button class="rail-btn${selBot(b.id) ? ' sel' : ''}" data-act="bot" data-bot="${b.id}" title="${esc(b.name)} · ${esc(b.stateText)}">${av(b.id, 32, { pres: true })}</button>`).join('')}
       </div>`;
@@ -305,17 +387,25 @@
         ${more}`;
       return;
     }
-    const conv = convs[0];
+    const conv = room();
+    if (conv === emptyRoom) {
+      h.innerHTML = `${menuBtn}<div class="ttl">${esc(project().name)}</div>`;
+      return;
+    }
     const nshow = { xl: 4, l: 4, m: 3, s: 3, xs: 0 }[t];
     const mem = conv.members;
     const avg = nshow ? `<button class="avg" data-act="tab" data-tab="members" title="成员：主助手、${mem.map((id) => bots[id].name).join('、')}">${mem.slice(0, nshow).map((id) => av(id, 24)).join('')}${mem.length > nshow ? `<span class="more">+${mem.length - nshow}</span>` : ''}</button>` : '';
     const environment = conv.environment || '本机';
     const cli = conv.cli || 'Codex CLI';
     const coord = t === 'xs' ? '' : t === 's'
-      ? `<button class="icon-btn" data-act="coordinator-menu" title="主助手 · ${esc(environment)} · ${esc(cli)}">${av('coord', 20)}</button>`
-      : `<button class="coord-chip" data-act="coordinator-menu" title="主助手设置">${av('coord', 20)}<b>主助手</b><span class="sub">${esc(environment)} · ${esc(cli)}</span>${ic('chevron-down', 'xs')}</button>`;
-    const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${waits.length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
+      ? `<button class="icon-btn" data-act="room-settings" title="主助手 · ${esc(environment)} · ${esc(cli)}">${av('coord', 20)}</button>`
+      : `<button class="coord-chip" data-act="room-settings" title="主助手设置">${av('coord', 20)}<b>主助手</b><span class="sub">${esc(environment)} · ${esc(cli)}</span></button>`;
+    const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${projectWaits().length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
     const settings = `<button class="icon-btn" data-act="room-settings" title="会话设置" aria-label="会话设置">${ic('settings')}</button>`;
+    if (conv.archived) {
+      h.innerHTML = `${menuBtn}<div class="ttl">${esc(conv.title)}</div><span class="chip">${ic('archive', 'sm')}已归档</span><span class="sp"></span><button class="btn" data-act="restore" data-conv="${conv.id}">${ic('archive-restore', 'sm')}恢复会话</button>`;
+      return;
+    }
     h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${settings}${board}${more}`;
   }
 
@@ -327,7 +417,7 @@
   }
   function renderStrip() {
     const el = $('#strip');
-    if (SCENE === 'dm' || S.stripGone || convs[0].created) { el.className = 'strip'; el.innerHTML = ''; return; }
+    if (SCENE === 'dm' || S.stripGone || room().created || room().archived) { el.className = 'strip'; el.innerHTML = ''; return; }
     if (SCENE === 'done') {
       el.className = 'strip';
       el.innerHTML = `<div class="strip-h"><span class="run done">${ic('circle-check')}第 3 轮已完成</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
@@ -564,13 +654,38 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         if (r.bottom > scTop + 4) { key = el.dataset.key; top = r.top; break; }
       }
     }
-    const conv = convs[0];
-    th.innerHTML = conv.created
-      ? (conv.first ? msg('room-first', 'me', { to: toCoord(), body: esc(conv.first), time: '刚刚' }) : '<p class="new-room-empty">与主助手开始对话</p>')
-      : SCENE === 'dm' ? threadDm() : SCENE === 'done' ? threadDone() : threadLive();
-    if (first || (atBottom && !o.anchor)) { sc.scrollTop = sc.scrollHeight; return; }
-    const after = th.querySelector(`[data-key="${o.after || key}"]`);
-    if (key && after) sc.scrollTop += after.getBoundingClientRect().top - top;
+    const conv = room();
+    if (SCENE === 'dm') th.innerHTML = threadDm();
+    else if (conv === emptyRoom) {
+      const archived = S.archivedProjects.has(S.project);
+      th.innerHTML = `<div class="new-room-empty"><p>${archived ? '暂无已归档会话' : '当前项目暂无会话'}</p>${archived ? '' : '<button class="btn primary" data-act="new">新建协作会话</button>'}</div>`;
+    }
+    else if (conv.created) {
+      const transcript = conv.transcript || [];
+      const messages = (conv.messages || []).map((body) => ({ author: 'me', body, time: '刚刚' }));
+      th.innerHTML = [...transcript, ...messages].map(({ author, body, time }, i) =>
+        msg(`prototype-message-${i}`, author, { to: author === 'me' ? toCoord() : '', body: esc(body), time })
+      ).join('') || `<p class="new-room-empty">${conv.preview === '暂无消息' ? '与主助手开始对话' : esc(conv.preview)}</p>`;
+    }
+    else th.innerHTML = SCENE === 'done' ? threadDone() : threadLive();
+    if (first || (atBottom && !o.anchor)) sc.scrollTop = sc.scrollHeight;
+    else {
+      const after = th.querySelector(`[data-key="${o.after || key}"]`);
+      if (key && after) sc.scrollTop += after.getBoundingClientRect().top - top;
+    }
+    syncLatest();
+  }
+
+  function syncLatest() {
+    const sc = $('#thread-scroll');
+    $('#jump-latest').hidden = sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 48;
+  }
+
+  function jumpLatest() {
+    const sc = $('#thread-scroll');
+    sc.scrollTop = sc.scrollHeight;
+    if (document.activeElement === $('#jump-latest')) sc.focus({ preventScroll: true });
+    syncLatest();
   }
 
   /* ============ 输入栏（6.6） ============ */
@@ -592,10 +707,15 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function renderComposer() {
     const el = $('#composer');
     const old = $('#cmp-input');
-    const val = old ? old.value : '';
+    if (SCENE !== 'dm' && room() === emptyRoom) { el.innerHTML = ''; return; }
+    if (SCENE !== 'dm' && room().archived) {
+      el.innerHTML = `<div class="archived-composer">${ic('archive', 'sm')}恢复会话后可继续发送消息</div>`;
+      return;
+    }
+    const val = old ? old.value : S.drafts.get(S.room) || '';
     const focused = old && document.activeElement === old;
     const xs = S.tier === 'xs';
-    const running = LIVE;
+    const running = LIVE && !room().created;
     el.innerHTML = `<div class="cmp-grip" data-split="cmp" role="separator" aria-orientation="horizontal" aria-label="调整输入框高度" tabindex="0" title="拖动调整输入框高度，双击恢复自动"></div>
       <div class="cmp">
         <div class="cmp-to" id="cmp-to">${cmpTo(val)}</div>
@@ -640,7 +760,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const dm = SCENE === 'dm';
     const tabs = dm
       ? [['tasks', '任务', dmTasks.length], ['detail', '详情']]
-      : [['tasks', '任务', convs[0].created ? 0 : tasks.length], ['members', '成员', convs[0].members.length + 1]].concat(S.sel ? [['detail', '详情']] : []);
+      : [['tasks', '任务', room().created ? 0 : tasks.length], ['members', '成员', room().members.length + 1]].concat(S.sel ? [['detail', '详情']] : []);
     const pin = mode === 'overlay' && canDock() ? `<button class="icon-btn" data-act="panel-pin" title="固定为停靠">${ic('pin')}</button>` : '';
     const close = mode === 'page' ? '' : `<button class="icon-btn" data-act="panel-close" title="${mode === 'docked' ? '收起 (Ctrl+Shift+B)' : '关闭 (Esc)'}">${ic(mode === 'docked' ? 'panel-right-close' : 'x')}</button>`;
     return `<div class="ptabs" role="tablist">
@@ -662,7 +782,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   const gzoom = () => `<div class="gzoom"><button class="icon-btn" data-act="gz" data-v="out" title="缩小 (Ctrl+滚轮)">${ic('zoom-out', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="in" title="放大 (Ctrl+滚轮)">${ic('zoom-in', 'sm')}</button><button class="icon-btn" data-act="gz" data-v="fit" title="适应区域 (0)">${ic('scan', 'sm')}</button></div>`;
   function tasksTab(zoomed) {
     if (SCENE === 'dm') return `<div class="pscroll">${taskGroups(dmTasks)}</div>`;
-    if (convs[0].created) return '<div class="dempty">此范围暂无任务。</div>';
+    if (room().created) return '<div class="dempty">此范围暂无任务。</div>';
     return `<div class="ptool"><button class="field select">本轮${ic('chevron-down', 'xs')}</button><button class="icon-btn sm" title="筛选：负责人、状态">${ic('list-filter', 'sm')}</button><span class="sp"></span><div class="seg-ctl sm"><button data-act="view" data-v="list" aria-pressed="${S.view === 'list'}">列表</button><button data-act="view" data-v="tree" aria-pressed="${S.view === 'tree'}">树</button></div></div>
       ${graphSection(zoomed)}
       <div class="pscroll">${S.view === 'tree' ? taskTree() : taskGroups(tasks)}</div>`;
@@ -692,8 +812,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     return `<div class="trow${child ? ' child' : ''}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<div class="tb"><div class="l1"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><div class="l2">${who}${l2}</div></div><span class="tm">${t.status === 'queued' ? '' : t.elapsed || ''}</span></div>`;
   }
   function membersTab() {
-    const ids = ['coord'].concat(convs[0].members);
-    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !convs[0].members.includes(b.id));
+    const ids = ['coord'].concat(room().members);
+    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !room().members.includes(b.id));
     return `<div class="pscroll"><div class="mlist"><button class="btn madd">${ic('user-plus', 'sm')}邀请助手</button>${ids.map((id) => memberItem(id)).join('')}</div>
       ${others.length ? `<div class="msec-h">其他助手 · @ 后自动邀请</div><div class="mlist">${others.map((b) => memberItem(b.id, true)).join('')}</div>` : ''}</div>`;
   }
@@ -779,7 +899,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         ${b.desc ? `<div class="psec"><h4>简介<span class="sp"></span><button class="linkbtn">编辑</button></h4><p>${esc(b.desc)}</p></div>` : ''}
         <div class="psec"><h4>本周</h4><div class="stats"><div><b>12</b><span>任务</span></div><div><b>11</b><span>完成</span></div><div><b>4:10</b><span>平均用时</span></div></div></div>
         <div class="psec"><h4>历史任务<span class="sp"></span><span class="seg-ctl sm"><button aria-pressed="false">本会话</button><button aria-pressed="true">所有会话</button></span></h4>
-          ${hist.map((t) => `<div class="hrow" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<span class="tx">#${t.id} ${esc(t.title)}</span><span class="tm">${t.elapsed || ''}</span><span class="sub">${esc(t.conv || convs[0].title)}</span></div>`).join('')}</div>
+          ${hist.map((t) => `<div class="hrow" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<span class="tx">#${t.id} ${esc(t.title)}</span><span class="tm">${t.elapsed || ''}</span><span class="sub">${esc(t.conv || featuredConversation.title)}</span></div>`).join('')}</div>
       </div>
       <div class="dfoot">${SCENE === 'dm' ? '' : `<button class="btn">${ic('message-square', 'sm')}私聊</button>`}<button class="btn ghost" data-act="assistant-edit" data-bot="${id}">${ic('square-pen', 'sm')}编辑助手</button><span class="sp"></span><button class="btn ghost">${ic('square-terminal', 'sm')}在终端中打开</button></div>`;
   }
@@ -854,40 +974,61 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
 
   /* ============ 浮层：会话表单、放大 ============ */
-  function conversationFields(room = {}) {
-    return `<div><label class="fl" for="room-directory">工作目录<small>可选</small></label>
-      <div class="room-path"><label class="field lg mono"><input id="room-directory" placeholder="留空时使用临时目录" value="${esc(room.directory || '')}" aria-describedby="room-directory-hint"></label><button class="btn" data-act="room-browse">浏览…</button></div>
-      <div id="room-directory-hint" class="hint">切换运行环境时会清空工作目录。</div>
-      <div id="room-directory-error" class="hint danger-text" role="alert" hidden>请输入当前运行环境中的绝对路径。</div></div>
-      <div><label class="fl" for="room-prompt">默认提示词<small>可选</small></label><textarea class="ta" id="room-prompt" placeholder="例如：先列出步骤，再按优先级说明风险。" aria-describedby="room-prompt-hint">${esc(room.prompt || '')}</textarea>
+  function directoryField(directory = '', isProject = false) {
+    return `<div><label class="fl" for="room-directory">${isProject ? '项目文件夹' : '工作目录<small>可选</small>'}</label>
+      <div class="room-path"><label class="field lg mono"><input id="room-directory" placeholder="${isProject ? '当前运行环境中的绝对路径' : '留空时使用临时目录'}" value="${esc(directory)}" aria-describedby="room-directory-error" ${isProject ? 'required' : ''}></label><button class="btn" data-act="room-browse">浏览…</button></div>
+      <div id="room-directory-error" class="hint danger-text" role="alert" hidden>请输入当前运行环境中的绝对路径。</div></div>`;
+  }
+
+  function projectContext(p = project()) {
+    return `<div class="project-context">${ic('folder', 'sm')}<div><strong>${esc(p.name)}</strong>${p.directory ? `<small class="mono">${esc(p.environment)} · ${esc(p.directory)}</small>` : ''}</div></div>`;
+  }
+
+  function conversationFields(current = {}, p = project()) {
+    return `${p.directory ? '' : directoryField(current.directory)}
+      <div><label class="fl" for="room-prompt">默认提示词<small>可选</small></label><textarea class="ta" id="room-prompt" placeholder="例如：先列出步骤，再按优先级说明风险。" aria-describedby="room-prompt-hint">${esc(current.prompt || '')}</textarea>
       <div id="room-prompt-hint" class="hint">应用于当前会话。留空时使用主助手的内置指令。</div></div>`;
   }
 
+  function projectDialog() {
+    return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="project-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="project-title">添加项目</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body">
+        <div><label class="fl" for="project-name">项目名称<small>可留空，使用文件夹名</small></label><label class="field lg"><input id="project-name" placeholder="例如：shop-api"></label></div>
+        <div><label class="fl" for="room-environment">运行位置</label><select class="field lg" id="room-environment">${projectEnvironments.map((env) => `<option${P.get('environment') === 'ssh' && env === 'SSH · db-staging' ? ' selected' : ''}>${esc(env)}</option>`).join('')}</select></div>
+        ${directoryField('', true)}
+      </div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="project-save">添加项目</button></div>
+    </div>`;
+  }
+
   function newDialog() {
-    const picked = convs[0].members;
-    const rows = ['deploy', 'verify', 'db', 'docs', 'opsdev'].map((id) => {
-      const b = bots[id], on = picked.includes(id);
-      return `<div class="mpick-row" role="checkbox" data-bot="${id}" aria-checked="${on}" tabindex="0"><span class="check" aria-checked="${on}"></span>${av(id, 28, { pres: true })}<div class="mb"><div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.stateText)}</span></div><div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span></div>`;
-    }).join('');
+    const p = project(S.newProject);
+    const rows = Object.values(bots).filter((b) => !b.coordinator).map((b) => `
+      <div class="mpick-row" role="checkbox" aria-label="${esc(b.name)}" data-bot="${b.id}" aria-checked="true" tabindex="0">
+        <span class="check" aria-checked="true"></span>${av(b.id, 28, { pres: true })}<div class="mb">
+        <div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.hidden ? '已隐藏 · ' + b.stateText : b.stateText)}</span></div>
+        <div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span>
+      </div>`).join('');
     return `<div class="dialog ng" role="dialog" aria-modal="true" aria-labelledby="ng-title">
       <div class="dlg-head"><div class="tt"><div class="dlg-title" id="ng-title">新建协作会话</div><div class="dlg-desc">主助手只在会话成员之间派工；发送时 @ 其他助手会自动邀请。</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
       <div class="dlg-body">
-        <div><label class="fl" for="room-title">标题<small>可留空，用第一条消息生成</small></label><label class="field lg"><input id="room-title" placeholder="例如：准备下一版发布"></label></div>
+        ${projectContext(p)}
+        <div><label class="fl" for="room-title">标题<small>可留空，使用「新会话」</small></label><label class="field lg"><input id="room-title" placeholder="例如：准备下一版发布"></label></div>
         <div><div class="fl">主助手<small>负责拆解、分派和汇总</small></div>
-          <div class="row2"><select class="field lg" id="room-environment" aria-label="主助手运行位置"><option>本机</option><option>WSL · Ubuntu</option></select><select class="field lg" id="room-cli" aria-label="主助手 CLI"><option>自动选择 CLI</option><option>Codex CLI</option><option>Claude Code</option></select></div></div>
-        ${conversationFields()}
-        <div><div class="fl">成员<small>默认勾选上次的成员</small></div>
+          <div class="${p.directory ? '' : 'row2'}">${p.directory ? '' : '<select class="field lg" id="room-environment" aria-label="主助手运行位置"><option>本机</option><option>WSL · Ubuntu</option></select>'}<select class="field lg" id="room-cli" aria-label="主助手 CLI"><option>自动选择 CLI</option><option>Codex CLI</option><option>Claude Code</option></select></div></div>
+        ${conversationFields({}, p)}
+        <div><div class="fl">成员<small>默认勾选全部助手，可取消勾选</small></div>
           <div class="mpick"><label class="field">${ic('search', 'sm')}<input id="room-member-filter" placeholder="搜索助手、角色或主机"></label><div class="mpick-list">${rows}</div></div></div>
-        <div><label class="fl" for="room-first">第一条消息<small>可选</small></label><textarea class="ta" id="room-first" placeholder="描述目标，@ 指定负责人"></textarea></div>
       </div>
-      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn" data-act="room-create">创建会话</button><button class="btn primary" data-act="room-create-send" disabled>创建并发送</button></div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="room-create">创建会话</button></div>
     </div>`;
   }
 
   function settingsDialog() {
     return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="dlg-head"><div class="tt"><div class="dlg-title" id="settings-title">会话设置</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
-      <div class="dlg-body">${conversationFields(convs[0])}</div>
+      <div class="dlg-body">${projectContext()}${conversationFields(room())}</div>
       <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="room-save">保存</button></div>
     </div>`;
   }
@@ -947,9 +1088,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function closeForm() {
     const draft = S.assistantDraft;
     if (S.dlg === 'assistant' && draft.avatarImage !== bots[draft.id]?.avatarImage) revokeAvatar(draft.avatarImage);
-    if (S.dlg === 'coordinator-avatar' && S.coordinatorAvatar !== bots.coord.avatarImage) revokeAvatar(S.coordinatorAvatar);
     S.assistantDraft = null;
-    S.coordinatorAvatar = null;
     S.dlg = null;
     renderLayer();
   }
@@ -974,39 +1113,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     input.click();
   }
 
-  function coordinatorAvatarPreview() {
-    return `<span class="av round coord s40">${S.coordinatorAvatar ? avatarPicture(S.coordinatorAvatar, '主助手头像预览') : LOGO}<span class="star">${ic('star')}</span></span>`;
-  }
-
-  function coordinatorAvatarDialog() {
-    return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="coordinator-avatar-title">
-      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="coordinator-avatar-title">主助手头像</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
-      <div class="dlg-body"><div class="assistant-avatar-field">
-        <div class="assistant-avatar-actions"><div id="coordinator-avatar-preview">${coordinatorAvatarPreview()}</div><button class="btn" data-act="coordinator-avatar-file">${ic('folder-open', 'sm')}选择图片…</button><button class="btn ghost" data-act="coordinator-avatar-reset" ${S.coordinatorAvatar ? '' : 'hidden'}>恢复默认头像</button></div>
-        <div class="hint">PNG、JPG 或 WebP，最多 8 MiB。头像适用于所有协作会话。</div>
-      </div></div>
-      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="coordinator-avatar-save">保存</button></div>
-    </div>`;
-  }
-
-  function openCoordinatorAvatar(sample = false) {
-    closeMenu();
-    S.coordinatorAvatar = sample ? '../icon/archive/captain-cap.png' : bots.coord.avatarImage;
-    S.dlg = 'coordinator-avatar';
-    renderLayer();
-  }
-
-  function updateCoordinatorAvatar(url) {
-    if (S.coordinatorAvatar !== bots.coord.avatarImage) revokeAvatar(S.coordinatorAvatar);
-    S.coordinatorAvatar = url;
-    $('#coordinator-avatar-preview').innerHTML = coordinatorAvatarPreview();
-    $('[data-act="coordinator-avatar-reset"]').hidden = !url;
-  }
-
   function roomDirectoryPicker() {
-    const wsl = ($('#room-environment')?.value || convs[0].environment || '本机').startsWith('WSL');
-    const paths = wsl ? ['/home/dev/projects', '/home/dev/projects/shop-api', '/home/dev/projects/capterm']
-      : ['C:\\Projects', 'C:\\Projects\\shop-api', 'C:\\Projects\\CapTerm'];
+    const environment = $('#room-environment')?.value || room().environment || '本机';
+    const paths = environment === '本机' ? ['C:\\Projects', 'C:\\Projects\\shop-api', 'C:\\Projects\\CapTerm']
+      : environment.startsWith('SSH') ? ['/srv', '/srv/shop-api', '/opt/shop/migrations']
+        : ['/home/dev/projects', '/home/dev/projects/shop-api', '/home/dev/projects/capterm'];
     const current = $('#room-directory').value.trim() || paths[0];
     $('.ng', $('#layer')).inert = true;
     $('#layer').insertAdjacentHTML('beforeend', `<div class="room-picker-layer"><div class="dialog room-picker ng" role="dialog" aria-modal="true" aria-labelledby="room-picker-title">
@@ -1023,31 +1134,77 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     $('[data-act="room-browse"]').focus();
   }
 
-  function savePrototypeRoom(create, send = false) {
-    const directory = $('#room-directory').value.trim();
-    const prompt = $('#room-prompt').value;
-    const environment = create ? $('#room-environment').value : convs[0].environment || '本机';
-    const isAbsolute = directory.startsWith('/') || (!environment.startsWith('WSL') && /^(?:[a-z]:[\\/]|\\\\)/i.test(directory));
-    if (directory && !isAbsolute) {
+  function checkedDirectory(environment, p = project()) {
+    const input = $('#room-directory');
+    if (!input) return p.directory;
+    const directory = input.value.trim();
+    const isAbsolute = environment === '本机'
+      ? directory.startsWith('/') || /^(?:[a-z]:[\\/]|\\\\)/i.test(directory)
+      : directory.startsWith('/');
+    if ((directory || input.required) && !isAbsolute) {
       $('#room-directory-error').hidden = false;
-      $('#room-directory').focus();
-      return;
+      input.focus();
+      return null;
     }
+    return directory;
+  }
+
+  function selectRoom(id, projectId = S.project) {
+    const draft = $('#cmp-input');
+    if (draft && SCENE !== 'dm') S.drafts.set(S.room, draft.value);
+    if (SCENE === 'dm') SCENE = 'done';
+    const selected = convs.find((c) => c.id === id);
+    S.project = selected?.project || projectId;
+    S.openProjects.add(S.project);
+    S.nsec.projects = true;
+    if (selected) {
+      if (selected.archived) S.archivedProjects.add(S.project);
+      else S.archivedProjects.delete(S.project);
+    }
+    $('#composer').innerHTML = '';
+    S.room = id;
+    S.sel = null;
+    S.tab = 'tasks';
+    renderAll();
+    const navTarget = selected
+      ? `[data-act="conv"][data-conv="${selected.id}"]`
+      : `[data-act="project-toggle"][data-project="${S.project}"]`;
+    $(navTarget, $('#nav'))?.scrollIntoView({ block: 'nearest' });
+    jumpLatest();
+  }
+
+  function savePrototypeProject() {
+    const environment = $('#room-environment').value;
+    const directory = checkedDirectory(environment);
+    if (directory === null) return;
+    const name = $('#project-name').value.trim() || directory.split(/[\\/]/).filter(Boolean).at(-1) || directory;
+    const id = 'project-' + projects.length;
+    projects.push({ id, name, environment, directory });
+    S.dlg = null;
+    S.search = '';
+    selectRoom(null, id);
+  }
+
+  function savePrototypeRoom(create) {
+    const p = project(create ? S.newProject : S.project);
+    const environment = p.environment || $('#room-environment')?.value || room().environment || '本机';
+    const directory = checkedDirectory(environment, p);
+    if (directory === null) return;
+    const prompt = $('#room-prompt').value;
     if (create) {
-      const first = $('#room-first').value.trim();
-      const title = $('#room-title').value.trim() || first.split('\n')[0].slice(0, 36) || '新会话';
-      convs.unshift({ id: 'created-' + convs.length, title, directory, prompt,
+      const id = 'created-' + convs.length;
+      const title = $('#room-title').value.trim() || '新会话';
+      convs.unshift({ id, title, directory, prompt, project: p.id, archived: false,
         environment, cli: $('#room-cli').value,
         members: $$('.mpick-row[aria-checked="true"]').map((row) => row.dataset.bot),
-        created: true, first: send ? first : '', preview: send ? first : '暂无消息', time: '刚刚' });
-      S.sel = null;
-      S.tab = 'tasks';
+        created: true, messages: [], preview: '暂无消息', time: '刚刚' });
+      S.search = '';
       S.navOverlay = false;
       S.dlg = null;
-      renderAll();
-      if (!send && first) { const input = $('#cmp-input'); input.value = first; sizeTextarea(); }
+      selectRoom(id);
+      $('#cmp-input')?.focus();
     } else {
-      Object.assign(convs[0], { directory, prompt });
+      Object.assign(room(), { directory, prompt });
       S.dlg = null;
       renderLayer();
       $('[data-act="room-settings"]').focus();
@@ -1065,7 +1222,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       layer.dataset.form = S.dlg;
       layer.className = 'layer open';
       const dialog = S.dlg === 'settings' ? settingsDialog : S.dlg === 'assistant' ? assistantFormDialog
-        : S.dlg === 'coordinator-avatar' ? coordinatorAvatarDialog : newDialog;
+        : S.dlg === 'project' ? projectDialog : newDialog;
       layer.innerHTML = dialog();
       return;
     }
@@ -1089,9 +1246,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     S.menu = m;
   }
   function closeMenu() { if (S.menu) { S.menu.remove(); S.menu = null; } }
+  const canArchive = (conversation) => conversation !== emptyRoom && !['running', 'waiting'].includes(conversation.status);
+  const archiveAction = (conversation) => `<button data-act="archive-room" data-conv="${conversation.id}" ${canArchive(conversation) && SCENE !== 'dm' ? '' : 'disabled title="完成当前任务后可归档"'}>${ic('archive', 'sm')}归档</button>`;
   function atMenu(anchor) {
-    const mem = convs[0].members.map((id) => bots[id]);
-    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !convs[0].members.includes(b.id));
+    const mem = room().members.map((id) => bots[id]);
+    const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !room().members.includes(b.id));
     const item = (b, inv) => `<button data-act="mention" data-v="${esc(b.name)}">${av(b.id, 24, { pres: true })}<span class="am-t"><b>${esc(b.name)}</b><span>${esc(b.role)}</span></span><span class="am-s${b.state === 'waiting' ? ' caution-text' : ''}">${inv ? '发送后邀请' : esc(b.stateText.split(' · ')[0])}</span></button>`;
     openMenu(anchor, `<div class="am-g">成员</div>${mem.map((b) => item(b)).join('')}${others.length ? `<div class="am-g">其他助手</div>${others.map((b) => item(b, true)).join('')}` : ''}<div class="sep"></div><button data-act="mention" data-v="全体"><span class="av round me s24">${ic('users', 'sm')}</span><span class="am-t"><b>@全体</b><span>每个成员各自回应</span></span></button>`, 'atmenu');
   }
@@ -1121,6 +1280,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function gotoAsk() {
     if (SCENE === 'dm') { flash($('#ask-30 .card.ask')); return; }
     if (!LIVE || S.answered) return;
+    if (!waits.length) return;
+    if (S.room !== featuredConversation.id) selectRoom(featuredConversation.id);
     if (!S.turns[3]) S.turns[3] = true;
     S.navOverlay = false;
     if (S.tier === 'xs' || S.tier === 's') S.panelOverlay = false;
@@ -1129,6 +1290,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
   function mention(name) {
     const ta = $('#cmp-input');
+    if (!ta) return;
     const ins = '@' + name + ' ';
     let s = ta.selectionStart || ta.value.length;
     if (ta.value[s - 1] === '@') { ta.value = ta.value.slice(0, s - 1) + ta.value.slice(s); s--; } // 输入 @ 弹出的菜单：替换已输入的 @
@@ -1151,7 +1313,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       Object.assign(bots.db, { state: 'working', stateText: '工作中 · #21 在 staging 执行迁移 0042' });
     }
     waits = [];
-    Object.assign(convs[0], { status: 'running', preview: '数据库助手：收到，' + v });
+    Object.assign(featuredConversation, { status: 'running', preview: '数据库助手：收到，' + v });
     renderAll();
   }
 
@@ -1202,11 +1364,17 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'nav-close': () => { S.navOverlay = false; renderAll(); },
     scrim: () => { S.navOverlay = false; S.panelOverlay = false; renderAll(); },
     sec: (a) => { S.nsec[a.dataset.key] = !S.nsec[a.dataset.key]; renderNav(); },
-    conv: () => { if (SCENE === 'dm') location.search = `?scene=group&theme=${S.theme}`; else if (S.navOverlay) { S.navOverlay = false; renderAll(); } },
+    conv: (a) => {
+      S.navOverlay = false;
+      selectRoom(a.dataset.conv);
+    },
     bot: (a) => {
       const id = a.dataset.bot;
       if (id === 'opsdev' && SCENE !== 'dm') { location.search = `?scene=dm&theme=${S.theme}`; return; }
-      if (bots[id].coordinator) { openCoordinatorAvatar(); return; }
+      if (bots[id].coordinator) {
+        if (SCENE !== 'dm' && room() !== emptyRoom && !room().archived) ACT['room-settings']();
+        return;
+      }
       S.sel = { kind: 'bot', id };
       S.navOverlay = false;
       openPanel('detail');
@@ -1259,13 +1427,47 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button><button>${ic('sparkles', 'sm')}模型：默认<span class="sub">指定…</span></button><button>${ic('paperclip', 'sm')}附件</button>`),
     'at-menu-from-plus': () => atMenu($('[data-act="plus-menu"]')),
     'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button data-act="assistant-new">${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
-    'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button><button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div><button>${ic('package', 'sm')}归档</button><button class="danger-text">${ic('trash', 'sm')}删除</button>`),
+    'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button><button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div>${archiveAction(room())}<button class="danger-text">${ic('trash', 'sm')}删除</button>`),
+    'project-toggle': (a) => {
+      const id = a.dataset.project;
+      if (!S.openProjects.delete(id)) S.openProjects.add(id);
+      renderNav();
+      $(`[data-act="project-toggle"][data-project="${id}"]`)?.focus();
+    },
+    'project-new': () => { closeMenu(); S.dlg = 'project'; renderLayer(); $('#project-name').focus(); },
+    'project-save': savePrototypeProject,
+    'archive-toggle': (a) => {
+      const id = a.dataset.project;
+      if (!S.archivedProjects.delete(id)) S.archivedProjects.add(id);
+      S.openProjects.add(id);
+      if (S.project === id && SCENE !== 'dm') selectRoom(projectRooms(id)[0]?.id, id);
+      else renderNav();
+    },
+    'archive-room': (a) => {
+      const conversation = convs.find((c) => c.id === a.dataset.conv);
+      if (!conversation || !canArchive(conversation)) return;
+      conversation.archived = true;
+      if (conversation.id === S.room) selectRoom(projectRooms()[0]?.id);
+      else renderNav();
+    },
+    restore: (a) => {
+      const restored = convs.find((c) => c.id === a.dataset.conv);
+      restored.archived = false;
+      selectRoom(restored.id);
+    },
+    'jump-latest': jumpLatest,
     'fold-all': () => { const any = Object.values(S.turns).some(Boolean); [1, 2, 3].forEach((n) => (S.turns[n] = !any)); renderThread(); },
     mention: (a) => { closeMenu(); mention(a.dataset.v); },
     fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); $('#cmp-to').innerHTML = cmpTo(ta.value); sizeTextarea(); },
     send: () => send(),
-    new: () => { closeMenu(); S.dlg = 'new'; renderLayer(); },
-    'room-settings': () => { S.dlg = 'settings'; renderLayer(); $('#room-directory').focus(); },
+    new: (a) => {
+      closeMenu();
+      S.newProject = a?.dataset.project || S.project;
+      S.dlg = 'new';
+      renderLayer();
+      $('#room-title')?.focus();
+    },
+    'room-settings': () => { S.dlg = 'settings'; renderLayer(); ($('#room-directory') || $('#room-prompt')).focus(); },
     'room-browse': roomDirectoryPicker,
     'room-browse-close': closeRoomDirectoryPicker,
     'room-pick-path': (a) => { $('#room-picked-path').value = a.dataset.path; },
@@ -1275,7 +1477,6 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       closeRoomDirectoryPicker();
     },
     'room-create': () => savePrototypeRoom(true),
-    'room-create-send': () => savePrototypeRoom(true, true),
     'room-save': () => savePrototypeRoom(false),
     'task-avatar-menu': (a) => openMenu(a, `<button data-act="task-avatar-file" data-task="${a.dataset.task}">${ic('folder-open', 'sm')}选择本地图片…</button><div class="sep"></div>` + Object.entries(TASK_AVATARS).map(([id, [label, symbol]]) => `<button data-act="task-avatar-set" data-task="${a.dataset.task}" data-avatar="${id}">${ic(symbol, 'sm')}${label}</button>`).join('') + `<button data-act="task-avatar-set" data-task="${a.dataset.task}">使用助手头像</button>`),
     'task-avatar-file': (a) => {
@@ -1298,19 +1499,6 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       else toast('在原工作目录中恢复原生会话。');
     },
     'assistant-new': () => openAssistantForm(),
-    'coordinator-menu': (a) => openMenu(a, `<button data-act="coordinator-avatar-open">${ic('folder-open', 'sm')}主助手头像…</button>`),
-    'coordinator-avatar-open': () => openCoordinatorAvatar(),
-    'coordinator-avatar-file': () => pickAvatarImage((url) => {
-      if (S.dlg === 'coordinator-avatar') updateCoordinatorAvatar(url);
-      else revokeAvatar(url);
-    }),
-    'coordinator-avatar-reset': () => updateCoordinatorAvatar(null),
-    'coordinator-avatar-save': () => {
-      if (bots.coord.avatarImage !== S.coordinatorAvatar) revokeAvatar(bots.coord.avatarImage);
-      bots.coord.avatarImage = S.coordinatorAvatar;
-      closeForm();
-      renderAll();
-    },
     'assistant-edit': (a) => openAssistantForm(a.dataset.bot),
     'assistant-avatar-file': () => {
       const draft = S.assistantDraft;
@@ -1334,8 +1522,19 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   };
   function send() {
     const ta = $('#cmp-input');
+    if (!ta) return;
     if (!ta.value.trim()) { ta.focus(); return; }
-    toast('原型不发送消息。发送对象：' + $('#cmp-to').textContent.replace('Enter 发送 · Shift+Enter 换行', '').trim());
+    const current = room();
+    if (SCENE !== 'dm' && current.messages) {
+      const message = ta.value.trim();
+      current.messages.push(message);
+      current.preview = message;
+      renderNav();
+      renderThread();
+      jumpLatest();
+    } else {
+      toast('原型不发送消息。发送对象：' + $('#cmp-to').textContent.replace('Enter 发送 · Shift+Enter 换行', '').trim());
+    }
     ta.value = '';
     $('#cmp-to').innerHTML = cmpTo('');
     sizeTextarea();
@@ -1348,12 +1547,26 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (f) { e.preventDefault(); f(a, e); }
     if (menuHit && S.menu === menuHit && e.target.closest('button')) closeMenu();
   });
+  document.addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('[data-act="conv"]');
+    if (!row || SCENE === 'dm') return;
+    const conversation = convs.find((c) => c.id === row.dataset.conv);
+    if (!conversation) return;
+    e.preventDefault();
+    openMenu(row, conversation.archived
+      ? `<button data-act="restore" data-conv="${conversation.id}">${ic('archive-restore', 'sm')}恢复会话</button>`
+      : archiveAction(conversation));
+  });
   document.addEventListener('input', (e) => {
+    if (e.target.id === 'nav-query') {
+      S.search = e.target.value;
+      $('.nav-scroll', $('#nav')).innerHTML = navSections();
+      return;
+    }
     if (S.dlg === 'assistant' && e.target.closest('.assistant-fields') && e.target.name) {
       S.assistantDraft[e.target.name] = e.target.value;
       updateAssistantPreview();
     }
-    if (e.target.id === 'room-first') $('[data-act="room-create-send"]').disabled = !e.target.value.trim();
     if (e.target.id === 'room-directory') $('#room-directory-error').hidden = true;
     if (e.target.id === 'room-member-filter') {
       const query = e.target.value.trim().toLowerCase();
@@ -1387,7 +1600,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (e.ctrlKey && e.shiftKey && k === 'j') { e.preventDefault(); gotoAsk(); }
     else if (e.ctrlKey && e.shiftKey && k === 'l') { e.preventDefault(); toggleTheme(); }
     else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); ACT.new(); }
-    else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input').focus(); }
+    else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input')?.focus(); }
     else if (e.key === 'Escape') closeTop();
     else if (e.target.id === 'cmp-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
     else if (e.target.matches && e.target.matches('[data-split]')) splitKey(e);
@@ -1563,13 +1776,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     renderAll();
     if (P.get('dialog') === 'new-assistant') openAssistantForm();
     if (P.get('dialog') === 'edit-assistant') openAssistantForm('opsdev', true);
-    if (P.get('dialog') === 'coordinator-avatar') openCoordinatorAvatar(true);
+    if (P.get('dialog') === 'project') ACT['project-new']();
     const sc = $('#thread-scroll');
+    sc.addEventListener('scroll', syncLatest, { passive: true });
     sc.scrollTop = sc.scrollHeight;
     if (SCENE === 'task') {
       const m = $('#thread > [data-key="m7"]');
       if (m) sc.scrollTop = m.offsetTop - 12;
     }
+    if (P.get('position') === 'history') sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 180);
+    syncLatest();
   }
   init();
 })();

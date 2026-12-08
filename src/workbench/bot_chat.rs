@@ -8,9 +8,9 @@ use gpui_kit::{Context, Window};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{Event, Workbench};
+use super::{Event, Workbench, bot_discovery::Target};
 use crate::bot::{
-    BotDefinition, BotRunStatus, LOCAL_PROFILE,
+    BotDefinition, BotRunStatus, DEFAULT_PROJECT_ID, LOCAL_PROFILE,
     board::{TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
     conversation::{MainTurn, parse_message},
     local_agent::{CoordinatorBot, CoordinatorDecision, LocalEngine, coordinate},
@@ -40,6 +40,10 @@ pub(super) struct Assignment {
 }
 
 pub(super) enum ChatEvent {
+    CoordinatorConnected {
+        room: String,
+        turn: String,
+    },
     Decision {
         room: String,
         turn: String,
@@ -107,6 +111,7 @@ impl Workbench {
             .iter()
             .find(|r| r.id == room)
             .context("找不到该会话。")?;
+        ensure!(!thread.archived, "请先恢复已归档的会话。");
         if let Some(bot) = &thread.direct_bot_id {
             ensure!(
                 addressed.assistants.is_empty() || addressed.assistants == [bot.clone()],
@@ -122,6 +127,10 @@ impl Workbench {
                 }
             }
         }
+        ensure!(
+            addressed.assistants.len() <= MAX_ASSIGNMENTS,
+            "每轮最多向 {MAX_ASSIGNMENTS} 位助手派工，请用 @ 指定本轮需要的助手。"
+        );
         let mut turn = MainTurn {
             id: Uuid::new_v4().to_string(),
             prompt: prompt.trim().to_owned(),
@@ -155,7 +164,6 @@ impl Workbench {
                 }
                 for bot in &addressed.assistants {
                     if !thread.members.contains(bot) {
-                        ensure!(thread.members.len() < 8, "会话最多邀请 8 位助手。");
                         thread.members.push(bot.clone());
                         if let Some(member) = store.bots.iter().find(|b| &b.id == bot) {
                             turn.record_event(
@@ -211,12 +219,12 @@ impl Workbench {
                 );
             }
         } else {
-            self.ask_coordinator(room, cx);
+            self.ask_coordinator(room, window, cx);
         }
         Ok(())
     }
 
-    fn ask_coordinator(&mut self, room: &str, cx: &mut Context<Self>) {
+    fn ask_coordinator(&mut self, room: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(live) = self.main_turns.get(room) else {
             return;
         };
@@ -264,7 +272,20 @@ impl Workbench {
         let request = live.text.clone();
         let choice = thread.coordinator.clone();
         let instructions = thread.instructions.clone();
-        let working_dir = thread.working_dir.clone();
+        let (profile, working_dir) = if thread.project_id == DEFAULT_PROJECT_ID {
+            (choice.profile_id(), thread.working_dir.clone())
+        } else if let Some(project) = self.bot_store.project(&thread.project_id) {
+            (project.profile_id.clone(), project.working_dir.clone())
+        } else {
+            self.finish_main_turn(
+                room,
+                BotRunStatus::Failed,
+                "会话所属项目已不存在。".into(),
+                String::new(),
+                cx,
+            );
+            return;
+        };
         let model = thread
             .turns
             .iter()
@@ -286,25 +307,67 @@ impl Workbench {
         let allow = live.assignments < limit && !bots.is_empty();
         let (cancel, cancelled) = oneshot::channel();
         let turn = live.id.clone();
+        let ssh = !crate::bot::on_device(&profile);
+        let waiting = ssh && !self.bot_online(&profile);
         self.main_turns.get_mut(room).unwrap().phase = Phase::Planning {
             _cancel: cancel,
             bindings,
         };
-        self.set_chat_progress(room, "本地主助手正在分析…".into(), cx);
+        self.set_chat_progress(
+            room,
+            if waiting {
+                "正在连接项目的 SSH 主机…"
+            } else {
+                "主助手正在分析…"
+            }
+            .into(),
+            cx,
+        );
+        let target = ssh.then(|| self.target_for_lookup(&profile, window, cx));
         let room = room.to_owned();
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = coordinate(
-                &choice,
-                &request,
-                &instructions,
-                &working_dir,
-                model.as_deref(),
-                &bots,
-                &context,
-                allow,
-                cancelled,
-            )
+            let result = async {
+                let mut cancelled = cancelled;
+                let connection = if let Some(target) = target {
+                    let target = tokio::select! {
+                        biased;
+                        _ = &mut cancelled => return Err(anyhow::anyhow!("已停止本轮对话")),
+                        result = tokio::time::timeout(Duration::from_secs(90), target) => {
+                            result.context("等待项目的 SSH 连接超时")?
+                                .context("SSH 连接已关闭")?
+                                .map_err(anyhow::Error::msg)?
+                        }
+                    };
+                    let Target::Ssh(connection) = target else {
+                        anyhow::bail!("找不到项目的 SSH 连接");
+                    };
+                    if waiting {
+                        let _ = events
+                            .send(Event::MainChat(ChatEvent::CoordinatorConnected {
+                                room: room.clone(),
+                                turn: turn.clone(),
+                            }))
+                            .await;
+                    }
+                    Some(connection)
+                } else {
+                    None
+                };
+                coordinate(
+                    &choice,
+                    connection.as_deref(),
+                    &request,
+                    &instructions,
+                    &working_dir,
+                    model.as_deref(),
+                    &bots,
+                    &context,
+                    allow,
+                    cancelled,
+                )
+                .await
+            }
             .await;
             let _ = events
                 .send(Event::MainChat(ChatEvent::Decision { room, turn, result }))
@@ -319,6 +382,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ChatEvent::CoordinatorConnected { room, turn } => {
+                if self.main_turns.get(&room).is_some_and(|live| {
+                    live.id == turn && matches!(live.phase, Phase::Planning { .. })
+                }) {
+                    self.set_chat_progress(&room, "SSH 主助手正在分析…".into(), cx);
+                }
+            }
             ChatEvent::Decision { room, turn, result } => {
                 let Some(live) = self
                     .main_turns
@@ -379,7 +449,7 @@ impl Workbench {
                     Err(error) => self.finish_main_turn(
                         &room,
                         BotRunStatus::Failed,
-                        format!("本地主助手：{error:#}"),
+                        format!("主助手：{error:#}"),
                         String::new(),
                         cx,
                     ),
@@ -1044,7 +1114,7 @@ impl Workbench {
                 cx,
             );
         } else {
-            self.ask_coordinator(room, cx);
+            self.ask_coordinator(room, window, cx);
         }
     }
 
@@ -1065,6 +1135,7 @@ impl Workbench {
             .iter()
             .find(|r| r.id == room)
             .context("会话已不存在。")?;
+        ensure!(!thread.archived, "请先恢复已归档的会话。");
         let task = thread.task(task_id).context("任务已不存在。")?;
         let turn_id = task.turn_id.clone();
         if let Some(live) = self.main_turns.get(room) {
@@ -1219,7 +1290,7 @@ impl Workbench {
             .bot_store
             .conversations
             .iter()
-            .find(|r| r.id == room)
+            .find(|r| r.id == room && !r.archived)
             .and_then(|r| r.task(task))
             .context("任务已不存在。")?;
         ensure!(
@@ -1259,7 +1330,7 @@ impl Workbench {
             .bot_store
             .conversations
             .iter()
-            .find(|r| r.id == room)
+            .find(|r| r.id == room && !r.archived)
             .and_then(|r| r.task(task_id))
             .context("任务已不存在。")?;
         if let Some(question) = row

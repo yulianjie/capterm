@@ -17,7 +17,8 @@
 <!--
   场景：?scene=group|task|dm|done|new  主题：&theme=light|dark
   面板形态（默认按窗口宽度自动决定）：&left=open|rail|hidden  &right=docked|rail|overlay|closed
-  其他：&tab=tasks|members|detail  &strip=open|closed  &dialog=settings|new-assistant|edit-assistant|coordinator-avatar  &static=1（关闭动画，导出画板用）
+  其他：&tab=tasks|members|detail  &strip=open|closed  &dialog=settings|new-assistant|edit-assistant|project
+  &project=default|capterm|shop-api  &projects=expanded  &archive=1  &position=history  &static=1（关闭动画，导出画板用）
 -->
 <div class="bapp" id="app">
   <header class="titlebar" id="titlebar"></header>
@@ -27,7 +28,10 @@
     <main class="flow" id="flow">
       <div class="flow-head" id="flow-head"></div>
       <div class="strip" id="strip"></div>
-      <div class="thread-scroll" id="thread-scroll"><div class="thread" id="thread"></div></div>
+      <div class="thread-area">
+        <div class="thread-scroll" id="thread-scroll" tabindex="0" aria-label="消息历史"><div class="thread" id="thread"></div></div>
+        <button class="icon-btn jump-latest" id="jump-latest" data-act="jump-latest" title="回到最新消息" aria-label="回到最新消息" hidden><svg class="i" aria-hidden="true"><use href="#i-arrow-down-to-line"/></svg></button>
+      </div>
       <div class="composer-wrap" id="composer"></div>
     </main>
     <div class="splitter" data-split="panel" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="0"></div>

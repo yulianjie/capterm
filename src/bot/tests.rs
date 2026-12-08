@@ -2,6 +2,226 @@ use super::board::{ReportedStatus, TaskCaller, TaskStatus, WorkerAction, WorkerA
 use super::*;
 
 #[test]
+fn legacy_conversations_keep_their_runtime_in_the_default_project() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join(STATE_FILE);
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "default_coordinator": {"cli": "pi"},
+            "conversations": [{
+                "id": "legacy",
+                "title": "Previous conversation",
+                "coordinator": {"cli": "claude", "distribution": "Ubuntu"},
+                "working_dir": "/legacy/project",
+                "instructions": "Remember the project conventions.",
+                "archived": true,
+                "turns": [{"id":"previous", "prompt":"Previous prompt", "model":null,
+                    "status":"succeeded", "reply":"Previous answer", "started_at":10}]
+            }]
+        }))?,
+    )?;
+    let store = BotStore::load_from(&path)?;
+    assert_eq!(store.active_project_id, DEFAULT_PROJECT_ID);
+    assert_eq!(store.default_coordinator.cli, Some(BotCli::Pi));
+    let room = &store.conversations[0];
+    assert_eq!(room.project_id, DEFAULT_PROJECT_ID);
+    assert_eq!(room.working_dir, "/legacy/project");
+    assert_eq!(room.coordinator.profile_id(), "wsl:Ubuntu");
+    assert_eq!(room.coordinator.cli, Some(BotCli::Claude));
+    assert_eq!(room.instructions, "Remember the project conventions.");
+    assert_eq!(room.turns[0].reply, "Previous answer");
+    assert!(room.archived);
+    Ok(())
+}
+
+#[test]
+fn new_conversations_snapshot_all_saved_assistants_including_hidden_ones() -> Result<()> {
+    let mut store = BotStore::default();
+    let project = store.create_project("Project", "host", "/srv/project", Default::default())?;
+    store.create_conversation("Existing room")?;
+
+    let mut expected = Vec::new();
+    for index in 0..18 {
+        let mut bot = definition(BotCli::Codex);
+        bot.name = format!("Assistant {index}");
+        bot.hidden = index == 17;
+        expected.push(store.save_definition(bot)?);
+    }
+
+    store.create_conversation("New default room")?;
+    store.create_conversation_in_project(&project, "New project room")?;
+    assert!(store.conversations[0].members.is_empty());
+    assert_eq!(store.conversations[1].members, expected);
+    assert_eq!(store.conversations[2].members, expected);
+
+    let mut bot = definition(BotCli::Codex);
+    bot.name = "Added later".into();
+    store.save_definition(bot)?;
+    assert_eq!(store.conversations[1].members, expected);
+    assert_eq!(store.conversations[2].members, expected);
+    Ok(())
+}
+
+#[test]
+fn projects_keep_fixed_folders_and_separate_coordinator_defaults() -> Result<()> {
+    let mut store = BotStore::default();
+    let remote = store.create_project(
+        "",
+        "production",
+        "/srv/My app/",
+        CoordinatorChoice::default(),
+    )?;
+    let wsl = store.create_project(
+        "Linux",
+        "wsl:Ubuntu",
+        "/srv/My app",
+        CoordinatorChoice::default(),
+    )?;
+    assert_eq!(store.project(&remote).unwrap().name, "My app");
+    assert!(
+        store
+            .create_project(
+                "Duplicate",
+                "production",
+                "/srv//My app/.",
+                CoordinatorChoice::default()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .create_project(
+                "Invalid",
+                "production",
+                "relative/path",
+                CoordinatorChoice::default()
+            )
+            .is_err()
+    );
+    assert!(store.select_project("missing").is_err());
+    store.select_project(&remote)?;
+    store.choose_project_coordinator(
+        &remote,
+        CoordinatorChoice {
+            cli: Some(BotCli::Pi),
+            executable: "/opt/bin/pi".into(),
+            ..Default::default()
+        },
+    )?;
+
+    let remote_room = store.create_conversation_in_project(&remote, "Remote room")?;
+    let wsl_room = store.create_conversation_in_project(&wsl, "Linux room")?;
+    store.create_conversation("Legacy room")?;
+    assert_eq!(store.conversations[0].id, remote_room);
+    assert_eq!(store.conversations[0].coordinator.cli, Some(BotCli::Pi));
+    assert_eq!(store.conversations[1].id, wsl_room);
+    assert_eq!(
+        store.conversations[1].coordinator.profile_id(),
+        "wsl:Ubuntu"
+    );
+    assert_eq!(store.conversations[2].project_id, DEFAULT_PROJECT_ID);
+    assert!(store.conversations[2].working_dir.is_empty());
+
+    store.choose_coordinator(
+        Some(&remote_room),
+        CoordinatorChoice {
+            cli: Some(BotCli::Claude),
+            distribution: Some("Debian".into()),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        store
+            .configure_conversation(&remote_room, String::new(), "/srv/another".into())
+            .is_err()
+    );
+    store.configure_conversation(
+        &remote_room,
+        "Project instructions".into(),
+        "/srv/My app".into(),
+    )?;
+    let restored: BotStore = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+    assert_eq!(restored.active_project_id, remote);
+    assert_eq!(restored.project(&remote).unwrap().profile_id, "production");
+    assert_eq!(
+        restored.project(&remote).unwrap().coordinator.cli,
+        Some(BotCli::Pi)
+    );
+    assert_eq!(restored.conversations[0].project_id, remote);
+    assert_eq!(restored.conversations[0].working_dir, "/srv/My app");
+    assert_eq!(
+        restored.conversations[0].coordinator.cli,
+        Some(BotCli::Claude)
+    );
+    assert!(restored.conversations[0].coordinator.distribution.is_none());
+    assert_eq!(
+        restored.conversations[0].instructions,
+        "Project instructions"
+    );
+    assert_eq!(restored.conversations[1].project_id, wsl);
+    assert_eq!(restored.default_coordinator, CoordinatorChoice::default());
+    Ok(())
+}
+
+#[test]
+fn local_project_validates_its_folder_and_deduplicates_canonical_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("Project Folder");
+    fs::create_dir(&folder)?;
+    let mut store = BotStore::default();
+    let id = store.create_project(
+        "",
+        LOCAL_PROFILE,
+        folder.to_str().unwrap(),
+        CoordinatorChoice::default(),
+    )?;
+    assert_eq!(store.project(&id).unwrap().name, "Project Folder");
+    let duplicate = folder.join(".");
+    assert!(
+        store
+            .create_project(
+                "Duplicate",
+                LOCAL_PROFILE,
+                duplicate.to_str().unwrap(),
+                CoordinatorChoice::default()
+            )
+            .is_err()
+    );
+    #[cfg(windows)]
+    {
+        let lower = config::display_path(&store.project(&id).unwrap().working_dir).to_lowercase();
+        assert!(same_project_directory(
+            LOCAL_PROFILE,
+            &lower,
+            &store.project(&id).unwrap().working_dir
+        ));
+        assert!(
+            store
+                .create_project(
+                    "Duplicate",
+                    LOCAL_PROFILE,
+                    &lower,
+                    CoordinatorChoice::default()
+                )
+                .is_err()
+        );
+    }
+    let missing = temp.path().join("missing");
+    assert!(
+        store
+            .create_project(
+                "Missing",
+                LOCAL_PROFILE,
+                missing.to_str().unwrap(),
+                CoordinatorChoice::default()
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn coordinator_selection_is_per_conversation_and_seeds_new_rooms() -> Result<()> {
     let mut store = BotStore::default();
     let old = store.create_conversation("first")?;

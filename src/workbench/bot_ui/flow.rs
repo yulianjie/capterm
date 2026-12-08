@@ -281,7 +281,7 @@ impl Workbench {
             .bg(p.base)
             .child(self.bot_thread_header(thread, left_hidden, right_docked, width, height, p, cx))
             .when_some(
-                thread.filter(|room| room.direct_bot_id.is_none()),
+                thread.filter(|room| room.direct_bot_id.is_none() && !room.archived),
                 |el, room| el.child(self.bot_progress(room, right_docked, width, height, p, cx)),
             )
             .when_some(self.bot_ui.error.as_ref(), |el, error| {
@@ -351,7 +351,28 @@ impl Workbench {
         let direct = thread
             .and_then(|room| room.direct_bot_id.as_ref())
             .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id));
-        let header = if let Some(bot) = direct {
+        let header = if let Some(room) = thread.filter(|room| room.archived) {
+            let id = room.id.clone();
+            header
+                .child(
+                    heading(room.title.clone())
+                        .id("bot-room-title")
+                        .text_size(ui_text(14.)),
+                )
+                .child(flow_dm_chip(IconName::Archive, "已归档".into(), p).flex_shrink_0())
+                .child(div().flex_1().min_w_0())
+                .child(
+                    button("bot-restore-current", "取消归档", p)
+                        .h(px(27.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .icon(icon(IconName::ArchiveRestore, 14., p.muted))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.set_bot_room_archived(&id, false, window, cx);
+                        })),
+                )
+        } else if let Some(bot) = direct {
             self.bot_dm_header(header, thread, bot, width, right_docked, p, cx)
         } else {
             self.bot_group_header(header, thread, width, right_docked, p, cx)
@@ -362,6 +383,8 @@ impl Workbench {
             let weak = cx.weak_entity();
             let running = thread.runs.iter().any(|run| run.status.is_running())
                 || thread.turns.iter().any(|turn| turn.status.is_running());
+            let archived = thread.archived;
+            let archive_disabled = !archived && !self.can_archive_bot_room(thread);
             icon_tool("bot-thread-options", IconName::Ellipsis, "会话操作", p).dropdown_menu(
                 move |menu, _, _| {
                     let id = id.clone();
@@ -380,9 +403,16 @@ impl Workbench {
                         &weak,
                         move |view, window, cx| view.export_bot_room(&export, window, cx),
                     ))
-                    .item(menu_action("归档", &weak, move |view, _, cx| {
-                        view.archive_bot_room(&archive, cx)
-                    }))
+                    .item(
+                        menu_action(
+                            if archived { "取消归档" } else { "归档" },
+                            &weak,
+                            move |view, window, cx| {
+                                view.set_bot_room_archived(&archive, !archived, window, cx);
+                            },
+                        )
+                        .disabled(archive_disabled),
+                    )
                     .item(menu_action(
                         "折叠全部轮次",
                         &weak,
@@ -630,11 +660,12 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let chosen = thread
-            .map_or(&self.bot_store.default_coordinator, |room| {
-                &room.coordinator
-            })
-            .clone();
+        let chosen = self.selected_coordinator().clone();
+        let project = self.active_bot_project();
+        let label = self.bot_coordinator_label(&chosen, project);
+        let location = self.bot_coordinator_location(&chosen, project);
+        let project = project.map(|project| project.id.clone());
+        let fixed_location = project.is_some();
         let room = thread.map(|r| r.id.clone());
         let weak = cx.weak_entity();
         let distributions = self.wsl_names.clone();
@@ -654,62 +685,94 @@ impl Workbench {
                     .child(self.coordinator_avatar(20., p))
                     .child(heading("主助手").flex_shrink_0())
                     .when(width >= 1200., |button| {
-                        button.child(muted(chosen.label(), p).truncate())
+                        button.child(muted(label.clone(), p).truncate())
                     })
                     .dropdown_caret(true)
             })
             .when(width < 900., |button| {
                 button.child(self.coordinator_avatar(18., p))
             })
-            .tooltip(format!("主助手 · {}", chosen.label()))
-            .accessibility_label("选择主对话的运行环境和 CLI")
-            .disabled(thread.is_some_and(|r| self.main_turns.contains_key(&r.id)))
+            .tooltip(format!("主助手 · {label}"))
+            .accessibility_label(if fixed_location {
+                "选择主助手 CLI"
+            } else {
+                "选择主助手的运行位置和 CLI"
+            })
+            .disabled(thread.is_some_and(|r| r.archived || self.main_turns.contains_key(&r.id)))
             .dropdown_menu(move |menu, window, cx| {
-                let mut menu = coordinator_options(
-                    menu.item(PopupMenuItem::label("本机")),
-                    &weak,
-                    room.as_deref(),
-                    None,
-                    &chosen,
-                );
-                for name in &distributions {
-                    let (view, room, chosen, distro) =
-                        (weak.clone(), room.clone(), chosen.clone(), name.clone());
-                    menu = menu.submenu(format!("WSL · {name}"), window, cx, move |menu, _, _| {
-                        coordinator_options(menu, &view, room.as_deref(), Some(&distro), &chosen)
-                    });
+                let mut menu = if fixed_location {
+                    coordinator_options(
+                        menu.item(PopupMenuItem::label(location.clone())),
+                        &weak,
+                        room.as_deref(),
+                        project.as_deref(),
+                        chosen.distribution.as_deref(),
+                        &chosen,
+                    )
+                } else {
+                    coordinator_options(
+                        menu.item(PopupMenuItem::label("本机")),
+                        &weak,
+                        room.as_deref(),
+                        None,
+                        None,
+                        &chosen,
+                    )
+                };
+                if !fixed_location {
+                    for name in &distributions {
+                        let (view, room, chosen, distro) =
+                            (weak.clone(), room.clone(), chosen.clone(), name.clone());
+                        menu = menu.submenu(
+                            format!("WSL · {name}"),
+                            window,
+                            cx,
+                            move |menu, _, _| {
+                                coordinator_options(
+                                    menu,
+                                    &view,
+                                    room.as_deref(),
+                                    None,
+                                    Some(&distro),
+                                    &chosen,
+                                )
+                            },
+                        );
+                    }
                 }
                 if chosen.cli.is_some() {
                     let room = room.clone();
+                    let project = project.clone();
                     let choice = chosen.clone();
                     menu = menu.separator().item(menu_action(
                         "所选 CLI 的程序路径…",
                         &weak,
                         move |view, window, cx| {
-                            view.coordinator_path_dialog(room.clone(), choice.clone(), window, cx);
+                            view.coordinator_path_dialog(
+                                room.clone(),
+                                project.clone(),
+                                choice.clone(),
+                                window,
+                                cx,
+                            );
                         },
                     ));
                 }
-                if cfg!(windows) {
+                if cfg!(windows) && !fixed_location {
                     menu = menu.separator().item(menu_action(
                         "刷新 WSL 发行版",
                         &weak,
                         |view, window, cx| view.refresh_wsl_distributions(true, window, cx),
                     ));
                 }
-                menu.separator().item(menu_action(
-                    "主助手头像…",
-                    &weak,
-                    |view, window, cx| {
-                        view.open_coordinator_avatar(window, cx);
-                    },
-                ))
+                menu
             })
     }
 
     fn coordinator_path_dialog(
         &mut self,
         room: Option<String>,
+        project: Option<String>,
         choice: CoordinatorChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -720,11 +783,13 @@ impl Workbench {
                 .placeholder("留空使用环境中的 PATH")
         });
         let p = Palette::new(self.settings.light);
+        let label = self.bot_coordinator_label(&choice, self.active_bot_project());
         let view = cx.weak_entity();
         let error = Rc::new(RefCell::new(None::<String>));
         window.open_dialog(cx, move |dialog, window, _| {
-            let (room, choice, path_value, weak, error_text) = (
+            let (room, project, choice, path_value, weak, error_text) = (
                 room.clone(),
+                project.clone(),
                 choice.clone(),
                 path.clone(),
                 view.clone(),
@@ -735,7 +800,7 @@ impl Workbench {
                     col()
                         .p(px(14.))
                         .gap(px(6.))
-                        .child(muted(choice.label(), p))
+                        .child(muted(label.clone(), p))
                         .child(input(&path, "所选 CLI 在该环境中的绝对路径", p))
                         .children(
                             error
@@ -750,7 +815,12 @@ impl Workbench {
                         choice.executable = path_value.read(cx).value().trim().to_owned();
                         let _ = weak.update(cx, |view, cx| {
                             let result = view.change_bot_store(
-                                |store| store.choose_coordinator(room.as_deref(), choice),
+                                |store| match (&room, &project) {
+                                    (None, Some(project)) => {
+                                        store.choose_project_coordinator(project, choice)
+                                    }
+                                    _ => store.choose_coordinator(room.as_deref(), choice),
+                                },
                                 cx,
                             );
                             match result {

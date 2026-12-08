@@ -23,12 +23,12 @@ pub(super) struct Catalog {
     pub source: String,
 }
 
-enum Target {
+pub(super) enum Target {
     Local,
     Wsl(String),
     Ssh(Arc<Connection>),
 }
-type TargetResult = std::result::Result<Target, String>;
+pub(super) type TargetResult = std::result::Result<Target, String>;
 type Waiter = oneshot::Sender<TargetResult>;
 
 #[derive(PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl DiscoveryState {
 }
 
 impl Workbench {
-    fn target_for_lookup(
+    pub(super) fn target_for_lookup(
         &mut self,
         profile: &str,
         window: &mut Window,
@@ -300,13 +300,17 @@ impl Workbench {
             window,
             cx,
             move |target| async move {
-                let cli = match cli {
-                    Some(cli) => cli,
-                    None => {
-                        let distribution = match &target {
-                            Target::Local => None,
-                            Target::Wsl(distro) => Some(distro.clone()),
-                            Target::Ssh(_) => return Err(anyhow!("自动选择 CLI 不支持远程主机")),
+                let cli = match (cli, &target) {
+                    (Some(cli), _) => cli,
+                    (None, Target::Ssh(connection)) => {
+                        local_agent::resolve_remote_coordinator_cli(connection, &executable, &cwd)
+                            .await?
+                    }
+                    (None, target) => {
+                        let distribution = if let Target::Wsl(distro) = target {
+                            Some(distro.clone())
+                        } else {
+                            None
                         };
                         local_agent::resolve_coordinator_cli(&CoordinatorChoice {
                             cli: None,

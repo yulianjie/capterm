@@ -19,7 +19,7 @@ const names = [
   'layers', 'split', 'forward', 'clipboard-list', 'file-diff', 'rocket', 'book-open-text', 'rotate-ccw',
   'square-pen', 'zoom-in', 'zoom-out', 'scan', 'locate-fixed', 'sliders-horizontal', 'paperclip', 'ban',
   'plug', 'external-link', 'check-check', 'list', 'database', 'package', 'shield-alert', 'square-arrow-out-up-right',
-  'text-quote', 'sparkle', 'clock-3'
+  'text-quote', 'sparkle', 'clock-3', 'archive', 'archive-restore'
 ];
 
 function findAssets() {

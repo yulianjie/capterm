@@ -253,34 +253,6 @@ pub(super) fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).size(px(size)).text_color(color)
 }
 
-pub(in crate::workbench) fn bot_brand_mark(sz: f32, p: Palette) -> Div {
-    div().size(px(sz)).flex_shrink_0().child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let unit = bounds.size.width / 22.;
-                let at = |x: f32, y: f32| bounds.origin + point(unit * x, unit * y);
-                let circle = |x: f32, y: f32, r: f32| {
-                    Bounds::new(at(x - r, y - r), size(unit * (2. * r), unit * (2. * r)))
-                };
-                let mut route = PathBuilder::stroke(unit * 1.8);
-                route.move_to(at(7.1, 14.5));
-                route.line_to(at(14.2, 8.1));
-                if let Ok(line) = route.build() {
-                    window.paint_path(line, p.route);
-                }
-                window.paint_quad(
-                    outline(circle(5., 16., 3.5), p.route, BorderStyle::Solid)
-                        .border_widths(unit * 1.8)
-                        .corner_radii(unit * 3.5),
-                );
-                window.paint_quad(fill(circle(16.4, 6.2, 3.4), p.route).corner_radii(unit * 3.4));
-            },
-        )
-        .size_full(),
-    )
-}
-
 pub(super) fn profile_icon(custom: SessionIcon, protocol: Protocol) -> IconName {
     match custom {
         SessionIcon::Default => match protocol {

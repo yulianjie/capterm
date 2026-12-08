@@ -1,5 +1,5 @@
 // 用无头 Chrome / Edge 把原型的各个场景导出为 PNG 画板（2 倍分辨率）。
-// 用法：node design/tools/export.mjs [场景名…]，例如 `bot` 只导出 Bot 画板（12–19）。
+// 用法：node design/tools/export.mjs [场景名…]，例如 `bot` 只导出 Bot 画板。
 // 不带参数时导出全部画板到 design/exports/。画板默认取 prototype/index.html，page 字段可指定其他原型页。
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
@@ -31,12 +31,15 @@ export const boards = [
   { file: '16-bot-compact-light', page: 'bot.html', query: 'scene=group&theme=light', size: [1024, 720] },
   { file: '17-bot-narrow-dark', page: 'bot.html', query: 'scene=group&theme=dark&right=overlay', size: [820, 640] },
   { file: '18-bot-minimal-light', page: 'bot.html', query: 'scene=group&theme=light', size: [560, 760] },
-  { file: '19-bot-new-dark', page: 'bot.html', query: 'scene=new&theme=dark' },
+  { file: '19-bot-new-dark', page: 'bot.html', query: 'scene=new&theme=dark&project=shop-api' },
   { file: '20-bot-conversation-settings-light', page: 'bot.html', query: 'scene=group&theme=light&dialog=settings', size: [1024, 720] },
   { file: '21-bot-new-assistant-light', page: 'bot.html', query: 'scene=group&theme=light&dialog=new-assistant', size: [1200, 800] },
   { file: '22-bot-edit-assistant-dark', page: 'bot.html', query: 'scene=dm&theme=dark&dialog=edit-assistant', size: [560, 720] },
-  { file: '23-bot-coordinator-avatar-light', page: 'bot.html', query: 'scene=group&theme=light&dialog=coordinator-avatar', size: [1024, 720] },
-  { file: '24-startup-mode-dark', page: 'startup.html', query: 'theme=dark', size: [1024, 640] }
+  { file: '23-bot-history-light', page: 'bot.html', query: 'scene=group&theme=light&position=history', size: [1024, 720] },
+  { file: '24-startup-mode-dark', page: 'startup.html', query: 'theme=dark', size: [1024, 640] },
+  { file: '25-bot-project-dark', page: 'bot.html', query: 'scene=group&theme=dark&dialog=project&environment=ssh', size: [1024, 720] },
+  { file: '26-bot-archive-light', page: 'bot.html', query: 'scene=done&theme=light&archive=1&projects=expanded', size: [1024, 720] },
+  { file: '27-bot-project-folders-light', page: 'bot.html', query: 'scene=done&theme=light&projects=expanded', size: [1280, 820] }
 ];
 
 const candidates = [
@@ -59,7 +62,7 @@ for (const b of boards.filter((x) => !only.length || only.some((o) => x.file.inc
   const [w, h] = b.size || [1440, 900];
   const out = join(outDir, `${b.file}.png`);
   execFileSync(browser, [
-    '--headless=new', '--disable-gpu', '--hide-scrollbars',
+    '--headless=new', '--disable-gpu', ...(b.page === 'bot.html' ? [] : ['--hide-scrollbars']),
     '--force-device-scale-factor=2', `--window-size=${w},${h}`,
     '--virtual-time-budget=4000', `--screenshot=${out}`,
     `${pageUrl(b.page || 'index.html')}?${b.query}&static=1`

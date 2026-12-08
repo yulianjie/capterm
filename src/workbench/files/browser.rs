@@ -117,6 +117,17 @@ fn resolve_file_address(directory: &str, home: &str, value: &str) -> Option<Stri
     }
 }
 
+fn relative_sftp_path<'a>(directory: &str, path: &'a str) -> Option<&'a str> {
+    if !directory.starts_with('/') {
+        return None;
+    }
+    let relative = path
+        .strip_prefix(directory.trim_end_matches('/'))?
+        .strip_prefix('/')?
+        .trim_start_matches('/');
+    (!relative.is_empty()).then_some(relative)
+}
+
 pub(super) fn file_icon(entry: &RemoteEntry) -> IconName {
     let name = entry.name.to_ascii_lowercase();
     if name.starts_with(".env") {
@@ -1069,6 +1080,12 @@ impl Workbench {
         });
         let view = cx.weak_entity();
         let entry = entry.clone();
+        // The loaded directory matches the visible rows even while the address is being edited.
+        let relative_path = if entry.is_dir && !local {
+            relative_sftp_path(&files.directory, &entry.path).map(str::to_owned)
+        } else {
+            None
+        };
         file_row
             .context_menu(move |menu, _, _| {
                 let open = entry.clone();
@@ -1161,6 +1178,11 @@ impl Workbench {
                     .item(menu_action("复制路径", &view, move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                     }))
+                    .when_some(relative_path.clone(), |menu, path| {
+                        menu.item(menu_action("复制相对路径", &view, move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                        }))
+                    })
                     .item(menu_action(
                         "在终端中 cd 到此处",
                         &view,
@@ -2013,7 +2035,10 @@ fn file_message(text: impl Into<SharedString>, color: Hsla) -> Div {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{FilePane, RemoteEntry, SharedString, VisibleFileRows, resolve_file_address};
+    use super::{
+        FilePane, RemoteEntry, SharedString, VisibleFileRows, relative_sftp_path,
+        resolve_file_address,
+    };
 
     #[test]
     fn resolves_addresses_relative_to_the_sftp_directory_or_home() {
@@ -2031,6 +2056,25 @@ mod tests {
         );
         assert_eq!(resolve(""), None);
         assert_eq!(resolve("bad\0path"), None);
+    }
+
+    #[test]
+    fn copies_folder_paths_relative_to_the_loaded_sftp_directory() {
+        assert_eq!(
+            relative_sftp_path("/srv/api", "/srv/api/logs"),
+            Some("logs")
+        );
+        assert_eq!(
+            relative_sftp_path("/srv/api///", "/srv/api/logs/历史 归档 "),
+            Some("logs/历史 归档 ")
+        );
+        assert_eq!(
+            relative_sftp_path("/", "/站点/历史 归档"),
+            Some("站点/历史 归档")
+        );
+        assert_eq!(relative_sftp_path("/srv/api", "/srv/api2/logs"), None);
+        assert_eq!(relative_sftp_path("/srv/api", "/srv/api"), None);
+        assert_eq!(relative_sftp_path("/", "logs"), None);
     }
 
     #[test]

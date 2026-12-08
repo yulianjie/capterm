@@ -999,6 +999,30 @@
     m.style.left = Math.min(r.left, window.innerWidth - m.offsetWidth - 8) + 'px';
   }
   function closeMenu() { const m = $('#menu'); if (m) m.remove(); }
+  function showFolderPathMenu(folder, root) {
+    const relative = folder.dataset.path;
+    const absolute = root.replace(/\/+$/, '') + '/' + relative;
+    const copyPaths = new Map([
+      ['copy-path', absolute],
+      ['copy-relative-path', relative]
+    ]);
+    showMenu(folder, [
+      { icon: 'copy', label: '复制路径', id: 'copy-path' },
+      { icon: 'copy', label: '复制相对路径', id: 'copy-relative-path' }
+    ]);
+    const menu = $('#menu');
+    menu.addEventListener('click', async (event) => {
+      const item = event.target.closest('button[data-menu]');
+      const path = item && copyPaths.get(item.dataset.menu);
+      if (!path) return;
+      try {
+        await navigator.clipboard.writeText(path);
+        menu.remove();
+      } catch (_) {
+        item.title = '无法写入剪贴板';
+      }
+    });
+  }
   function toggleTheme() { S.theme = S.theme === 'dark' ? 'light' : 'dark'; renderTheme(); renderMonitor(); if (S.dialog === 'settings') renderLayer(); }
   function setPane(which, on) {
     S[which === 'left' ? 'leftOff' : 'rightOff'] = !on;
@@ -1055,6 +1079,14 @@
       $$(el.matches('.opt-card') ? '.opt-card' : '.theme-card', el.parentElement).forEach((c) => { c.setAttribute('aria-checked', c === el); const r = $('.radio', c); if (r) r.setAttribute('aria-checked', c === el); });
       if (el.matches('.theme-card')) { const idx = $$('.theme-card', el.parentElement).indexOf(el); if (idx < 2) { S.theme = idx === 0 ? 'dark' : 'light'; renderTheme(); renderMonitor(); } }
     }
+  });
+
+  document.addEventListener('contextmenu', (e) => {
+    const folder = e.target.closest('#file-list .frow[data-dir="1"]');
+    const session = activeSession();
+    if (!folder || !session || !D.files[session.id]) return;
+    e.preventDefault();
+    showFolderPathMenu(folder, D.files[session.id].root);
   });
 
   document.addEventListener('dblclick', (e) => {

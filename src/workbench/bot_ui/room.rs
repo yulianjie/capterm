@@ -12,11 +12,12 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        let project_id = self.bot_store.active_project_id.clone();
         let id = self
             .bot_store
             .conversations
             .iter()
-            .find(|r| r.direct_bot_id.as_deref() == Some(bot_id))
+            .find(|r| r.project_id == project_id && r.direct_bot_id.as_deref() == Some(bot_id))
             .map(|r| r.id.clone());
         let result = if let Some(id) = id {
             Ok(id)
@@ -30,7 +31,7 @@ impl Workbench {
                         .context("助手已不存在")?
                         .name
                         .clone();
-                    let id = s.create_conversation(&name)?;
+                    let id = s.create_conversation_in_project(&project_id, &name)?;
                     let r = s.conversations.last_mut().context("创建私聊失败")?;
                     r.direct_bot_id = Some(bot_id.into());
                     r.members = vec![bot_id.into()];
@@ -80,8 +81,8 @@ impl Workbench {
                     .find(|r| r.id == id)
                     .context("会话已不存在")?;
                 ensure!(r.direct_bot_id.is_none(), "请先打开协作会话");
+                ensure!(!r.archived, "请先取消归档。");
                 if !r.members.iter().any(|b| b == bot) {
-                    ensure!(r.members.len() < 8, "每个会话最多 8 位助手");
                     r.members.push(bot.into());
                 }
                 Ok(())
@@ -91,8 +92,41 @@ impl Workbench {
             self.show_bot_ui_error(e, cx);
         }
     }
-    pub(in crate::workbench) fn archive_bot_room(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.edit_bot_room(id, |r| r.archived = !r.archived, cx);
+    pub(super) fn can_archive_bot_room(&self, room: &BotConversation) -> bool {
+        !self.main_turns.contains_key(&room.id) && !room_has_pending_work(room)
+    }
+
+    pub(super) fn set_bot_room_archived(
+        &mut self,
+        id: &str,
+        archived: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let main_turn_running = self.main_turns.contains_key(id);
+        let result = self.change_bot_store(
+            |store| {
+                let room = store
+                    .conversations
+                    .iter_mut()
+                    .find(|room| room.id == id)
+                    .context("会话已不存在")?;
+                ensure!(
+                    !archived || (!main_turn_running && !room_has_pending_work(room)),
+                    "会话仍在执行或等待处理。请先结束本轮。"
+                );
+                room.archived = archived;
+                Ok(())
+            },
+            cx,
+        );
+        if let Err(error) = result {
+            self.show_bot_ui_error(error, cx);
+            return;
+        }
+        if !archived {
+            self.select_bot_thread(id.to_owned(), window, cx);
+        }
     }
     pub(in crate::workbench) fn rename_bot_room(
         &mut self,
@@ -212,11 +246,26 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
+        self.next_bot_question_in(None, w, c);
+    }
+
+    pub(super) fn next_project_bot_question(&mut self, w: &mut Window, c: &mut Context<Self>) {
+        let project = self.bot_store.active_project_id.clone();
+        self.next_bot_question_in(Some(&project), w, c);
+    }
+
+    fn next_bot_question_in(
+        &mut self,
+        project: Option<&str>,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
         self.set_bot_mode(true, w, c);
         let items: Vec<_> = self
             .bot_store
             .conversations
             .iter()
+            .filter(|r| !r.archived && project.is_none_or(|id| r.project_id == id))
             .flat_map(|r| {
                 r.tasks
                     .iter()
@@ -234,4 +283,13 @@ impl Workbench {
             self.jump_bot_task(room, id, w, c);
         }
     }
+}
+
+fn room_has_pending_work(room: &BotConversation) -> bool {
+    room.turns.iter().any(|turn| turn.status.is_running())
+        || room.runs.iter().any(|run| run.status.is_running())
+        || room
+            .tasks
+            .iter()
+            .any(|task| task.status.is_active() || task.status == TaskStatus::WaitingUser)
 }

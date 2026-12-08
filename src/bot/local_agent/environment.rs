@@ -1,19 +1,43 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use super::*;
-use crate::ssh::TaskExit;
+use crate::ssh::{Connection, TaskExit};
+
+pub(super) enum ConfigPath {
+    Native(PathBuf),
+    Remote(String),
+}
+
+impl ConfigPath {
+    pub(super) fn join(&self, name: &str) -> Self {
+        match self {
+            Self::Native(path) => Self::Native(path.join(name)),
+            Self::Remote(path) => Self::Remote(format!("{}/{name}", path.trim_end_matches('/'))),
+        }
+    }
+}
 
 pub(super) struct ConfigEnvironment<'a> {
     pub guest: Option<&'a wsl::Scratch>,
+    pub remote: Option<&'a Connection>,
+    pub remote_workspace: Option<String>,
     pub workspace: &'a Path,
 }
 
 impl ConfigEnvironment<'_> {
+    pub(super) async fn login_query(&self, script: &str, limit: usize) -> Result<Vec<u8>> {
+        if let Some(remote) = self.remote {
+            return super::remote::query(remote, script, limit).await;
+        }
+        let guest = self.guest.context("找不到 Linux 运行环境")?;
+        wsl::query(&guest.distro, script, limit).await
+    }
+
     /// Read only the requested setting from the selected login environment.
     pub(super) async fn var(&self, name: &str) -> Result<Option<OsString>> {
-        let Some(guest) = self.guest else {
+        if self.guest.is_none() && self.remote.is_none() {
             return Ok(std::env::var_os(name));
-        };
+        }
         ensure!(
             !name.is_empty()
                 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -22,26 +46,60 @@ impl ConfigEnvironment<'_> {
         );
         let script =
             format!("if test \"${{{name}+x}}\" = x; then printf '1%s' \"${{{name}}}\"; fi");
-        let bytes = wsl::query(&guest.distro, &script, 1024 * 1024 + 1).await?;
+        let bytes = self.login_query(&script, 1024 * 1024 + 1).await?;
         Ok(bytes
             .strip_prefix(b"1")
             .map(|value| std::str::from_utf8(value).map(OsString::from))
             .transpose()?)
     }
 
-    pub(super) async fn home(&self) -> Result<PathBuf> {
-        if self.guest.is_none() {
-            return dirs::home_dir().context("找不到本机用户目录");
+    pub(super) async fn home(&self) -> Result<ConfigPath> {
+        if self.guest.is_none() && self.remote.is_none() {
+            return dirs::home_dir()
+                .map(ConfigPath::Native)
+                .context("找不到本机用户目录");
         }
-        self.access(self.var("HOME").await?.context("WSL 没有 HOME")?)
+        self.access(self.var("HOME").await?.context("所选运行环境没有 HOME")?)
     }
 
-    pub(super) fn access(&self, path: OsString) -> Result<PathBuf> {
+    pub(super) fn access(&self, path: OsString) -> Result<ConfigPath> {
+        if self.remote.is_some() {
+            let path = path
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("SSH 路径不是 UTF-8"))?;
+            ensure!(
+                path.starts_with('/') && !path.contains('\0'),
+                "SSH 配置路径无效"
+            );
+            return Ok(ConfigPath::Remote(path));
+        }
         match self.guest {
             Some(guest) => {
                 wsl::host_path(&guest.distro, path.to_str().context("WSL 路径不是 UTF-8")?)
+                    .map(ConfigPath::Native)
             }
-            None => Ok(path.into()),
+            None => Ok(ConfigPath::Native(path.into())),
+        }
+    }
+
+    pub(super) async fn read_config(
+        &self,
+        path: &ConfigPath,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        match path {
+            ConfigPath::Remote(path) => {
+                let remote = self.remote.context("找不到 SSH 运行环境")?;
+                super::remote::read_config(remote, path, limit).await
+            }
+            ConfigPath::Native(path) => {
+                let file = match fs::File::open(path).await {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error).context("无法打开 CLI 配置"),
+                };
+                read_limited(file, limit).await.map(Some)
+            }
         }
     }
 }
@@ -96,7 +154,7 @@ pub(super) async fn wsl_engine(
     )
 }
 
-fn guest_bin_path(executable: &str) -> String {
+pub(super) fn guest_bin_path(executable: &str) -> String {
     match executable.rsplit_once('/') {
         Some((dir, _)) if !dir.contains(':') => format!(
             "PATH={}:\"$PATH\"; export PATH; ",

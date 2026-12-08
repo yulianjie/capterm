@@ -238,7 +238,7 @@ impl Workbench {
     ) -> Div {
         let running = task.status == TaskStatus::Running;
         let waiting = task.status == TaskStatus::WaitingUser;
-        let live = running || waiting;
+        let live = !room.archived && (running || waiting);
         let show_all = self
             .bot_ui
             .flow
@@ -510,6 +510,7 @@ impl Workbench {
         let terminal_room = room.id.clone();
         let terminal_task = task.id.clone();
         let system = question.system;
+        let archived = room.archived;
         let id = format!("ask-{}", task.id);
         let recent = run.and_then(|run| run.activity.last());
         let context = question
@@ -677,8 +678,10 @@ impl Workbench {
                         }),
                 )
             })
-            .child(self.bot_flow_question_options(room, task, question, p, cx))
-            .when_some(field, |card, field| {
+            .when(!archived, |card| {
+                card.child(self.bot_flow_question_options(room, task, question, p, cx))
+            })
+            .when_some(field.filter(|_| !archived), |card, field| {
                 let empty = field.read(cx).value().trim().is_empty();
                 card.child(
                     row()
@@ -718,7 +721,7 @@ impl Workbench {
                     .child(
                         flow_link(
                             format!("{id}-terminal"),
-                            if system {
+                            if system || archived {
                                 "在终端中打开目录"
                             } else {
                                 self.bot_takeover_label(task)
@@ -728,7 +731,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
-                                let result = if system {
+                                let result = if system || archived {
                                     view.open_bot_task_directory(
                                         &terminal_room,
                                         &terminal_task,
@@ -749,7 +752,7 @@ impl Workbench {
                             },
                         )),
                     )
-                    .when(!minimal || system, |footer| {
+                    .when(!minimal || system || archived, |footer| {
                         footer.child(
                             flow_link(
                                 format!("{id}-logs"),
@@ -768,7 +771,9 @@ impl Workbench {
                     })
                     .child(div().flex_1())
                     .when(
-                        !system && run.is_some_and(|run| run.native_session_id().is_some()),
+                        !archived
+                            && !system
+                            && run.is_some_and(|run| run.native_session_id().is_some()),
                         |footer| {
                             footer.child(muted(
                                 format!("回答后 #{} 在同一原生会话中继续", task.seq),

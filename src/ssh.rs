@@ -2640,6 +2640,37 @@ mod tests {
             .await
             .expect_err("fixture rejected exec");
         assert!(error.to_string().contains("rejected the bot command"));
+
+        // Exercise the coordinator over the same authenticated connection and
+        // configured jump route, without starting a real provider account.
+        use crate::bot::{BotCli, CoordinatorChoice, local_agent};
+        let choice = CoordinatorChoice {
+            cli: Some(BotCli::Pi),
+            executable: "/fixture/capterm-coordinator-pi".into(),
+            ..Default::default()
+        };
+        let (_cancel, cancellation) = oneshot::channel();
+        let (engine, decision) = local_agent::coordinate(
+            &choice,
+            Some(connection),
+            "Inspect the project fixture",
+            "Always use project context",
+            "/fixture/Selected Folder",
+            None,
+            &[],
+            "Earlier chat in this folder",
+            false,
+            cancellation,
+        )
+        .await?;
+        assert_eq!(engine.cli, BotCli::Pi);
+        assert!(engine.label().starts_with("SSH"));
+        assert_eq!(
+            decision,
+            local_agent::CoordinatorDecision::Reply {
+                text: "I see the SSH project".into()
+            }
+        );
         Ok(())
     }
 
@@ -2972,6 +3003,53 @@ mod tests {
                     let message = probe.unwrap_or(b"relay-timeout");
                     let _ = handle.data(channel, message.to_vec()).await;
                     let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            let script = std::str::from_utf8(command)?;
+            if script.contains("/fixture/capterm-coordinator-pi") {
+                ensure!(
+                    has_team
+                        && script.contains("/fixture/Selected Folder")
+                        && script.contains("--version")
+                );
+                session.data(channel, b"0.54.0\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            if script.contains("/tmp/capterm-") && script.contains("launch.sh") {
+                ensure!(has_team && script.contains("mkdir -m 700") && script.contains("rm -rf"));
+                ensure!(!script.contains("Inspect the project fixture"));
+                let mut stream = stream
+                    .context("missing SSH coordinator channel")?
+                    .into_stream();
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    let mut input = String::new();
+                    let valid = stream.read_to_string(&mut input).await.is_ok()
+                        && input.contains("CDPATH= cd '/fixture/Selected Folder'")
+                        && input.contains("'/fixture/capterm-coordinator-pi'")
+                        && input.contains("'--no-tools'")
+                        && input.contains("Inspect the project fixture")
+                        && input.contains("Always use project context")
+                        && input.contains("Earlier chat in this folder");
+                    if valid {
+                        let reply = serde_json::json!({
+                            "action": "reply", "text": "I see the SSH project"
+                        });
+                        let event = serde_json::json!({
+                            "type": "message_end", "message": {"role": "assistant", "content": [{"type":"text","text":reply.to_string()}]}
+                        });
+                        let output = format!("{event}\n{{\"type\":\"agent_end\"}}\n");
+                        let _ = handle.data(channel, output.into_bytes()).await;
+                    }
+                    let _ = handle
+                        .exit_status_request(channel, if valid { 0 } else { 3 })
+                        .await;
                     let _ = handle.eof(channel).await;
                     let _ = handle.close(channel).await;
                 });

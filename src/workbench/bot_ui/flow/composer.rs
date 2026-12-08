@@ -15,6 +15,18 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        if thread.is_some_and(|room| room.archived) {
+            return row()
+                .h(px(44.))
+                .flex_shrink_0()
+                .justify_center()
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(p.line)
+                .bg(p.base)
+                .child(icon(IconName::Archive, 14., p.muted))
+                .child(muted("恢复会话后可继续发送消息", p).text_size(ui_text(12.)));
+        }
         let input = self.bot_ui.composer.read(cx);
         let value = input.value();
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
@@ -576,7 +588,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = keystroke.key.as_str();
-        if keystroke.modifiers.modified()
+        if self
+            .active_bot_conversation()
+            .is_some_and(|room| room.archived)
+            || keystroke.modifiers.modified()
             || !matches!(key, "up" | "down" | "enter" | "tab" | "escape")
         {
             return false;

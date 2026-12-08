@@ -82,7 +82,8 @@ impl Workbench {
             format!("{} 开始 · {label} {duration}", panel_timestamp(started))
         };
         let (retry_room, retry_task) = (room.id.clone(), task.id.clone());
-        let stop = matches!(task.status, TaskStatus::WaitingUser | TaskStatus::Running);
+        let stop =
+            !room.archived && matches!(task.status, TaskStatus::WaitingUser | TaskStatus::Running);
         let (stop_room, stop_task, stop_run) =
             (room.id.clone(), task.id.clone(), task.run_id.clone());
         let run_id = run.and_then(|run| run.native_session_id());
@@ -140,10 +141,13 @@ impl Workbench {
                         )
                     })
                     .when(
-                        matches!(
-                            task.status,
-                            TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
-                        ),
+                        !room.archived
+                            && matches!(
+                                task.status,
+                                TaskStatus::Failed
+                                    | TaskStatus::Cancelled
+                                    | TaskStatus::Interrupted
+                            ),
                         |el| {
                             el.child(
                                 panel_icon(

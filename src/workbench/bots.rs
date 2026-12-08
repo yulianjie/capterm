@@ -273,7 +273,11 @@ impl Workbench {
     }
 
     pub(super) fn new_bot_conversation(&mut self, cx: &mut Context<Self>) -> Result<String> {
-        self.change_bot_store(|store| store.create_conversation("新会话"), cx)
+        let project = self.bot_store.active_project_id.clone();
+        self.change_bot_store(
+            |store| store.create_conversation_in_project(&project, "新会话"),
+            cx,
+        )
     }
 
     pub(super) fn delete_bot_conversation(
