@@ -473,6 +473,10 @@ async fn infer(
     if let Some(model) = model {
         cli.validate_model(model)?;
     }
+    ensure!(
+        !choice.bypass_permissions || cli.supports_coordinator_bypass(),
+        "所选主助手 CLI 不支持 Bypass。"
+    );
     if cli == BotCli::Dsh && model.is_some() {
         let mut command = match launch.as_ref() {
             None => Command::new(if choice.executable.is_empty() {
@@ -544,6 +548,7 @@ async fn infer(
             prompt,
             schema,
             model,
+            choice.bypass_permissions,
         )
         .await?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -616,6 +621,7 @@ async fn configure_command(
     prompt: &str,
     schema: &str,
     model: Option<&str>,
+    bypass: bool,
 ) -> Result<(Option<PathBuf>, bool)> {
     let workspace = environment.workspace;
     match cli {
@@ -626,18 +632,22 @@ async fn configure_command(
             } else {
                 "response.json"
             });
+            if bypass {
+                command.args(cli.bypass_args());
+            }
             command.args([
                 "exec",
                 "--skip-git-repo-check",
                 "--ephemeral",
                 "--ignore-user-config",
                 "--ignore-rules",
-                "--sandbox",
-                "read-only",
+            ]);
+            if !bypass {
+                command.args(["--sandbox", "read-only", "-c", "approval_policy=\"never\""]);
+            }
+            command.args([
                 "--color",
                 "never",
-                "-c",
-                "approval_policy=\"never\"",
                 "-c",
                 "web_search=\"disabled\"",
                 "-c",
@@ -682,7 +692,7 @@ async fn configure_command(
         }
         BotCli::Claude => {
             command
-                .args(cli.invocation("", None, model, vec![])?.args)
+                .args(cli.invocation("", None, model, bypass, vec![])?.args)
                 .args([
                     "--safe-mode",
                     "--no-chrome",
@@ -694,14 +704,14 @@ async fn configure_command(
             Ok((None, false))
         }
         BotCli::OpenCode => {
-            command.args(cli.invocation("", None, model, vec![])?.args);
+            command.args(cli.invocation("", None, model, bypass, vec![])?.args);
             let version = opencode_version.context("找不到 OpenCode CLI 版本")?;
             opencode_config::apply(version, command, workspace, environment, prompt, model).await?;
             Ok((None, false))
         }
         BotCli::Pi => {
             command
-                .args(cli.invocation("", None, model, vec![])?.args)
+                .args(cli.invocation("", None, model, bypass, vec![])?.args)
                 .args([
                     "--no-session",
                     "--no-tools",
@@ -739,7 +749,7 @@ async fn configure_command(
                 {"id":"skill-filesystem", "disabled":true},
                 {"id":"agent-preset-registry", "disabled":true}
             ]);
-            let invocation = cli.invocation("", None, model, vec![])?;
+            let invocation = cli.invocation("", None, model, bypass, vec![])?;
             if let Some(model_patch) = invocation.dsh_model_patch {
                 let model_patch: Vec<serde_json::Value> = serde_json::from_str(&model_patch)?;
                 patch.as_array_mut().unwrap().extend(model_patch);
@@ -749,7 +759,14 @@ async fn configure_command(
             command
                 .env("DSH_HOME", profile_directory)
                 .env("DSH_TOOLS_MODE", "native")
-                .env("DSH_PERMISSION_MODE", "read-only")
+                .env(
+                    "DSH_PERMISSION_MODE",
+                    if bypass {
+                        "danger-full-access"
+                    } else {
+                        "read-only"
+                    },
+                )
                 .env("DSH_TELEMETRY_DISABLED", "1")
                 .arg("--patch")
                 .arg(patch_path)
@@ -900,6 +917,7 @@ mod tests {
             cli: Some(cli),
             distribution: distribution.clone(),
             executable: env::var("CAPTERM_TEST_MAIN_EXE").unwrap_or_default(),
+            bypass_permissions: false,
         };
         let (_keep, cancel) = oneshot::channel();
         let (engine, result) = coordinate(

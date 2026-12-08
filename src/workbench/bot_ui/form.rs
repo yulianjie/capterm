@@ -16,6 +16,7 @@ struct BotForm {
     hosts: RefCell<Vec<BotHostOption>>,
     host: Cell<usize>,
     cli: Cell<BotCli>,
+    bypass_permissions: Cell<bool>,
     name: Entity<InputState>,
     role: Entity<InputState>,
     color: RefCell<String>,
@@ -200,6 +201,7 @@ impl Workbench {
             hosts: RefCell::new(hosts),
             host: Cell::new(host),
             cli: Cell::new(definition.map_or(BotCli::Codex, |bot| bot.cli)),
+            bypass_permissions: Cell::new(definition.is_some_and(|bot| bot.bypass_permissions)),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("例如 部署助手")
@@ -249,6 +251,8 @@ impl Workbench {
             let host_menu = form.clone();
             let host_view = view.clone();
             let cli_menu = form.clone();
+            let permission_form = form.clone();
+            let bypass = form.bypass_permissions.get();
             let browse_form = form.clone();
             let browse_view = view.clone();
             let model_form = form.clone();
@@ -416,7 +420,9 @@ impl Workbench {
                                             PopupMenuItem::new(option.label())
                                                 .checked(cli == option)
                                                 .on_click(move |_, window, _| {
-                                                    form.cli.set(option);
+                                                    if form.cli.replace(option) != option {
+                                                        form.bypass_permissions.set(false);
+                                                    }
                                                     form.error.replace(None);
                                                     window.refresh();
                                                 }),
@@ -425,6 +431,40 @@ impl Workbench {
                                     menu
                                 }),
                         ))
+                        .child(form_field(
+                                "执行权限",
+                                p,
+                                button(
+                                    "bot-form-permissions",
+                                    if bypass { "Bypass" } else { "CLI 默认" },
+                                    p,
+                                )
+                                .w_full()
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (value, label) in [(false, "CLI 默认"), (true, "Bypass")] {
+                                        let form = permission_form.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(label).checked(value == bypass).on_click(
+                                                move |_, window, _| {
+                                                    form.bypass_permissions.set(value);
+                                                    form.error.replace(None);
+                                                    window.refresh();
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ))
+                        .when(bypass, |el| {
+                                el.child(muted(match cli {
+                                    BotCli::OpenCode => "自动批准可批准的操作，保留 CLI 的拒绝规则。",
+                                    BotCli::Pi => "Pi 扩展可读取 CAPTERM_BOT_BYPASS_PERMISSIONS=1。Pi 核心没有 Bypass 开关。",
+                                    BotCli::Custom => "启动器通过 CAPTERM_BOT_BYPASS_PERMISSIONS=1 读取此设置。",
+                                    _ => "任务按所选 CLI 的 Bypass 权限运行。",
+                                }, p))
+                        })
                         .child(form_field(
                             if cli == BotCli::Custom {
                                 "CLI 可执行文件"
@@ -563,6 +603,7 @@ impl Workbench {
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
                     cli: submit_form.cli.get(),
+                    bypass_permissions: submit_form.bypass_permissions.get(),
                     description: submit_form.description.read(cx).value().trim().to_owned(),
                     executable: submit_form.executable.read(cx).value().to_string(),
                     default_model: submit_form.default_model.read(cx).value().trim().to_owned(),

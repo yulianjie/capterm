@@ -740,6 +740,20 @@ impl Workbench {
                         );
                     }
                 }
+                if chosen.cli.is_some_and(BotCli::supports_coordinator_bypass) {
+                    let mut choice = chosen.clone();
+                    choice.bypass_permissions = !choice.bypass_permissions;
+                    menu = menu.separator().item(
+                        coordinator_action(
+                            "Bypass 权限",
+                            &weak,
+                            room.as_deref(),
+                            project.as_deref(),
+                            choice,
+                        )
+                        .checked(chosen.bypass_permissions),
+                    );
+                }
                 if chosen.cli.is_some() {
                     let room = room.clone();
                     let project = project.clone();

@@ -76,6 +76,9 @@ where
         None
     };
     command.args(&invocation.args);
+    if let Some((key, value)) = invocation.permission_env {
+        command.env(key, value);
+    }
     if cli == BotCli::Custom {
         if let Some(model) = &invocation.custom_model {
             command.env("CAPTERM_BOT_MODEL", model);
@@ -588,6 +591,10 @@ mod tests {
     #[test]
     fn fixture_worker() -> Result<()> {
         if env::var("CAPTERM_BOT_MODEL").as_deref() == Ok("fixture-direct-model") {
+            assert_eq!(
+                env::var("CAPTERM_BOT_BYPASS_PERMISSIONS").as_deref(),
+                Ok("1")
+            );
             let cwd = env::current_dir()?;
             writeln!(
                 std::io::stdout(),
@@ -633,7 +640,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_invocation_uses_selected_directory_executable_and_model() -> Result<()> {
+    async fn local_invocation_uses_selected_directory_executable_model_and_permissions()
+    -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("selected project");
         std::fs::create_dir(&path)?;
@@ -651,6 +659,7 @@ mod tests {
             input: payload.clone(),
             dsh_model_patch: None,
             custom_model: Some("fixture-direct-model".into()),
+            permission_env: BotCli::Custom.bypass_env(),
         };
         let (_hold, signal) = oneshot::channel();
         let mut stdout = Vec::new();

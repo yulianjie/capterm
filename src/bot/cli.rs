@@ -47,6 +47,36 @@ impl BotCli {
         }
     }
 
+    pub(crate) fn supports_coordinator_bypass(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::Claude | Self::OpenCode | Self::Dsh
+        )
+    }
+
+    pub(crate) fn bypass_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex => &["--dangerously-bypass-approvals-and-sandbox"],
+            Self::Claude => &["--dangerously-skip-permissions"],
+            Self::OpenCode => &["--auto"],
+            Self::Dsh => &[
+                "--permission-mode",
+                "danger-full-access",
+                "--approval-policy",
+                "never",
+            ],
+            Self::Pi | Self::Custom => &[],
+        }
+    }
+
+    pub(crate) fn bypass_env(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Dsh => Some(("DSH_PERMISSION_MODE", "danger-full-access")),
+            Self::Pi | Self::Custom => Some(("CAPTERM_BOT_BYPASS_PERMISSIONS", "1")),
+            _ => None,
+        }
+    }
+
     pub(super) fn validate_model(self, model: &str) -> Result<()> {
         validate_line(model, "模型", 256)?;
         ensure!(
@@ -97,6 +127,7 @@ impl BotCli {
         self,
         session_id: &str,
         model: Option<&str>,
+        bypass: bool,
     ) -> Result<Vec<String>> {
         let mut args = self.resume_args(session_id)?;
         if let Some(model) = model {
@@ -107,6 +138,9 @@ impl BotCli {
             );
             args.extend(["--model".to_owned(), model.to_owned()]);
         }
+        if bypass && self != Self::Dsh {
+            args.splice(0..0, self.bypass_args().iter().map(|arg| (*arg).to_owned()));
+        }
         Ok(args)
     }
 
@@ -115,6 +149,7 @@ impl BotCli {
         executable: &str,
         session_id: Option<&str>,
         model: Option<&str>,
+        bypass: bool,
         input: Vec<u8>,
     ) -> Result<NativeInvocation> {
         let executable = executable.trim();
@@ -158,6 +193,14 @@ impl BotCli {
             Self::Custom => (&[][..], ""),
         };
         let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_owned()).collect();
+        if bypass {
+            // Codex's flag belongs to the root command, including exec resume.
+            let index = if self == Self::Codex { 0 } else { args.len() };
+            args.splice(
+                index..index,
+                self.bypass_args().iter().map(|arg| (*arg).to_owned()),
+            );
+        }
         let dsh_model_patch = model
             .filter(|_| self == Self::Dsh)
             .map(dsh_model_patch)
@@ -181,6 +224,7 @@ impl BotCli {
             input,
             dsh_model_patch,
             custom_model: model.filter(|_| self == Self::Custom).map(str::to_owned),
+            permission_env: self.bypass_env().filter(|_| bypass),
         })
     }
 }
@@ -191,6 +235,7 @@ pub(crate) struct NativeInvocation {
     pub(crate) input: Vec<u8>,
     pub(crate) dsh_model_patch: Option<String>,
     pub(crate) custom_model: Option<String>,
+    pub(crate) permission_env: Option<(&'static str, &'static str)>,
 }
 
 impl NativeInvocation {
@@ -211,6 +256,9 @@ impl NativeInvocation {
                 "CAPTERM_BOT_MODEL={} && export CAPTERM_BOT_MODEL && ",
                 shell_quote(model),
             ));
+        }
+        if let Some((key, value)) = self.permission_env {
+            command.push_str(&format!("{key}={} && export {key} && ", shell_quote(value)));
         }
         let args = self
             .args

@@ -477,39 +477,52 @@ fn coordinator_options(
             } else {
                 String::new()
             },
+            bypass_permissions: active.cli == cli
+                && active.distribution.as_deref() == distro
+                && active.bypass_permissions,
         };
         let selected = &choice == active;
-        let room = room.map(str::to_owned);
-        let project = project.map(str::to_owned);
         menu = menu.item(
-            menu_action(
+            coordinator_action(
                 cli.map_or("自动选择", BotCli::label),
                 owner,
-                move |view, _, cx| {
-                    if room
-                        .as_ref()
-                        .is_some_and(|id| view.main_turns.contains_key(id))
-                    {
-                        return;
-                    }
-                    let result = view.change_bot_store(
-                        |store| match (&room, &project) {
-                            (None, Some(project)) => {
-                                store.choose_project_coordinator(project, choice.clone())
-                            }
-                            _ => store.choose_coordinator(room.as_deref(), choice.clone()),
-                        },
-                        cx,
-                    );
-                    if let Err(error) = result {
-                        view.show_bot_ui_error(error, cx);
-                    }
-                },
+                room,
+                project,
+                choice,
             )
             .checked(selected),
         );
     }
     menu
+}
+
+fn coordinator_action(
+    label: &'static str,
+    owner: &WeakEntity<Workbench>,
+    room: Option<&str>,
+    project: Option<&str>,
+    choice: CoordinatorChoice,
+) -> PopupMenuItem {
+    let room = room.map(str::to_owned);
+    let project = project.map(str::to_owned);
+    menu_action(label, owner, move |view, _, cx| {
+        if room
+            .as_ref()
+            .is_some_and(|id| view.main_turns.contains_key(id))
+        {
+            return;
+        }
+        let result = view.change_bot_store(
+            |store| match (&room, &project) {
+                (None, Some(project)) => store.choose_project_coordinator(project, choice.clone()),
+                _ => store.choose_coordinator(room.as_deref(), choice.clone()),
+            },
+            cx,
+        );
+        if let Err(error) = result {
+            view.show_bot_ui_error(error, cx);
+        }
+    })
 }
 
 fn muted(text: impl Into<SharedString>, p: Palette) -> Div {

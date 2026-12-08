@@ -316,6 +316,7 @@ impl Workbench {
                             cli: None,
                             distribution,
                             executable: executable.clone(),
+                            bypass_permissions: false,
                         })
                         .await?
                     }

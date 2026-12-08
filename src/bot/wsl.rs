@@ -531,6 +531,7 @@ mod tests {
             executable: exe.clone(),
             description: "Read a local project".into(),
             default_model: String::new(),
+            bypass_permissions: false,
         };
         bot.binding_scope(None)?;
         let catalog = models::discover_wsl(&distro, cli, &exe, &cwd).await?;
@@ -539,6 +540,7 @@ mod tests {
             &exe,
             None,
             None,
+            false,
             b"Read marker.txt in your working directory and return its exact contents.".to_vec(),
         )?;
         let (_keep, mut cancel) = oneshot::channel();

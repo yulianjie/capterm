@@ -292,6 +292,7 @@ fn make_remote_invocation(executable: &str, args: &[&str]) -> NativeInvocation {
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         input: Vec::new(),
         dsh_model_patch: None,
+        permission_env: None,
         custom_model: None,
     }
 }

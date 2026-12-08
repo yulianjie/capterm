@@ -51,6 +51,7 @@ pub(crate) struct CoordinatorChoice {
     pub distribution: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub executable: String,
+    pub bypass_permissions: bool,
 }
 
 impl CoordinatorChoice {
@@ -72,6 +73,10 @@ impl CoordinatorChoice {
         ensure!(
             self.cli != Some(BotCli::Custom),
             "请选择支持主对话调度的 CLI。"
+        );
+        ensure!(
+            !self.bypass_permissions || self.cli.is_some_and(BotCli::supports_coordinator_bypass),
+            "请先选择支持 Bypass 的主助手 CLI。"
         );
         if let Some(distribution) = &self.distribution {
             ensure!(wsl::valid_name(distribution), "WSL 发行版名称无效。");
@@ -139,6 +144,8 @@ pub(crate) struct BotDefinition {
     pub(crate) cli: BotCli,
     #[serde(default)]
     pub(crate) executable: String,
+    #[serde(default)]
+    pub(crate) bypass_permissions: bool,
 }
 
 impl BotDefinition {
@@ -188,7 +195,15 @@ impl BotDefinition {
             &profile.ssh.set_env,
             &profile.ssh.send_env,
         ))?;
-        Ok(hex::encode(Sha256::digest(scope)))
+        Ok(self.binding_digest(scope))
+    }
+
+    fn binding_digest(&self, mut scope: Vec<u8>) -> String {
+        if self.bypass_permissions {
+            // Preserve the scope of saved runs launched with default permissions.
+            scope.extend_from_slice(b"\0bypass_permissions");
+        }
+        hex::encode(Sha256::digest(scope))
     }
 
     pub(crate) fn binding_scope(&self, profile: Option<&ConnectionProfile>) -> Result<String> {
@@ -200,7 +215,7 @@ impl BotDefinition {
                 self.cli,
                 self.effective_executable(),
             ))?;
-            return Ok(hex::encode(Sha256::digest(scope)));
+            return Ok(self.binding_digest(scope));
         }
         let profile = profile.context("请选择助手的 SSH 主机")?;
         ensure!(
@@ -762,6 +777,11 @@ impl BotStore {
                 thread.working_dir.clear();
             }
             thread.coordinator = choice.clone();
+            // Room-specific permission changes must not elevate new conversations.
+            choice.bypass_permissions = self.default_coordinator.bypass_permissions
+                && self.default_coordinator.cli == choice.cli
+                && self.default_coordinator.distribution == choice.distribution
+                && self.default_coordinator.executable == choice.executable;
         } else {
             choice.validate(&choice.profile_id())?;
         }
@@ -1286,6 +1306,7 @@ impl BotStore {
             bot.effective_executable(),
             resume.as_ref().map(|(_, id)| id.as_str()),
             model,
+            bot.bypass_permissions,
             input,
         )?;
         let (command, input, native) = if profile.is_some() {
@@ -1481,7 +1502,7 @@ pub(crate) fn shell_path(path: &str, directory: bool) -> String {
     shell_quote(path)
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

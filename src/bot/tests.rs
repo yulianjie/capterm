@@ -229,6 +229,7 @@ fn coordinator_selection_is_per_conversation_and_seeds_new_rooms() -> Result<()>
         cli: Some(BotCli::Claude),
         distribution: Some("Ubuntu".into()),
         executable: "/opt/claude".into(),
+        bypass_permissions: false,
     };
     store.choose_coordinator(None, wsl.clone())?;
     let new = store.create_conversation("second")?;
@@ -364,6 +365,7 @@ fn definition(cli: BotCli) -> BotDefinition {
         working_dir: "~/dev box's $HOME".into(),
         cli,
         executable: String::new(),
+        bypass_permissions: false,
     }
 }
 
@@ -732,7 +734,7 @@ fn native_adapters_compose_validated_model_and_session_arguments() -> Result<()>
     ];
     let input = b"--model fake\n$(printf blocked)".to_vec();
     for (cli, id, resume_flag) in cases {
-        let native = cli.invocation("", Some(&id), Some("provider/model"), input.clone())?;
+        let native = cli.invocation("", Some(&id), Some("provider/model"), false, input.clone())?;
         assert_eq!(native.input, input);
         assert!(
             native
@@ -741,11 +743,11 @@ fn native_adapters_compose_validated_model_and_session_arguments() -> Result<()>
                 .any(|args| args[0] == resume_flag && args[1] == id)
         );
         assert!(
-            cli.invocation("", Some("--last"), None, input.clone())
+            cli.invocation("", Some("--last"), None, false, input.clone())
                 .is_err()
         );
         assert!(
-            cli.invocation("", None, Some("--model"), input.clone())
+            cli.invocation("", None, Some("--model"), false, input.clone())
                 .is_err()
         );
         if cli == BotCli::Dsh {
@@ -767,30 +769,108 @@ fn native_adapters_compose_validated_model_and_session_arguments() -> Result<()>
             assert!(native.dsh_model_patch.is_none());
         }
     }
-    let default = BotCli::Dsh.invocation("", None, None, input.clone())?;
+    let default = BotCli::Dsh.invocation("", None, None, false, input.clone())?;
     assert!(default.dsh_model_patch.is_none());
     assert!(
         BotCli::Dsh
-            .invocation("", None, Some("unqualified"), input.clone())
+            .invocation("", None, Some("unqualified"), false, input.clone())
             .is_err()
     );
     assert!(!default.remote_command(".").contains("export PATH"));
-    let from_home = BotCli::Pi.invocation("~/node bin/pi", None, None, input.clone())?;
+    let from_home = BotCli::Pi.invocation("~/node bin/pi", None, None, false, input.clone())?;
     assert!(from_home.remote_command(".").contains(
         "PATH=\"${HOME:?}\"/'node bin':\"${PATH:-/usr/bin:/bin}\" && export PATH && exec"
     ));
-    let custom =
-        BotCli::Custom.invocation("agent", None, Some("org/it's-a-model"), input.clone())?;
+    let custom = BotCli::Custom.invocation(
+        "agent",
+        None,
+        Some("org/it's-a-model"),
+        false,
+        input.clone(),
+    )?;
     assert!(custom.args.is_empty());
     assert!(custom.remote_command(".").contains(
         "CAPTERM_BOT_MODEL='org/it'\\''s-a-model' && export CAPTERM_BOT_MODEL && exec 'agent'"
     ));
     assert!(
         !BotCli::Custom
-            .invocation("agent", None, None, input)?
+            .invocation("agent", None, None, false, input)?
             .remote_command(".")
             .contains("CAPTERM_BOT_MODEL")
     );
+    Ok(())
+}
+
+#[test]
+fn bypass_permissions_are_applied_to_tasks_and_terminal_resume() -> Result<()> {
+    let uuid = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+    for (cli, session, flag) in [
+        (
+            BotCli::Codex,
+            uuid,
+            "--dangerously-bypass-approvals-and-sandbox",
+        ),
+        (BotCli::Claude, uuid, "--dangerously-skip-permissions"),
+        (BotCli::OpenCode, "ses_test", "--auto"),
+    ] {
+        let default = cli.invocation("", Some(session), None, false, Vec::new())?;
+        let bypass = cli.invocation("", Some(session), None, true, Vec::new())?;
+        assert!(!default.args.iter().any(|arg| arg == flag));
+        assert!(bypass.args.iter().any(|arg| arg == flag));
+        assert!(bypass.remote_command("/project").contains(flag));
+        assert_eq!(cli.interactive_resume_args(session, None, true)?[0], flag);
+        if cli == BotCli::Codex {
+            assert_eq!(bypass.args[..2], [flag, "exec"]);
+            assert_eq!(bypass.args.last().map(String::as_str), Some("-"));
+        }
+    }
+    let dsh = BotCli::Dsh.invocation("", None, Some("provider/model"), true, Vec::new())?;
+    let shell = dsh.remote_command("/project");
+    assert!(shell.contains("DSH_PERMISSION_MODE='danger-full-access'"));
+    assert!(shell.contains("'--permission-mode' 'danger-full-access'"));
+    assert!(shell.contains("'--approval-policy' 'never'"));
+    assert!(shell.contains("--profile headless --patch"));
+
+    for (cli, executable) in [(BotCli::Pi, ""), (BotCli::Custom, "agent")] {
+        let default = cli.invocation(executable, None, None, false, Vec::new())?;
+        let bypass = cli.invocation(executable, None, None, true, Vec::new())?;
+        assert_eq!(bypass.args, default.args);
+        assert_eq!(default.permission_env, None);
+        assert!(
+            bypass
+                .remote_command("/project")
+                .contains("CAPTERM_BOT_BYPASS_PERMISSIONS='1'")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bypass_permissions_persist_without_reusing_default_runs_or_elevating_new_rooms() -> Result<()> {
+    let mut legacy = serde_json::to_value(definition(BotCli::Codex))?;
+    legacy.as_object_mut().unwrap().remove("bypass_permissions");
+    let mut bot: BotDefinition = serde_json::from_value(legacy)?;
+    assert!(!bot.bypass_permissions);
+    let ssh_binding = bot.binding_scope(Some(&profile()))?;
+    bot.bypass_permissions = true;
+    assert_ne!(bot.binding_scope(Some(&profile()))?, ssh_binding);
+    bot.profile_id = "wsl:Ubuntu".into();
+    let wsl_binding = bot.binding_scope(None)?;
+    bot.bypass_permissions = false;
+    assert_ne!(bot.binding_scope(None)?, wsl_binding);
+
+    let mut store = BotStore::default();
+    let room = store.create_conversation("One")?;
+    let choice = CoordinatorChoice {
+        cli: Some(BotCli::Codex),
+        bypass_permissions: true,
+        ..Default::default()
+    };
+    store.choose_coordinator(Some(&room), choice)?;
+    store.create_conversation("Two")?;
+    let restored: BotStore = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+    assert!(restored.conversations[0].coordinator.bypass_permissions);
+    assert!(!restored.conversations[1].coordinator.bypass_permissions);
     Ok(())
 }
 

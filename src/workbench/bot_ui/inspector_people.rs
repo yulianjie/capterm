@@ -502,7 +502,15 @@ impl Workbench {
                     .child(
                         panel_profile_section(p)
                             .child(panel_profile_label("CLI 与模型", p))
-                            .child(panel_text(bot_model_label(bot), 12., p.muted)),
+                            .child(panel_text(bot_model_label(bot), 12., p.muted))
+                            .when(bot.bypass_permissions, |el| {
+                                let label = if matches!(bot.cli, BotCli::Pi | BotCli::Custom) {
+                                    "执行权限 · Bypass 请求"
+                                } else {
+                                    "执行权限 · Bypass"
+                                };
+                                el.child(panel_text(label, 12., p.warn))
+                            }),
                     )
                     .when(!bot.description.is_empty(), |el| {
                         el.child(

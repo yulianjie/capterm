@@ -603,13 +603,13 @@ impl Workbench {
         };
         ensure!(
             run.matches_binding(bot, profile.as_ref())? && run.model == task.model,
-            "助手的执行位置、CLI、目录或模型已变化，无法安全恢复原会话。"
+            "助手的执行位置、CLI、目录、模型或权限已变化，无法安全恢复原会话。"
         );
         let session = run
             .native_session_id()
             .context("该任务没有可恢复的原生 CLI 会话。")?;
         bot.cli
-            .interactive_resume_args(session, run.model.as_deref())?;
+            .interactive_resume_args(session, run.model.as_deref(), bot.bypass_permissions)?;
         ensure!(
             run.status != BotRunStatus::Interrupted,
             "无法确认原执行已退出。"
@@ -729,6 +729,7 @@ impl Workbench {
         }
         let session = resume.as_ref().map(|r| &r.session);
         let model = resume.as_ref().and_then(|r| r.model.as_ref());
+        let permission_env = bot.cli.bypass_env().filter(|_| bot.bypass_permissions);
         let executable = if bot.executable.trim().is_empty() {
             bot.cli.executable()
         } else {
@@ -747,8 +748,11 @@ impl Workbench {
         };
         let args = session
             .map(|id| {
-                bot.cli
-                    .interactive_resume_args(id, model.map(String::as_str))
+                bot.cli.interactive_resume_args(
+                    id,
+                    model.map(String::as_str),
+                    bot.bypass_permissions,
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -757,6 +761,7 @@ impl Workbench {
                 &unix_path(&bot.working_dir),
                 &unix_path(executable),
                 args.iter().map(|arg| sq(arg)).collect(),
+                permission_env,
             )
         });
         let (id, command) = if let Some(distro) = crate::bot::wsl::distribution(&bot.profile_id) {
@@ -793,14 +798,30 @@ impl Workbench {
                         .map(|arg| pq(arg))
                         .collect::<Vec<_>>()
                         .join(" ");
+                    let call = format!(
+                        "& {call}; if (-not $?) {{ Write-Warning 'CapTerm: CLI session resume failed.' }}"
+                    );
+                    let call = if let Some((key, value)) = permission_env {
+                        format!(
+                            "$captermPreviousPermission = $env:{key}; try {{ $env:{key} = {}; {call} }} finally {{ $env:{key} = $captermPreviousPermission }}",
+                            pq(value)
+                        )
+                    } else {
+                        call
+                    };
                     format!(
-                        "try {{ Set-Location -LiteralPath {} -ErrorAction Stop; & {call}; if (-not $?) {{ Write-Warning 'CapTerm: CLI session resume failed.' }} }} catch {{ Write-Warning $_ }}\r",
+                        "try {{ Set-Location -LiteralPath {} -ErrorAction Stop; {call} }} catch {{ Write-Warning $_ }}\r",
                         pq(path)
                     )
                 } else {
                     let mut launch = launch.iter().map(|arg| sq(arg));
                     let executable = launch.next().context("找不到 CLI 可执行文件。")?;
-                    let command = unix_resume_command(&sq(path), &executable, launch.collect());
+                    let command = unix_resume_command(
+                        &sq(path),
+                        &executable,
+                        launch.collect(),
+                        permission_env,
+                    );
                     format!("sh -c {}\r", sq(&command))
                 }
             } else if cfg!(windows) {
@@ -1096,10 +1117,18 @@ impl Workbench {
     }
 }
 
-fn unix_resume_command(directory: &str, executable: &str, args: Vec<String>) -> String {
+fn unix_resume_command(
+    directory: &str,
+    executable: &str,
+    args: Vec<String>,
+    permission_env: Option<(&str, &str)>,
+) -> String {
     let args = args.join(" ");
+    let env = permission_env.map_or_else(String::new, |(key, value)| {
+        format!("{key}={} ", crate::bot::shell_quote(value))
+    });
     format!(
-        "if cd -- {directory}; then {executable} {args} || printf '%s\\n' 'CapTerm: CLI session resume failed.' >&2; fi"
+        "if cd -- {directory}; then {env}{executable} {args} || printf '%s\\n' 'CapTerm: CLI session resume failed.' >&2; fi"
     )
 }
 

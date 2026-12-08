@@ -344,6 +344,7 @@ mod tests {
             cli: BotCli::Codex,
             working_dir: "~/test".into(),
             executable: String::new(),
+            bypass_permissions: false,
         }
     }
 
