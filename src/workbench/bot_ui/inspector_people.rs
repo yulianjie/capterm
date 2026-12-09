@@ -118,12 +118,14 @@ impl Workbench {
                                 p,
                             )
                             .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.settings
-                                        .bot_layout
-                                        .collapsed_groups
-                                        .insert(coordinator_key.clone(), !coordinator_expanded);
-                                    view.schedule_bot_layout_save(cx);
+                                move |view, event, window, cx| {
+                                    if !selecting_bot_text(event, window, cx) {
+                                        view.settings
+                                            .bot_layout
+                                            .collapsed_groups
+                                            .insert(coordinator_key.clone(), !coordinator_expanded);
+                                        view.schedule_bot_layout_save(cx);
+                                    }
                                 },
                             )),
                         )
@@ -229,12 +231,14 @@ impl Workbench {
                     presence.text_color(p),
                     p,
                 )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.settings
-                        .bot_layout
-                        .collapsed_groups
-                        .insert(key.clone(), !expanded);
-                    view.schedule_bot_layout_save(cx);
+                .on_click(cx.listener(move |view, event, window, cx| {
+                    if !selecting_bot_text(event, window, cx) {
+                        view.settings
+                            .bot_layout
+                            .collapsed_groups
+                            .insert(key.clone(), !expanded);
+                        view.schedule_bot_layout_save(cx);
+                    }
                 })),
             )
             .when(expanded, |el| {

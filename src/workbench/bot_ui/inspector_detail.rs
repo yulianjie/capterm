@@ -544,8 +544,8 @@ impl Workbench {
                     .gap(px(6.))
                     .child(self.bot_task_back(p, cx))
                     .child(status_glyph(run.status.into(), 14., p))
-                    .child(copyable_text("bot-legacy-title", "复制请求原文", run.prompt.as_ref().to_owned(), |text| {
-                        panel_text(preview(&text, 100), 13.5, p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
+                    .child(copyable_display_text("bot-legacy-title", "复制请求原文", preview(&run.prompt, 100), run.prompt.as_ref().to_owned(), |text| {
+                        panel_text(text, 13.5, p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
                     })),
             )
             .child(
@@ -621,7 +621,7 @@ fn panel_session_id(id: String, p: Palette) -> Div {
     };
     row()
         .gap(px(4.))
-        .child(copyable_text("bot-native-session-id", "复制原生会话 ID", id.clone(), |_| panel_mono(displayed, 11.5, p.ink)))
+        .child(copyable_display_text("bot-native-session-id", "复制原生会话 ID", displayed, id.clone(), |text| panel_mono(text, 11.5, p.ink)))
         .child(
             panel_icon(
                 "bot-copy-native-session",

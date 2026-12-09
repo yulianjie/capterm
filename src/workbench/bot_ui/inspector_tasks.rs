@@ -664,17 +664,19 @@ impl Workbench {
                                         .flex_shrink_0()
                                         .child(self.panel_task_avatar(task, 16., p))
                                         .child(copyable_text("bot-task-row-owner", "复制助手名称", label.clone(), |name| panel_text(name, 11.5, p.muted)))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak.update(cx, |view, cx| {
-                                                view.open_bot_inspector(
-                                                    &profile_bot,
-                                                    Some(&profile_room),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
+                                        .on_click(move |event, window, cx| {
+                                            if !selecting_bot_text(event, window, cx) {
+                                                cx.stop_propagation();
+                                                let _ = weak.update(cx, |view, cx| {
+                                                    view.open_bot_inspector(
+                                                        &profile_bot,
+                                                        Some(&profile_room),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
                                         }),
                                 )
                             })
@@ -794,8 +796,10 @@ impl Workbench {
                     )
                     .child(action_menu),
             )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.open_bot_inspector(&bot_id, Some(&room_id), Some(&id), window, cx)
+            .on_click(cx.listener(move |view, event, window, cx| {
+                if !selecting_bot_text(event, window, cx) {
+                    view.open_bot_inspector(&bot_id, Some(&room_id), Some(&id), window, cx);
+                }
             }))
     }
 

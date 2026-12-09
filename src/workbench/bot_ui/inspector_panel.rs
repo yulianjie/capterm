@@ -576,18 +576,18 @@ impl Workbench {
     }
 }
 
-fn panel_text(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+fn panel_text(text: impl IntoElement, size: f32, color: Hsla) -> Div {
     div()
         .text_size(ui_text(size))
         .text_color(color)
-        .child(text.into())
+        .child(text)
 }
 
-fn panel_subtle(text: impl Into<SharedString>, p: Palette) -> Div {
+fn panel_subtle(text: impl IntoElement, p: Palette) -> Div {
     panel_text(text, 11.5, p.dim)
 }
 
-fn panel_mono(text: impl Into<SharedString>, size: f32, color: Hsla) -> Div {
+fn panel_mono(text: impl IntoElement, size: f32, color: Hsla) -> Div {
     panel_text(text, size, color).font_family("Cascadia Mono")
 }
 

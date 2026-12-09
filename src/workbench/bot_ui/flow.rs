@@ -460,17 +460,16 @@ impl Workbench {
         let title = if let Some(room) = room {
             let id = room.id.clone();
             let name = room.title.clone();
-            heading(name.clone())
-                .id("bot-room-title")
-                .text_size(ui_text(14.))
-                .cursor_pointer()
-                .on_click(
-                    cx.listener(move |view, _, window, cx| view.rename_bot_room(&id, window, cx)),
-                )
-                .context_menu(move |menu, _, _| {
-                    menu.item(copy_text_item("复制会话名称", name.clone()))
-                })
-                .into_any_element()
+            selectable_bot_text("bot-room-title", name.clone(), |text| {
+                heading(text).text_size(ui_text(14.))
+            })
+            .on_click(cx.listener(move |view, event, window, cx| {
+                if !selecting_bot_text(event, window, cx) {
+                    view.rename_bot_room(&id, window, cx);
+                }
+            }))
+            .context_menu(move |menu, _, _| menu.item(copy_text_item("复制会话名称", name.clone())))
+            .into_any_element()
         } else {
             heading("Bot 工作区")
                 .id("bot-room-title")
@@ -910,17 +909,32 @@ impl Workbench {
             .bg(p.hover)
             .cursor_pointer()
             .hover(|style| style.bg(p.line))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                cx.stop_propagation();
-                view.open_bot_inspector(&bot, Some(&room_id), Some(&task_id), window, cx);
+            .on_click(cx.listener(move |view, event, window, cx| {
+                if !selecting_bot_text(event, window, cx) {
+                    cx.stop_propagation();
+                    view.open_bot_inspector(&bot, Some(&room_id), Some(&task_id), window, cx);
+                }
             }))
-            .child(flow_id(task.seq, p, cx))
-            .child(
-                muted(task.title.clone(), p)
-                    .min_w_0()
-                    .truncate()
-                    .text_size(ui_text(11.5)),
-            )
+            .child(selectable_bot_text(
+                "bot-chip-number",
+                sequence.clone(),
+                |text| {
+                    muted(text, p)
+                        .font_family(Theme::global(cx).mono_font_family.clone())
+                        .flex_shrink_0()
+                },
+            ))
+            .child(selectable_bot_text(
+                "bot-chip-title",
+                title.clone(),
+                |text| {
+                    muted(text, p)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text(11.5))
+                },
+            ))
             .context_menu(move |menu, _, _| {
                 menu.item(copy_text_item("复制任务标题", title.clone()))
                     .item(copy_text_item("复制任务编号", sequence.clone()))

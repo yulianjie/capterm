@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -536,20 +537,20 @@ fn coordinator_action(
     })
 }
 
-fn muted(text: impl Into<SharedString>, p: Palette) -> Div {
+fn muted(text: impl IntoElement, p: Palette) -> Div {
     div()
         .text_size(ui_text(11.))
         .text_color(p.muted)
-        .child(text.into())
+        .child(text)
 }
 
-fn heading(text: impl Into<SharedString>) -> Div {
+fn heading(text: impl IntoElement) -> Div {
     div()
         .min_w_0()
         .truncate()
         .text_size(ui_text(12.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
+        .child(text)
 }
 
 fn copy_text_item(label: &'static str, text: impl Into<SharedString>) -> PopupMenuItem {
@@ -566,12 +567,37 @@ fn copyable_text(
     id: impl Into<ElementId>,
     label: &'static str,
     text: impl Into<SharedString>,
-    render: impl FnOnce(SharedString) -> Div,
+    render: impl FnOnce(SelectableText) -> Div,
 ) -> impl IntoElement {
     let text = text.into();
-    render(text.clone())
-        .id(id)
-        .context_menu(move |menu, _, _| menu.item(copy_text_item(label, text.clone())))
+    copyable_display_text(id, label, text.clone(), text, render)
+}
+
+fn copyable_display_text(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    displayed: impl Into<SharedString>,
+    full_text: impl Into<SharedString>,
+    render: impl FnOnce(SelectableText) -> Div,
+) -> impl IntoElement {
+    let full_text = full_text.into();
+    selectable_bot_text(id, displayed, render)
+        .context_menu(move |menu, _, _| menu.item(copy_text_item(label, full_text.clone())))
+}
+
+fn selectable_bot_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    render: impl FnOnce(SelectableText) -> Div,
+) -> Stateful<Div> {
+    let mut element = render(SelectableText::new("bot-text-selection", text));
+    // Clip long labels without changing the glyph indices used for selection.
+    element.style().text.text_overflow = None;
+    element.id(id).cursor_text().focusable().tab_stop(false)
+}
+
+fn selecting_bot_text(event: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    matches!(event, ClickEvent::Mouse(_)) && TextSelection::has_selection(window, cx)
 }
 
 fn bot_state_icon(glyph: IconName, size: f32, color: Hsla) -> AnyElement {
@@ -627,7 +653,7 @@ fn mention_query<'a>(text: &'a str, selection: &Range<usize>) -> Option<(Range<u
     Some((start..selection.start, query))
 }
 
-fn message_text(text: impl Into<SharedString>, color: Hsla) -> Div {
+fn message_text(text: impl IntoElement, color: Hsla) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -635,7 +661,7 @@ fn message_text(text: impl Into<SharedString>, color: Hsla) -> Div {
         .text_size(ui_text(13.))
         .line_height(ui_text(21.))
         .text_color(color)
-        .child(text.into())
+        .child(text)
 }
 
 #[derive(Clone, Copy)]

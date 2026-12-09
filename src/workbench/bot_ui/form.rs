@@ -354,7 +354,7 @@ impl Workbench {
                                     .bg(p.input)
                                     .child(icon(IconName::Folder, 13., p.dim))
                                     .child(
-                                        muted(cwd.as_deref().unwrap_or("选择并确认目录"), p)
+                                        muted(cwd.clone().unwrap_or_else(|| "选择并确认目录".into()), p)
                                             .truncate()
                                             .font_family(mono.clone()),
                                     )

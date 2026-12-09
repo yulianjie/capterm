@@ -354,9 +354,15 @@ fn detail_text(state: &Rc<InspectorState>, text: &str, max_height: Pixels, p: Pa
         .child(
             detail_viewport(("bot-inspector-text", page), max_height, p).child(
                 if page_text.is_empty() {
-                    muted("暂无内容。", p)
+                    muted("暂无内容。", p).into_any_element()
                 } else {
-                    message_text(page_text, p.ink)
+                    copyable_text(
+                        "bot-inspector-page-text",
+                        "复制本页",
+                        page_text,
+                        |text| message_text(text, p.ink),
+                    )
+                    .into_any_element()
                 },
             ),
         )

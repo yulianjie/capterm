@@ -36,7 +36,11 @@ fn room_field_label(title: &'static str, help: impl Into<SharedString>, p: Palet
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
-        .child(muted(help, p).text_size(ui_text(10.5)).text_color(p.dim))
+        .child(
+            muted(help.into(), p)
+                .text_size(ui_text(10.5))
+                .text_color(p.dim),
+        )
 }
 
 fn room_dialog_heading(p: Palette) -> Div {

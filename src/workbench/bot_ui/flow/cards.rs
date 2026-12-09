@@ -82,14 +82,16 @@ impl Workbench {
                             })
                             .cursor_pointer()
                             .hover(|style| style.bg(p.hover))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_bot_inspector(
-                                    &bot,
-                                    Some(&room_id),
-                                    Some(&task_id),
-                                    window,
-                                    cx,
-                                );
+                            .on_click(cx.listener(move |view, event, window, cx| {
+                                if !selecting_bot_text(event, window, cx) {
+                                    view.open_bot_inspector(
+                                        &bot,
+                                        Some(&room_id),
+                                        Some(&task_id),
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }))
                             .child(flow_id(task.seq, p, cx).w(px(29.)))
                             .child(
@@ -181,9 +183,11 @@ impl Workbench {
                     .h(px(34.))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.bot_ui.flow.handoffs.insert(task_id.clone(), !open);
-                        cx.notify();
+                    .on_click(cx.listener(move |view, event, window, cx| {
+                        if !selecting_bot_text(event, window, cx) {
+                            view.bot_ui.flow.handoffs.insert(task_id.clone(), !open);
+                            cx.notify();
+                        }
                     }))
                     .child(icon(IconName::ArrowRightLeft, 14., p.muted))
                     .child(heading("交接").flex_shrink_0())
@@ -1081,6 +1085,11 @@ pub(super) fn flow_activity_lines(
                 })
                 .or_else(|| running.then(|| flow_elapsed(event.at, None)));
             let text = flow_activity_text(event);
+            let displayed = if timeline {
+                text
+            } else {
+                text.lines().next().unwrap_or_default()
+            };
             row()
                 .px(px(10.))
                 .gap(px(8.))
@@ -1098,20 +1107,16 @@ pub(super) fn flow_activity_lines(
                     13.,
                     if running { p.accent } else { p.muted },
                 ))
-                .child(copyable_text(
+                .child(copyable_display_text(
                     format!("{id}-entry-{index}"),
                     if kind == ActivityKind::Command {
                         "复制命令"
                     } else {
                         "复制文本"
                     },
+                    displayed.to_owned(),
                     text.to_owned(),
                     |text| {
-                        let shown = if timeline {
-                            text
-                        } else {
-                            text.lines().next().unwrap_or_default().to_owned().into()
-                        };
                         div()
                             .min_w_0()
                             .flex_1()
@@ -1121,7 +1126,7 @@ pub(super) fn flow_activity_lines(
                                 text.font_family(Theme::global(cx).mono_font_family.clone())
                             })
                             .when(!timeline, |text| text.truncate())
-                            .child(shown)
+                            .child(text)
                     },
                 ))
                 .children(duration.map(|time| muted(time, p).flex_shrink_0()))
