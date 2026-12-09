@@ -323,7 +323,7 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
   // Bot 协作画板（prototype/bot.html 导出）
   const botBoards = [
     ['12', '协作会话 · 浅色', '主助手把一句话拆成 5 项任务并声明依赖；数据库助手卡在「等待你决定」，部署助手把镜像安全扫描交接给验证助手。右栏停靠在任务板上时进度条默认收起，调用图左右分层。', '12-bot-group-light', 'scene=group&theme=light'],
-    ['13', '任务详情 · 深色', '点开 #26：右栏切到详情（状态、负责、发起、位置、模型、原生会话 ID、完整动态），协作流里对应的工作卡高亮；进度条展开为每位助手一行。', '13-bot-task-dark', 'scene=task&theme=dark'],
+    ['13', '任务详情 · 深色', '右栏打开 #26 的详情，协作流里对应的工作卡高亮。输入栏用圆环显示该任务的模型上下文用量。', '13-bot-task-dark', 'scene=task&theme=dark&context=low'],
     ['14', '私聊 · 浅色', '私聊直接派活给 ops-dev，不经过主助手、没有进度条；技能加载失败以「等待你处理」卡片给出重试或不用技能继续。右栏是助手资料和跨会话的历史任务。', '14-bot-dm-light', 'scene=dm&theme=light'],
     ['19', '新建协作会话 · 深色', '项目卡片显示主助手运行位置和工作目录。默认勾选全部助手，可取消勾选后再创建会话。', '19-bot-new-dark', 'scene=new&theme=dark&project=shop-api'],
     ['20', '会话设置 · 浅色', '从协作会话的齿轮打开，编辑或清空该会话的工作目录和默认提示词。', '20-bot-conversation-settings-light', 'scene=group&theme=light&dialog=settings'],

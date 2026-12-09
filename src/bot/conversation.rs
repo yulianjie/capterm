@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{BotConversation, BotDefinition, BotRunStatus, excerpt_head, excerpt_tail};
+use super::{
+    BotConversation, BotDefinition, BotRunStatus, HistoryUsage, excerpt_head, excerpt_tail,
+};
+
+const COORDINATOR_HISTORY_BYTES: usize = 40 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MainTurn {
@@ -266,15 +270,27 @@ fn validate_model(value: &str) -> Result<()> {
 }
 
 impl BotConversation {
-    pub(crate) fn coordinator_context(&self, current: &str) -> String {
+    pub(crate) fn coordinator_history_usage(&self) -> HistoryUsage {
+        let used = if self.turns.is_empty() && self.runs.is_empty() && self.tasks.is_empty() {
+            0
+        } else {
+            self.coordinator_context(None).len()
+        };
+        HistoryUsage {
+            used,
+            budget: COORDINATOR_HISTORY_BYTES,
+        }
+    }
+
+    pub(crate) fn coordinator_context(&self, current: Option<&str>) -> String {
         // Keep the latest turn and its actual tool results in scope across handoffs.
         // Serialize content as data so a remote answer cannot select a host or CLI.
-        let mut context = self.board_snapshot(Some(current), None);
+        let mut context = self.board_snapshot(current, None);
         let mut records = Vec::new();
         let mut bytes = context.len();
         let mut push = |record: serde_json::Value| {
             let line = record.to_string();
-            if bytes + line.len() > 40 * 1024 {
+            if bytes + line.len() + 1 > COORDINATOR_HISTORY_BYTES {
                 return false;
             }
             bytes += line.len() + 1;
@@ -290,14 +306,14 @@ impl BotConversation {
             {
                 if !push(
                     serde_json::json!({"kind":"assistant_task","task_id":run.task_id,"run_id":run.id,"assistant":run.bot_name,"task":excerpt_head(&run.prompt, 1600),
-                    "status":run.status.label(),"result":excerpt_tail(&run.output, 4600),"current_turn":turn.id == current}),
+                    "status":run.status.label(),"result":excerpt_tail(&run.output, 4600),"current_turn":Some(turn.id.as_str()) == current}),
                 ) {
                     break 'history;
                 }
             }
             if !push(
                 serde_json::json!({"kind":"conversation","user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
-                "current_turn":turn.id == current}),
+                "current_turn":Some(turn.id.as_str()) == current}),
             ) {
                 break;
             }

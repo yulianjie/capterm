@@ -25,7 +25,7 @@ export const boards = [
   { file: '11-compact-dark', query: 'scene=workbench&theme=dark', size: [1120, 760] },
   // Bot 协作工作台（design/bot.md 第 14 节）
   { file: '12-bot-group-light', page: 'bot.html', query: 'scene=group&theme=light' },
-  { file: '13-bot-task-dark', page: 'bot.html', query: 'scene=task&theme=dark' },
+  { file: '13-bot-task-dark', page: 'bot.html', query: 'scene=task&theme=dark&context=low' },
   { file: '14-bot-dm-light', page: 'bot.html', query: 'scene=dm&theme=light' },
   { file: '15-bot-done-standard-dark', page: 'bot.html', query: 'scene=done&theme=dark&tab=members', size: [1280, 800] },
   { file: '16-bot-compact-light', page: 'bot.html', query: 'scene=group&theme=light', size: [1024, 720] },

@@ -343,6 +343,7 @@ impl Workbench {
             ui.jump_to_latest();
             ui.error = None;
             ui.flow.reply = draft.reply;
+            self.refresh_bot_reply_context(cx);
         }
         if let Some(r) = self.active_bot_conversation() {
             let id = r.id.clone();

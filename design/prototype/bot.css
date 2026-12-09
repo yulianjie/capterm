@@ -493,15 +493,25 @@
 .cmp-to .rc b { color: var(--text); font-weight: 500; }
 .cmp-to .sp { flex: 1; }
 .cmp-to .hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cmp-destination { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.cmp-route { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-context { --ring-ink: var(--muted); flex: none; position: relative; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; }
+.cmp-context.low { --ring-ink: var(--caution); }
+.cmp-context.loading { --ring-ink: color-mix(in srgb, var(--muted) 55%, transparent); }
+.cmp-context-ring { width: 14px; height: 14px; border-radius: 50%; background: conic-gradient(var(--ring-ink) var(--used), color-mix(in srgb, var(--muted) 26%, transparent) 0); mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.5px)); }
+.cmp-context.unknown .cmp-context-ring { border: 1.5px dashed var(--muted); background: transparent; mask: none; }
+.cmp-context-tip { display: none; position: absolute; right: 0; bottom: 100%; z-index: 6; gap: 4px; min-width: max-content; padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-panel); box-shadow: 0 4px 12px #0002; color: var(--text-2); line-height: 1.3; font-variant-numeric: tabular-nums; pointer-events: none; }
+.cmp-context-tip b { color: var(--text); font-weight: 600; }
+.cmp-context:hover .cmp-context-tip, .cmp-context:focus-visible .cmp-context-tip { display: grid; }
 .cmp-box { position: relative; border: 1px solid var(--line-strong); border-radius: var(--r-card); background: var(--bg-input); }
 .cmp-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .cmp-box textarea { display: block; width: 100%; border: 0; background: none; resize: none; padding: 8px 36px 4px 12px; font-size: 13px; line-height: 20px; min-height: 32px; max-height: var(--cmp-max, 172px); overflow: auto; }
 .cmp-box textarea::placeholder { color: var(--muted); }
 .cmp-box .expand { position: absolute; top: 4px; right: 4px; }
-.cmp-tools { display: flex; align-items: center; gap: 4px; padding: 4px 6px 6px 6px; }
+.cmp-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 6px 6px 6px; }
 .cmp-tools .btn.ghost { height: 26px; padding: 0 8px; font-weight: 400; color: var(--text-2); }
 .cmp-tools .btn.ghost .i { color: var(--muted); }
-.cmp-tools .sp { flex: 1; }
+.cmp-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .cmp-tools .btn.primary { height: 28px; }
 .cmp-tools .btn.halt { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: transparent; }
 

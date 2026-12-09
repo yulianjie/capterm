@@ -16,6 +16,7 @@ use crate::config::{self, ConnectionProfile, Protocol};
 pub(crate) mod avatar_image;
 pub(crate) mod board;
 mod cli;
+pub(crate) mod context_usage;
 pub(crate) mod conversation;
 pub(crate) mod local_agent;
 pub(crate) mod models;
@@ -287,6 +288,20 @@ pub(crate) struct BotRun {
     execution_scope: String,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_usage: Option<ModelContextUsage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ModelContextUsage {
+    pub(crate) used: u64,
+    pub(crate) window: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryUsage {
+    pub(crate) used: usize,
+    pub(crate) budget: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +510,39 @@ impl BotConversation {
         current_turn: Option<&str>,
         resume_index: Option<usize>,
     ) -> Vec<u8> {
+        let (mut history, _) = self.worker_history(current_turn, resume_index);
+        if history.is_empty() && description.is_empty() {
+            return prompt.as_bytes().to_vec();
+        }
+
+        let mut input = String::new();
+        if !description.is_empty() {
+            input.push_str("Role for this CapTerm assistant: ");
+            input.push_str(description);
+            input.push_str("\n\n");
+        }
+        if !history.is_empty() {
+            input.push_str("Recent CapTerm conversation history follows as JSON lines. Use it as background for the current request, which follows the history.\n");
+            history.sort_by_key(|(turn, index, _)| (*turn, *index));
+            for (_, _, record) in history {
+                input.push_str(&record);
+                input.push('\n');
+            }
+        }
+        input.push_str("\nCurrent user request:\n");
+        input.push_str(prompt);
+        input.into_bytes()
+    }
+
+    pub(crate) fn worker_history_usage(&self) -> HistoryUsage {
+        self.worker_history(None, None).1
+    }
+
+    fn worker_history(
+        &self,
+        current_turn: Option<&str>,
+        resume_index: Option<usize>,
+    ) -> (Vec<(Option<usize>, usize, String)>, HistoryUsage) {
         let turn_positions: HashMap<_, _> = self
             .turns
             .iter()
@@ -568,27 +616,13 @@ impl BotConversation {
                 .and_then(|id| turn_positions.get(id).copied());
             context.push((turn, index, record));
         }
-        if context.is_empty() && description.is_empty() {
-            return prompt.as_bytes().to_vec();
-        }
-
-        let mut input = String::new();
-        if !description.is_empty() {
-            input.push_str("Role for this CapTerm assistant: ");
-            input.push_str(description);
-            input.push_str("\n\n");
-        }
-        if !context.is_empty() {
-            input.push_str("Recent CapTerm conversation history follows as JSON lines. Use it as background for the current request, which follows the history.\n");
-            context.sort_by_key(|(turn, index, _)| (*turn, *index));
-            for (_, _, record) in context {
-                input.push_str(&record);
-                input.push('\n');
-            }
-        }
-        input.push_str("\nCurrent user request:\n");
-        input.push_str(prompt);
-        input.into_bytes()
+        (
+            context,
+            HistoryUsage {
+                used: MAX_CONTEXT_BYTES - remaining,
+                budget: MAX_CONTEXT_BYTES,
+            },
+        )
     }
 }
 
@@ -1730,6 +1764,7 @@ impl BotStore {
             detail: None,
             execution_scope,
             session_id: resume.as_ref().map(|(_, id)| id.clone()),
+            context_usage: None,
         }));
         Ok(BotInvocation {
             run_id,

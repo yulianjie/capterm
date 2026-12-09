@@ -12,7 +12,7 @@ use super::{Event, Workbench, bot_discovery::Target};
 use crate::bot::{
     BotDefinition, BotRunStatus, DEFAULT_PROJECT_ID, LOCAL_PROFILE,
     board::{TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
-    conversation::{MainTurn, parse_message},
+    conversation::{MainTurn, TurnEvent, TurnEventKind, parse_message},
     local_agent::{CoordinatorBot, CoordinatorDecision, LocalEngine, coordinate},
 };
 
@@ -33,10 +33,11 @@ fn coordinator_turn_model<'a>(
         .flatten()
 }
 
-pub(super) struct Assignment {
-    pub(super) bot_id: String,
-    pub(super) task: String,
-    pub(super) model: Option<String>,
+struct Assignment {
+    bot_id: String,
+    task: String,
+    model: Option<String>,
+    text: Option<String>,
 }
 
 pub(super) enum ChatEvent {
@@ -291,7 +292,7 @@ impl Workbench {
                 })
             })
             .collect();
-        let context = thread.coordinator_context(&live.id);
+        let context = thread.coordinator_context(Some(&live.id));
         let request = live.text.clone();
         let choice = thread.coordinator.clone();
         let instructions = thread.instructions.clone();
@@ -469,16 +470,21 @@ impl Workbench {
                             bot_id,
                             task,
                             model,
+                            text,
                         },
                     )) => {
-                        let binding = bindings.get(&bot_id).map(String::as_str);
+                        let binding = bindings.get(&bot_id);
                         let assignment = Assignment {
                             bot_id,
                             task,
                             model,
+                            text,
                         };
-                        if let Err(error) =
-                            self.queue_assignment(&room, assignment, binding, window, cx)
+                        if let Err(error) = binding
+                            .context("字段「assign.bot_id」指定的助手缺少可用的执行配置")
+                            .and_then(|binding| {
+                                self.queue_assignment(&room, assignment, binding, window, cx)
+                            })
                         {
                             self.finish_main_turn(
                                 &room,
@@ -648,8 +654,8 @@ impl Workbench {
                     .find(|r| r.id == room)
                     .context("会话已不存在。")?;
                 let turn = room.turn_mut(&turn).context("对话轮次已不存在。")?;
-                turn.events.push(crate::bot::conversation::TurnEvent {
-                    kind: crate::bot::conversation::TurnEventKind::Plan,
+                turn.events.push(TurnEvent {
+                    kind: TurnEventKind::Plan,
                     at: crate::config::sync_time(),
                     message: text.unwrap_or_else(|| format!("本次派工分为 {} 项任务。", ids.len())),
                     task_id: None,
@@ -690,7 +696,7 @@ impl Workbench {
         &mut self,
         room: &str,
         assignment: Assignment,
-        expected: Option<&str>,
+        expected: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -715,25 +721,43 @@ impl Workbench {
             .context("接收任务的助手已删除。")?;
         let binding = self.assistant_binding(bot)?;
         ensure!(
-            expected.is_none_or(|planned| planned == binding),
+            expected == binding,
             "派工期间助手的执行配置已更改，请重新发送。"
         );
         let turn = live.id.clone();
-        let caller = if expected.is_some() {
-            TaskCaller::Coordinator
-        } else {
-            TaskCaller::User
-        };
         let id = self.change_bot_store(
             |store| {
-                store.enqueue_task(
+                let id = store.enqueue_task(
                     room,
                     &turn,
                     &assignment.bot_id,
                     &assignment.task,
                     assignment.model.as_deref(),
-                    caller,
-                )
+                    TaskCaller::Coordinator,
+                )?;
+                if let Some(text) = assignment.text {
+                    let turn = store
+                        .conversations
+                        .iter_mut()
+                        .find(|item| item.id == room)
+                        .and_then(|room| room.turn_mut(&turn))
+                        .context("对话轮次已不存在。")?;
+                    if turn
+                        .events
+                        .iter()
+                        .any(|event| event.kind == TurnEventKind::Plan)
+                    {
+                        turn.record_event(text, Some(id.clone()));
+                    } else {
+                        turn.events.push(TurnEvent {
+                            kind: TurnEventKind::Plan,
+                            at: crate::config::sync_time(),
+                            message: text,
+                            task_id: Some(id.clone()),
+                        });
+                    }
+                }
+                Ok(id)
             },
             cx,
         )?;

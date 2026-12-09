@@ -695,14 +695,38 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     for (const b of Object.values(bots)) if (!b.coordinator && text.includes('@' + b.name)) out.push(b.id);
     return out;
   }
+  function cmpContext(text) {
+    const usage = P.get('context');
+    const history = SCENE === 'dm' || mentions(text).length > 0
+      ? [14, '会话历史预算', '已用 3,440 / 共 24,576 字节']
+      : room().created
+        ? [0, '会话历史预算', '已用 0 / 共 40,960 字节']
+        : [28, '会话历史预算', '已用 11,469 / 共 40,960 字节'];
+    const [used, label, detail] = usage === 'low'
+      ? [82, '模型上下文', '已用 164,000 / 共 200,000 token']
+      : usage === 'unknown' ? [null, '上下文未知', 'CLI 尚未提供完整的用量和窗口大小']
+        : usage === 'loading' ? [null, '读取上下文…', '正在读取该任务的原生 CLI 会话用量'] : history;
+    const state = used >= 80 ? 'low' : used === null ? usage : '';
+    const percentage = used === null ? '' : `已用 ${used}% · 剩余 ${100 - used}%`;
+    return `<span class="cmp-context ${state}" tabindex="0" role="img" aria-label="${label} ${percentage} ${detail}" style="--used: ${used ?? (usage === 'loading' ? 25 : 0)}%">
+        <span class="cmp-context-ring" aria-hidden="true"></span>
+        <span class="cmp-context-tip" aria-hidden="true"><span>${label}</span>${percentage ? `<b>${percentage}</b>` : ''}<span>${detail}</span></span>
+      </span>`;
+  }
   function cmpTo(text) {
+    const usage = P.get('context');
     const hint = `<span class="sp"></span><span class="hint">Enter 发送 · Shift+Enter 换行</span>`;
-    if (SCENE === 'dm') return `<span>发送给</span><span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span><span>（直接执行，不经过主助手）</span>${hint}`;
+    if (['low', 'unknown', 'loading'].includes(usage)) return `<div class="cmp-destination"><span>回复</span><span class="rc">${av('verify', 16)}<b>验证助手 · #26</b></span></div>${hint}`;
+    if (SCENE === 'dm') return `<div class="cmp-destination"><span>发送给</span><span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span><span class="cmp-route">（直接执行，不经过主助手）</span></div>${hint}`;
     const m = mentions(text);
     const who = m.length
-      ? m.map((id) => (id === 'all' ? '<span class="rc"><b>@全体</b></span>' : `<span class="rc">${av(id, 16)}<b>@${esc(bots[id].name)}</b></span>`)).join('') + `<span>· ${m.length > 1 || m[0] === 'all' ? '各自执行' : '直接执行'}</span>`
-      : `<span class="rc">${av('coord', 16)}<b>主助手</b></span><span>（自动分派）</span>`;
-    return `<span>发送给</span>${who}${hint}`;
+      ? m.map((id) => (id === 'all' ? '<span class="rc"><b>@全体</b></span>' : `<span class="rc">${av(id, 16)}<b>@${esc(bots[id].name)}</b></span>`)).join('') + `<span class="cmp-route">· ${m.length > 1 || m[0] === 'all' ? '各自执行' : '直接执行'}</span>`
+      : `<span class="rc">${av('coord', 16)}<b>主助手</b></span><span class="cmp-route">（自动分派）</span>`;
+    return `<div class="cmp-destination"><span>发送给</span>${who}</div>${hint}`;
+  }
+  function updateComposerRouting(text) {
+    $('#cmp-to').innerHTML = cmpTo(text);
+    $('#cmp-context-slot').innerHTML = cmpContext(text);
   }
   function renderComposer() {
     const el = $('#composer');
@@ -723,9 +747,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         <div class="cmp-tools">
           ${xs ? `<button class="icon-btn" data-act="plus-menu" title="@ 成员、模型、附件">${ic('plus')}</button>`
             : `<button class="btn ghost" data-act="at-menu">${ic('at-sign', 'sm')}成员</button><button class="btn ghost">${ic('sparkles', 'sm')}模型：默认${ic('chevron-down', 'xs')}</button><button class="btn ghost">${ic('paperclip', 'sm')}附件</button>`}
-          <span class="sp"></span>
-          ${running ? (xs ? `<button class="icon-btn halt-ic" title="停止本轮">${ic('circle-stop')}</button>` : `<button class="btn halt">${ic('circle-stop', 'sm')}停止本轮</button>`) : ''}
-          <button class="btn primary" data-act="send" title="发送 (Enter)">${ic('send-horizontal', 'sm')}${xs ? '' : '发送'}</button>
+          <div class="cmp-actions">
+            <span id="cmp-context-slot">${cmpContext(val)}</span>
+            ${running ? (xs ? `<button class="icon-btn halt-ic" title="停止本轮">${ic('circle-stop')}</button>` : `<button class="btn halt">${ic('circle-stop', 'sm')}停止本轮</button>`) : ''}
+            <button class="btn primary" data-act="send" title="发送 (Enter)">${ic('send-horizontal', 'sm')}${xs ? '' : '发送'}</button>
+          </div>
         </div></div>
       </div>`;
     sizeTextarea();
@@ -1297,7 +1323,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     ta.value = ta.value.slice(0, s) + ins + ta.value.slice(s);
     ta.focus();
     ta.selectionStart = ta.selectionEnd = s + ins.length;
-    $('#cmp-to').innerHTML = cmpTo(ta.value);
+    updateComposerRouting(ta.value);
     sizeTextarea();
   }
   function answer(v) {
@@ -1458,7 +1484,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'jump-latest': jumpLatest,
     'fold-all': () => { const any = Object.values(S.turns).some(Boolean); [1, 2, 3].forEach((n) => (S.turns[n] = !any)); renderThread(); },
     mention: (a) => { closeMenu(); mention(a.dataset.v); },
-    fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); $('#cmp-to').innerHTML = cmpTo(ta.value); sizeTextarea(); },
+    fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); updateComposerRouting(ta.value); sizeTextarea(); },
     send: () => send(),
     new: (a) => {
       closeMenu();
@@ -1533,10 +1559,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       renderThread();
       jumpLatest();
     } else {
-      toast('原型不发送消息。发送对象：' + $('#cmp-to').textContent.replace('Enter 发送 · Shift+Enter 换行', '').trim());
+      toast('原型不发送消息。发送对象：' + $('.cmp-destination').textContent.trim());
     }
     ta.value = '';
-    $('#cmp-to').innerHTML = cmpTo('');
+    updateComposerRouting('');
     sizeTextarea();
   }
   document.addEventListener('click', (e) => {
@@ -1573,7 +1599,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       $$('.mpick-row').forEach((row) => { row.hidden = !row.textContent.toLowerCase().includes(query); });
     }
     if (e.target.id !== 'cmp-input') return;
-    $('#cmp-to').innerHTML = cmpTo(e.target.value);
+    updateComposerRouting(e.target.value);
     sizeTextarea();
     const v = e.target.value, p = e.target.selectionStart;
     if (v[p - 1] === '@') atMenu(e.target);

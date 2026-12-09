@@ -440,7 +440,9 @@ impl Workbench {
             || tasks
                 .iter()
                 .any(|task| task.status.is_active() || task.status == TaskStatus::WaitingUser);
-        let process = self.flow_pref(&process_key, true);
+        // Directly assigned work can be the only reply in a round.
+        let process =
+            active || direct || self.flow_pref(&process_key, turn.reply.trim().is_empty());
         let plan = !direct
             && tasks.iter().any(|task| task.parent_task_id().is_none())
             && tasks
@@ -901,7 +903,9 @@ impl Workbench {
         entry.when(
             !turn.detail.is_empty()
                 && turn.status != BotRunStatus::Succeeded
-                && turn.events.is_empty(),
+                && (turn.events.is_empty()
+                    || (turn.status == BotRunStatus::Failed
+                        && !turn.events.iter().any(|event| event.message == turn.detail))),
             |entry| {
                 entry.child(
                     row()
@@ -1176,6 +1180,7 @@ impl Workbench {
                         cx.listener(move |view, _, window, cx| {
                             view.bot_ui.flow.reply =
                                 Some((reply_room.clone(), reply_task.clone(), reply_name.clone()));
+                            view.refresh_bot_reply_context(cx);
                             view.focus_bot_composer(window, cx);
                             cx.notify();
                         }),
@@ -1528,7 +1533,7 @@ impl Workbench {
         let toggle_activity = activity_key.clone();
         let activity = visible_run_activity(run, self.settings.bot_stream_replies);
         let has_activity = activity.clone().next().is_some();
-        let activity_open = has_activity && self.flow_pref(&activity_key, true);
+        let activity_open = has_activity && self.flow_pref(&activity_key, run.status.is_running());
         let task_avatar = run
             .task_id
             .as_deref()

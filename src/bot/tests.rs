@@ -2,6 +2,44 @@ use super::board::{ReportedStatus, TaskCaller, TaskStatus, WorkerAction, WorkerA
 use super::*;
 
 #[test]
+fn history_usage_tracks_the_bytes_included_in_the_request() -> Result<()> {
+    let mut store = BotStore::default();
+    store.create_conversation("Context history")?;
+    let room = &mut store.conversations[0];
+    assert_eq!(room.coordinator_history_usage().used, 0);
+    assert_eq!(room.worker_history_usage().used, 0);
+    for index in 0..30 {
+        room.turns.push(Arc::new(conversation::MainTurn {
+            id: index.to_string(),
+            prompt: format!("第 {index} 轮\n{}", "历史".repeat(300)),
+            model: None,
+            status: BotRunStatus::Succeeded,
+            detail: String::new(),
+            reply: "旧回复".repeat(240),
+            started_at: 0,
+            finished_at: None,
+            events: Vec::new(),
+        }));
+    }
+    let context = room.coordinator_context(None);
+    let history = room.coordinator_history_usage();
+    assert_eq!(history.used, context.len());
+    assert!(history.used <= history.budget);
+    assert!(context.contains("第 29 轮"));
+    assert!(!context.contains("第 0 轮"));
+    let (records, worker) = room.worker_history(None, None);
+    assert_eq!(
+        room.worker_history_usage().used,
+        records
+            .iter()
+            .map(|(_, _, record)| record.len() + 1)
+            .sum::<usize>()
+    );
+    assert!(worker.used > 0 && worker.used <= worker.budget);
+    Ok(())
+}
+
+#[test]
 fn legacy_conversations_keep_their_runtime_in_the_default_project() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join(STATE_FILE);
@@ -1789,7 +1827,7 @@ fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
     assert_eq!(caller["task_id"], parent);
     assert_eq!(own["assistant"], "Beta");
     assert_eq!(room.task(&child).unwrap().bot_id, beta);
-    assert!(room.coordinator_context(&current).contains(&child));
+    assert!(room.coordinator_context(Some(&current)).contains(&child));
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use super::board::{ACTION_PREFIX, WorkerAction};
 use super::{
     ActivityKind, BotActivity, BotCli, BotRun, MAX_DIAGNOSTICS_BYTES, MAX_OUTPUT_BYTES,
-    excerpt_head, excerpt_tail,
+    ModelContextUsage, excerpt_head, excerpt_tail,
 };
 
 const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;
@@ -16,12 +16,14 @@ pub(crate) struct AgentOutput {
     pub(crate) text: String,
     pub(crate) diagnostics: String,
     pub(crate) session_id: Option<String>,
+    context_usage: Option<ModelContextUsage>,
 }
 
 struct Output<'a> {
     text: &'a mut String,
     diagnostics: &'a mut String,
     session_id: &'a mut Option<String>,
+    context_usage: &'a mut Option<ModelContextUsage>,
     activity: Option<&'a mut Vec<BotActivity>>,
 }
 
@@ -31,6 +33,7 @@ impl<'a> From<&'a mut BotRun> for Output<'a> {
             text: &mut run.output,
             diagnostics: &mut run.diagnostics,
             session_id: &mut run.session_id,
+            context_usage: &mut run.context_usage,
             activity: Some(&mut run.activity),
         }
     }
@@ -42,6 +45,7 @@ impl<'a> From<&'a mut AgentOutput> for Output<'a> {
             text: &mut result.text,
             diagnostics: &mut result.diagnostics,
             session_id: &mut result.session_id,
+            context_usage: &mut result.context_usage,
             activity: None,
         }
     }
@@ -53,6 +57,7 @@ struct Completion {
     failure: Option<String>,
     pi_reply_error: Option<String>,
     pi_stream: Option<PiStream>,
+    claude_usage: Option<(String, u64)>,
     dsh_turn_completed: bool,
     actions: Vec<WorkerAction>,
     seen_actions: Vec<WorkerAction>,
@@ -519,7 +524,9 @@ fn claude_event(event: &Value, completion: &mut Completion, output: &mut Output<
             }
         }
         Some("assistant") if event["parent_tool_use_id"].is_null() => {
-            if let Some(content) = event["message"]["content"].as_array() {
+            let message = &event["message"];
+            completion.claude_usage = claude_message_usage(message);
+            if let Some(content) = message["content"].as_array() {
                 for item in content {
                     match item["type"].as_str() {
                         Some("text") => {
@@ -540,6 +547,12 @@ fn claude_event(event: &Value, completion: &mut Completion, output: &mut Output<
         Some("result") => {
             parse_session_id(BotCli::Claude, output, &event["session_id"]);
             completion.observed = true;
+            if let Some((model, used)) = completion.claude_usage.take()
+                && let Some(window) = event["modelUsage"][model.as_str()]["contextWindow"].as_u64()
+                && window > 0
+            {
+                *output.context_usage = Some(ModelContextUsage { used, window });
+            }
             let result = event["result"].as_str();
             if event["is_error"].as_bool().unwrap_or_default() {
                 let message = result
@@ -552,6 +565,18 @@ fn claude_event(event: &Value, completion: &mut Completion, output: &mut Output<
         }
         _ => {}
     }
+}
+
+fn claude_message_usage(message: &Value) -> Option<(String, u64)> {
+    let model = message["model"].as_str()?;
+    let usage = &message["usage"];
+    // Claude reports uncached input separately from cache reads and writes.
+    let used = usage["input_tokens"]
+        .as_u64()?
+        .checked_add(usage["output_tokens"].as_u64()?)?
+        .checked_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))?
+        .checked_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))?;
+    (used > 0).then(|| (model.to_owned(), used))
 }
 
 fn opencode_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>) {
@@ -903,6 +928,27 @@ fn append_raw(target: &mut String, text: &str, limit: usize) {
 #[cfg(test)]
 mod message_boundary_tests {
     use super::*;
+
+    #[test]
+    fn claude_context_uses_last_top_level_message_and_its_model_window() {
+        let stdout = br#"
+{"type":"assistant","message":{"model":"previous","usage":{"input_tokens":140000,"output_tokens":100}}}
+{"type":"assistant","message":{"model":"current","usage":{"input_tokens":1000,"output_tokens":30,"cache_read_input_tokens":8000,"cache_creation_input_tokens":2000}}}
+{"type":"assistant","parent_tool_use_id":"subagent","message":{"model":"previous","usage":{"input_tokens":92000,"output_tokens":20}}}
+{"type":"result","usage":{"input_tokens":400000},"modelUsage":{"previous":{"contextWindow":200000},"current":{"contextWindow":100000}}}
+"#;
+        let mut parser = BotOutputParser::new(BotCli::Claude);
+        let mut output = AgentOutput::default();
+        parser.stdout_to(&mut output, stdout);
+        parser.finish_to(&mut output);
+        assert_eq!(
+            output.context_usage,
+            Some(ModelContextUsage {
+                used: 11030,
+                window: 100000,
+            })
+        );
+    }
 
     #[test]
     fn completed_codex_messages_are_separate_markdown_paragraphs() {

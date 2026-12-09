@@ -21,6 +21,7 @@ pub(super) struct FlowUi {
     activity: HashMap<String, bool>,
     handoffs: HashMap<String, bool>,
     pub(super) reply: Option<(String, String, String)>,
+    pub(super) reply_context: Option<(String, Option<crate::bot::ModelContextUsage>)>,
     pending_scroll: Option<String>,
     pending_round: Option<String>,
     pending_summary: Option<String>,

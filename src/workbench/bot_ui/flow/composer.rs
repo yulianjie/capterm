@@ -1,4 +1,5 @@
 use super::*;
+use crate::bot::{HistoryUsage, ModelContextUsage};
 
 struct MentionOption {
     name: String,
@@ -101,6 +102,39 @@ impl Workbench {
                 || parsed
                     .as_ref()
                     .is_some_and(|message| !message.everyone && message.assistants.is_empty()));
+        let context = thread.map(|thread| {
+            if replying.is_some() {
+                let run = selected_task
+                    .and_then(|task| task.run_id.as_deref())
+                    .and_then(|id| thread.runs.iter().find(|run| run.id == id));
+                run.map_or(ContextIndicator::Model(None), |run| {
+                    if let Some(usage) = run.context_usage {
+                        ContextIndicator::Model(Some(usage))
+                    } else {
+                        self.bot_ui
+                            .flow
+                            .reply_context
+                            .as_ref()
+                            .filter(|(id, _)| id == &run.id)
+                            .map_or(ContextIndicator::Model(None), |(_, usage)| match usage {
+                                Some(usage) => ContextIndicator::Model(Some(*usage)),
+                                None => ContextIndicator::Loading,
+                            })
+                    }
+                })
+            } else {
+                let usage = if direct.is_none()
+                    && parsed
+                        .as_ref()
+                        .is_none_or(|message| !message.everyone && message.assistants.is_empty())
+                {
+                    thread.coordinator_history_usage()
+                } else {
+                    thread.worker_history_usage()
+                };
+                ContextIndicator::History(usage)
+            }
+        });
         let suggestions = self.composer_mentions(thread, cx);
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
@@ -174,13 +208,14 @@ impl Workbench {
                             .min_w_0()
                             .h(px(24.))
                             .gap(px(6.))
-                            .child(destination)
+                            .child(destination.overflow_hidden())
                             .when(replying.is_some(), |row| {
                                 row.child(
                                     icon_tool("bot-cancel-reply", IconName::X, "取消回复", p)
                                         .h(px(21.))
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.bot_ui.flow.reply = None;
+                                            view.bot_ui.flow.reply_context = None;
                                             view.focus_bot_composer(window, cx);
                                             cx.notify();
                                         })),
@@ -326,52 +361,145 @@ impl Workbench {
                                                 })),
                                             )
                                     })
-                                    .child(div().flex_1())
-                                    .when(show_stop, |row| {
-                                        let room =
-                                            thread.map(|room| room.id.clone()).unwrap_or_default();
-                                        let stop = if minimal {
-                                            Button::new("bot-stop-round")
-                                                .ghost()
-                                                .w(px(28.))
-                                                .px(px(2.))
-                                                .accessibility_label("停止本轮")
-                                                .tooltip("停止本轮")
-                                                .icon(icon(IconName::CircleStop, 16., p.danger))
-                                        } else {
-                                            button("bot-stop-round", "停止本轮", p)
-                                                .icon(icon(IconName::CircleStop, 13., p.danger))
-                                                .text_color(p.danger)
-                                                .border_color(p.danger.opacity(0.45))
-                                        };
-                                        row.child(stop.h(px(28.)).on_click(cx.listener(
-                                            move |view, _, _, cx| view.stop_bot_round(&room, cx),
-                                        )))
-                                    })
                                     .child(
-                                        primary(
-                                            "send-bot-task",
-                                            if minimal { "" } else { "发送" },
-                                            p,
-                                        )
-                                        .icon(icon(
-                                            IconName::Send,
-                                            if minimal { 15. } else { 13. },
-                                            p.primary_text,
-                                        ))
-                                        .h(px(28.))
-                                        .when(minimal, |button| button.w(px(40.)))
-                                        .accessibility_label("发送")
-                                        .flex_shrink_0()
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.send_bot_composer(window, cx)
-                                            }),
-                                        ),
+                                        row()
+                                            .gap(px(4.))
+                                            .ml_auto()
+                                            .flex_shrink_0()
+                                            .when_some(context, |row, context| {
+                                                row.child(context.render(p))
+                                            })
+                                            .when(show_stop, |row| {
+                                                let room = thread
+                                                    .map(|room| room.id.clone())
+                                                    .unwrap_or_default();
+                                                let stop = if minimal {
+                                                    Button::new("bot-stop-round")
+                                                        .ghost()
+                                                        .w(px(28.))
+                                                        .px(px(2.))
+                                                        .accessibility_label("停止本轮")
+                                                        .tooltip("停止本轮")
+                                                        .icon(icon(
+                                                            IconName::CircleStop,
+                                                            16.,
+                                                            p.danger,
+                                                        ))
+                                                } else {
+                                                    button("bot-stop-round", "停止本轮", p)
+                                                        .icon(icon(
+                                                            IconName::CircleStop,
+                                                            13.,
+                                                            p.danger,
+                                                        ))
+                                                        .text_color(p.danger)
+                                                        .border_color(p.danger.opacity(0.45))
+                                                };
+                                                row.child(stop.h(px(28.)).on_click(cx.listener(
+                                                    move |view, _, _, cx| {
+                                                        view.stop_bot_round(&room, cx)
+                                                    },
+                                                )))
+                                            })
+                                            .child(
+                                                primary(
+                                                    "send-bot-task",
+                                                    if minimal { "" } else { "发送" },
+                                                    p,
+                                                )
+                                                .icon(icon(
+                                                    IconName::Send,
+                                                    if minimal { 15. } else { 13. },
+                                                    p.primary_text,
+                                                ))
+                                                .h(px(28.))
+                                                .when(minimal, |button| button.w(px(40.)))
+                                                .accessibility_label("发送")
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.send_bot_composer(window, cx)
+                                                })),
+                                            ),
                                     ),
                             ),
                     ),
             )
+    }
+
+    pub(in crate::workbench) fn refresh_bot_reply_context(&mut self, cx: &mut Context<Self>) {
+        self.bot_ui.flow.reply_context = None;
+        let Some((room, task, _)) = &self.bot_ui.flow.reply else {
+            return;
+        };
+        let Some(thread) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|item| &item.id == room)
+        else {
+            return;
+        };
+        let Some(task) = thread.task(task) else {
+            return;
+        };
+        let Some(bot) = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id) else {
+            return;
+        };
+        let Some(run) = task
+            .run_id
+            .as_deref()
+            .and_then(|id| thread.runs.iter().find(|run| run.id == id))
+            .filter(|run| !run.status.is_running() && bot.cli == BotCli::Codex)
+        else {
+            return;
+        };
+        let profile = self.bot_profile(&bot.profile_id);
+        let Some(session) = run
+            .native_session_id()
+            .filter(|_| run.matches_binding(bot, profile).unwrap_or(false))
+        else {
+            return;
+        };
+        let distribution = crate::bot::wsl::distribution(&bot.profile_id).map(str::to_owned);
+        let connection = if crate::bot::on_device(&bot.profile_id) {
+            None
+        } else {
+            let Some(connection) = self
+                .bot_tab(&bot.profile_id)
+                .and_then(|tab| tab.connection.clone())
+            else {
+                return;
+            };
+            Some(connection)
+        };
+        let reply = self.bot_ui.flow.reply.clone();
+        let id = run.id.clone();
+        let session = session.to_owned();
+        self.bot_ui.flow.reply_context = Some((id.clone(), None));
+        let usage = self.runtime.spawn(async move {
+            crate::bot::context_usage::codex_usage(
+                &session,
+                distribution.as_deref(),
+                connection.as_deref(),
+            )
+            .await
+        });
+        cx.spawn(async move |view, cx| {
+            let usage = usage.await.ok().flatten();
+            let _ = view.update(cx, |view, cx| {
+                let flow = &mut view.bot_ui.flow;
+                if flow.reply == reply
+                    && flow
+                        .reply_context
+                        .as_ref()
+                        .is_some_and(|(run, _)| run == &id)
+                {
+                    flow.reply_context = usage.map(|usage| (id, Some(usage)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn bot_compact_composer_tools(
@@ -699,6 +827,127 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+enum ContextIndicator {
+    History(HistoryUsage),
+    Model(Option<ModelContextUsage>),
+    Loading,
+}
+
+impl ContextIndicator {
+    fn render(self, p: Palette) -> impl IntoElement {
+        let (title, detail, meter, loading) = match self {
+            Self::History(HistoryUsage { used, budget }) => (
+                "会话历史预算",
+                format!("已用 {used} / 共 {budget} 字节"),
+                Some((used as u64, budget as u64)),
+                false,
+            ),
+            Self::Model(Some(ModelContextUsage { used, window })) if window > 0 => (
+                "模型上下文",
+                format!("已用 {used} / 共 {window} token"),
+                Some((used, window)),
+                false,
+            ),
+            Self::Model(_) => (
+                "上下文未知",
+                "CLI 尚未提供完整的用量和窗口大小".to_owned(),
+                None,
+                false,
+            ),
+            Self::Loading => (
+                "读取上下文…",
+                "正在读取该任务的原生 CLI 会话用量".to_owned(),
+                None,
+                true,
+            ),
+        };
+        let percentages = meter.map(|(used, capacity)| {
+            let remaining = remaining_percent(used, capacity);
+            format!("已用 {}% · 剩余 {remaining}%", 100 - remaining)
+        });
+        let progress = meter
+            .map(|(used, capacity)| {
+                let color = if remaining_percent(used, capacity) <= 20 {
+                    p.warn
+                } else {
+                    p.muted
+                };
+                (used.min(capacity) as f32 / capacity as f32, color)
+            })
+            .or_else(|| loading.then(|| (0.25, p.muted.opacity(0.55))));
+
+        row()
+            .id("bot-context-remaining")
+            .flex_shrink_0()
+            .size(px(24.))
+            .justify_center()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let center = bounds.center();
+                        if let Some((used, color)) = progress {
+                            paint_context_arc(window, center, 1., p.muted.opacity(0.26), false);
+                            if used > 0. {
+                                paint_context_arc(window, center, used, color, false);
+                            }
+                        } else {
+                            paint_context_arc(window, center, 1., p.muted, true);
+                        }
+                    },
+                )
+                .size(px(14.)),
+            )
+            .tooltip(move |window, cx| {
+                let percentages = percentages.clone();
+                let detail = detail.clone();
+                Tooltip::element(move |_, _| {
+                    col()
+                        .gap(px(3.))
+                        .text_size(ui_text(12.))
+                        .child(muted(title, p))
+                        .when_some(percentages.clone(), |tip, percentages| {
+                            tip.child(div().font_weight(FontWeight::SEMIBOLD).child(percentages))
+                        })
+                        .child(detail.clone())
+                })
+                .py(px(6.))
+                .px(px(9.))
+                .build(window, cx)
+            })
+    }
+}
+
+fn paint_context_arc(
+    window: &mut Window,
+    center: Point<Pixels>,
+    fraction: f32,
+    color: Hsla,
+    dashed: bool,
+) {
+    let mut path = PathBuilder::stroke(px(1.5));
+    if dashed {
+        path = path.dash_array(&[px(2.5), px(2.)]);
+    }
+    let segments = (32. * fraction).ceil() as u32;
+    path.move_to(center + point(px(0.), px(-6.)));
+    for segment in 1..=segments {
+        let angle = std::f32::consts::TAU * fraction * segment as f32 / segments as f32;
+        let (sin, cos) = angle.sin_cos();
+        path.line_to(center + point(px(6. * sin), px(-6. * cos)));
+    }
+    if fraction == 1. {
+        path.close();
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn remaining_percent(used: u64, capacity: u64) -> u8 {
+    (u128::from(capacity.saturating_sub(used)) * 100 / u128::from(capacity)) as u8
 }
 
 fn composer_tool(

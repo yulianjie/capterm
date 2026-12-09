@@ -272,7 +272,7 @@ impl Workbench {
             .activity
             .get(&task.id)
             .copied()
-            .unwrap_or(!live);
+            .unwrap_or(false);
         let streaming = self.settings.bot_stream_replies;
         let entries = run
             .into_iter()
