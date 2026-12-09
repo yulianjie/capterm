@@ -1,6 +1,7 @@
 use super::cards::flow_activity_lines;
 use super::*;
 use crate::bot::conversation::TurnEventKind;
+use crate::workbench::bot_chat::TurnKey;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 enum TurnEntry<'a> {
@@ -527,6 +528,11 @@ impl Workbench {
                     .size_full(),
                 )
             });
+        let key = TurnKey::new(&room.id, &turn.id);
+        let stop = self.can_stop_bot_round(&key).then(|| {
+            flow_link(format!("{id}-stop"), "停止本轮", IconName::CircleStop, p)
+                .on_click(cx.listener(move |view, _, _, cx| view.cancel_main_turn(&key, cx)))
+        });
         if !expanded {
             return entry.child(
                 flow_card(p).child(
@@ -553,7 +559,8 @@ impl Workbench {
                             muted(summary, p)
                                 .max_w(px(if width < 640. { 112. } else { 240. }))
                                 .truncate(),
-                        ),
+                        )
+                        .children(stop),
                 ),
             );
         }
@@ -900,25 +907,27 @@ impl Workbench {
                 )),
             };
         }
-        entry.when(
-            !turn.detail.is_empty()
-                && turn.status != BotRunStatus::Succeeded
-                && (turn.events.is_empty()
-                    || (turn.status == BotRunStatus::Failed
-                        && !turn.events.iter().any(|event| event.message == turn.detail))),
-            |entry| {
-                entry.child(
-                    row()
-                        .ml(px(inset))
-                        .gap(px(8.))
-                        .child(icon(IconName::Info, 14., p.muted))
-                        .child(message_text(
-                            turn.detail.clone(),
-                            bot_status_color(turn.status, p),
-                        )),
-                )
-            },
-        )
+        let show_detail = !turn.detail.is_empty()
+            && turn.status != BotRunStatus::Succeeded
+            && (turn.status.is_running()
+                || turn.events.is_empty()
+                || (turn.status == BotRunStatus::Failed
+                    && !turn.events.iter().any(|event| event.message == turn.detail)));
+        entry.when(show_detail || stop.is_some(), |entry| {
+            entry.child(
+                row()
+                    .ml(px(inset))
+                    .gap(px(8.))
+                    .when(show_detail, |line| {
+                        line.child(icon(IconName::Info, 14., p.muted))
+                            .child(message_text(
+                                turn.detail.clone(),
+                                bot_status_color(turn.status, p),
+                            ))
+                    })
+                    .children(stop),
+            )
+        })
     }
 
     fn flow_participant_avatars(&self, tasks: &[&BoardTask], p: Palette) -> Div {

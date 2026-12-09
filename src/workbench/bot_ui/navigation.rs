@@ -166,7 +166,9 @@ fn room_preview(
         )
     };
     let turn = room.turns.last();
-    let waiting = current_room_tasks(room)
+    let waiting = room
+        .tasks
+        .iter()
         .filter(|task| task.status == TaskStatus::WaitingUser)
         .max_by_key(|task| waiting_since(room, task));
     let at = room_latest_activity(room);
@@ -185,7 +187,7 @@ fn room_preview(
         .tasks
         .iter()
         .any(|task| task.status == TaskStatus::Running)
-        || turn.is_some_and(|turn| turn.status.is_running());
+        || room.turns.iter().any(|turn| turn.status.is_running());
     let failed = current_room_tasks(room)
         .filter(|task| task.status == TaskStatus::Failed)
         .max_by_key(|task| task.finished_at.unwrap_or(task.created_at));

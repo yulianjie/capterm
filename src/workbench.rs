@@ -369,7 +369,7 @@ struct Workbench {
     bot_runs: HashMap<String, bots::ActiveRun>,
     bot_takeovers: HashMap<String, bots::BotResume>,
     bot_handoffs: HashMap<String, u64>,
-    main_turns: HashMap<String, bot_chat::LiveTurn>,
+    main_turns: HashMap<bot_chat::TurnKey, bot_chat::LiveTurn>,
     bot_summaries: HashMap<String, bot_profiles::SummaryJob>,
     bot_discovery: bot_discovery::DiscoveryState,
     wsl_names: Vec<String>,

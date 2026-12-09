@@ -35,7 +35,7 @@ pub(super) struct FlowUi {
     pub(super) composer_focused: bool,
     pub(super) mention_index: usize,
     pub(super) mention_dismissed: Option<SharedString>,
-    mention_scroll: ScrollHandle,
+    pub(super) mention_scroll: ScrollHandle,
     composer_placeholder: String,
 }
 
@@ -708,7 +708,7 @@ impl Workbench {
             } else {
                 "选择主助手的运行位置和 CLI"
             })
-            .disabled(thread.is_some_and(|r| r.archived || self.main_turns.contains_key(&r.id)))
+            .disabled(thread.is_some_and(|r| r.archived || self.has_live_bot_round(&r.id)))
             .dropdown_menu(move |menu, window, cx| {
                 let mut menu = if fixed_location {
                     coordinator_options(

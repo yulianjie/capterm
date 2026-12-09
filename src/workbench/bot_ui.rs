@@ -114,6 +114,10 @@ impl BotWorkspaceUi {
                     InputEvent::Change => {
                         view.bot_ui.flow.mention_index = 0;
                         view.bot_ui.flow.mention_dismissed = None;
+                        view.bot_ui
+                            .flow
+                            .mention_scroll
+                            .set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     }
                     InputEvent::Focus | InputEvent::Blur => {
@@ -433,16 +437,6 @@ impl Workbench {
             return;
         }
         let thread = if let Some(thread) = self.active_bot_conversation() {
-            if thread.turns.iter().any(|turn| turn.status.is_running())
-                || thread.tasks.iter().any(|task| {
-                    task.status.is_active()
-                        || task.status == crate::bot::board::TaskStatus::WaitingUser
-                })
-            {
-                self.show_bot_ui_error("本轮仍在进行。可以回复一项任务，或等本轮结束后发送。", cx);
-                self.focus_bot_composer(window, cx);
-                return;
-            }
             thread.id.clone()
         } else {
             match self.new_bot_conversation(cx) {
@@ -529,10 +523,7 @@ fn coordinator_action(
     let room = room.map(str::to_owned);
     let project = project.map(str::to_owned);
     menu_action(label, owner, move |view, _, cx| {
-        if room
-            .as_ref()
-            .is_some_and(|id| view.main_turns.contains_key(id))
-        {
+        if room.as_ref().is_some_and(|id| view.has_live_bot_round(id)) {
             return;
         }
         let result = view.change_bot_store(

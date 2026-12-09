@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
 use tokio::sync::oneshot;
 
-use super::*;
+use super::{bot_chat::TurnKey, *};
 use crate::bot::{BotDefinition, BotOutputParser, BotRunStatus, BotStore, LOCAL_PROFILE};
 use crate::ssh::{TaskExit, TaskOutput};
 
@@ -15,7 +15,7 @@ pub(super) struct BotResume {
 }
 
 pub(super) struct ActiveRun {
-    conversation: String,
+    key: TurnKey,
     parser: BotOutputParser,
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -324,10 +324,7 @@ impl Workbench {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(
-            !self.main_turns.contains_key(id),
-            "请先停止此会话中的主助手。"
-        );
+        ensure!(!self.has_live_bot_round(id), "请先停止此会话中的主助手。");
         self.change_bot_store(
             |store| {
                 let index = store
@@ -459,6 +456,7 @@ impl Workbench {
             .find(|r| r.id == thread)
             .and_then(|r| r.task(task_id))
             .context("任务已不存在。")?;
+        let key = TurnKey::new(thread, &task.turn_id);
         let bot = &task.bot_id;
         let definition = self
             .bot_store
@@ -488,7 +486,7 @@ impl Workbench {
         self.bot_runs.insert(
             id.clone(),
             ActiveRun {
-                conversation: thread.to_owned(),
+                key,
                 parser: BotOutputParser::new(invocation.cli),
                 cancel: Some(cancel),
             },
@@ -1023,7 +1021,7 @@ impl Workbench {
                 let Some(task) = self.bot_runs.get_mut(&id) else {
                     return;
                 };
-                let Some(run) = self.bot_store.run_mut(&task.conversation, &id) else {
+                let Some(run) = self.bot_store.run_mut(&task.key.room, &id) else {
                     return;
                 };
                 match output {
@@ -1033,8 +1031,8 @@ impl Workbench {
                 let actions = task.parser.take_actions();
                 if !actions.is_empty() {
                     update_notices = true;
-                    let room = task.conversation.clone();
-                    self.apply_worker_controls(&room, &id, actions, cx);
+                    let key = task.key.clone();
+                    self.apply_worker_controls(&key, &id, actions, cx);
                 }
                 if self.bot_checkpoint.is_none() {
                     self.bot_checkpoint = Some(cx.spawn(async |view, cx| {
@@ -1054,11 +1052,11 @@ impl Workbench {
                 let Some(mut task) = self.bot_runs.remove(&id) else {
                     return;
                 };
-                let Some(run) = self.bot_store.run_mut(&task.conversation, &id) else {
+                let Some(run) = self.bot_store.run_mut(&task.key.room, &id) else {
                     return;
                 };
                 task.parser.finish(run);
-                self.apply_worker_controls(&task.conversation, &id, task.parser.take_actions(), cx);
+                self.apply_worker_controls(&task.key, &id, task.parser.take_actions(), cx);
                 let (status, detail) = match result {
                     Ok(TaskExit::Exited(0)) => match task.parser.failure() {
                         Some(reason) => (BotRunStatus::Failed, Some(reason.to_owned())),
@@ -1082,13 +1080,13 @@ impl Workbench {
                     Err(error) => (BotRunStatus::Failed, Some(format!("{error:#}"))),
                 };
                 self.bot_store
-                    .finish_run(&task.conversation, &id, status, detail.clone());
+                    .finish_run(&task.key.room, &id, status, detail.clone());
                 if status == BotRunStatus::Failed
                     && let Some(thread) = self
                         .bot_store
                         .conversations
                         .iter()
-                        .find(|r| r.id == task.conversation)
+                        .find(|r| r.id == task.key.room)
                     && let Some(row) = thread.task_for_run(&id)
                     && let Some(issue) = thread
                         .runs
@@ -1099,7 +1097,7 @@ impl Workbench {
                     let task_id = row.id.clone();
                     let question = format!("{} · {}", row.bot_name, issue);
                     if let Err(error) = self.bot_store.system_question(
-                        &task.conversation,
+                        &task.key.room,
                         &task_id,
                         &question,
                         vec!["重试".into()],
@@ -1112,7 +1110,7 @@ impl Workbench {
                         .bot_store
                         .conversations
                         .iter()
-                        .find(|room| room.id == task.conversation)
+                        .find(|room| room.id == task.key.room)
                         .and_then(|room| room.task_for_run(&id))
                         .filter(|row| {
                             row.status == crate::bot::board::TaskStatus::Succeeded
@@ -1129,7 +1127,7 @@ impl Workbench {
                         });
                     if let Some((task_id, reason)) = blocked {
                         if let Err(error) = self.bot_store.system_question(
-                            &task.conversation,
+                            &task.key.room,
                             &task_id,
                             &reason,
                             vec!["重试".into()],
@@ -1143,7 +1141,7 @@ impl Workbench {
                     self.bot_unsaved = true;
                     self.bot_problem = Some(format!("无法保存任务结果：{error:#}"));
                 }
-                self.worker_finished(&task.conversation, &id, window, cx);
+                self.worker_finished(&task.key, &id, window, cx);
                 self.open_scheduled_bot_takeover(&id, status, window, cx);
             }
         }

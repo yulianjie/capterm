@@ -1184,7 +1184,7 @@ impl BotStore {
         Ok(changed)
     }
 
-    fn room_is_running(room: &BotConversation) -> bool {
+    pub(crate) fn room_is_running(room: &BotConversation) -> bool {
         room.turns.iter().any(|turn| turn.status.is_running())
             || room.runs.iter().any(|run| run.status.is_running())
     }

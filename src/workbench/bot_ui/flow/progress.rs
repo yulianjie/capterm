@@ -10,16 +10,37 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let Some(turn) = room.turns.last() else {
+        let running_turns: Vec<_> = room
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, turn)| turn.status.is_running())
+            .collect();
+        let Some((index, turn)) = running_turns
+            .last()
+            .copied()
+            .or_else(|| room.turns.iter().enumerate().next_back())
+        else {
             return div();
         };
         let tasks = room
             .tasks
             .iter()
-            .filter(|task| task.turn_id == turn.id)
+            .filter(|task| {
+                task.turn_id == turn.id
+                    || running_turns
+                        .iter()
+                        .any(|(_, round)| task.turn_id == round.id)
+            })
             .map(|task| task.as_ref())
             .collect::<Vec<_>>();
-        let number = room.turns.len();
+        let number = index + 1;
+        let parallel = running_turns.len() > 1;
+        let label = if parallel {
+            format!("{} 轮进行中", running_turns.len())
+        } else {
+            format!("第 {number} 轮")
+        };
         let strip =
             col()
                 .flex_shrink_0()
@@ -66,7 +87,7 @@ impl Workbench {
             .px(px(14.))
             .min_w_0()
             .when(height < 600., |header| {
-                header.child(heading(format!("第 {number} 轮")).flex_shrink_0())
+                header.child(heading(label.clone()).flex_shrink_0())
             })
             .when(height >= 600., |header| {
                 header.child(
@@ -79,7 +100,7 @@ impl Workbench {
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex_shrink_0()
                         .icon(flow_chevron(open, p))
-                        .label(format!("第 {number} 轮"))
+                        .label(label)
                         .tooltip(if open {
                             "收起协作进度"
                         } else {
@@ -90,17 +111,19 @@ impl Workbench {
                         })),
                 )
             })
-            .child(
-                row()
-                    .gap(px(5.))
-                    .flex_shrink_0()
-                    .child(bot_state_icon(IconName::LoaderCircle, 13., p.accent))
-                    .child(
-                        muted(format!("运行中 {elapsed}"), p)
-                            .text_color(p.accent)
-                            .text_size(ui_text(12.)),
-                    ),
-            )
+            .when(!parallel, |header| {
+                header.child(
+                    row()
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .child(bot_state_icon(IconName::LoaderCircle, 13., p.accent))
+                        .child(
+                            muted(format!("运行中 {elapsed}"), p)
+                                .text_color(p.accent)
+                                .text_size(ui_text(12.)),
+                        ),
+                )
+            })
             .children(status_counts.into_iter().filter_map(|(status, count)| {
                 (count > 0).then(|| {
                     row()
@@ -144,9 +167,14 @@ impl Workbench {
                                         IconName::ArrowRight,
                                         p,
                                     )
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.show_bot_tasks(cx)),
-                                    ),
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            if parallel {
+                                                view.bot_ui.panel.all_turns = true;
+                                            }
+                                            view.show_bot_tasks(cx);
+                                        },
+                                    )),
                                 ),
                             )
                         }),

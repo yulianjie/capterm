@@ -1,5 +1,6 @@
 use super::*;
 use crate::bot::{HistoryUsage, ModelContextUsage};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 struct MentionOption {
     name: String,
@@ -32,19 +33,18 @@ impl Workbench {
         let value = input.value();
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
         let replying = self.bot_ui.flow.reply.as_ref();
-        let running = thread.is_some_and(|room| {
-            room.turns.iter().any(|turn| turn.status.is_running())
-                || room
-                    .tasks
-                    .iter()
-                    .any(|task| task.status.is_active() || task.status == TaskStatus::WaitingUser)
+        let running_rounds = thread.map_or(0, |room| {
+            room.turns
+                .iter()
+                .filter(|turn| turn.status.is_running())
+                .count()
         });
-        let show_stop = running && direct.is_none()
-            || thread.is_some_and(|room| {
-                room.tasks
-                    .iter()
-                    .any(|task| task.status == TaskStatus::Running)
-            });
+        let show_stop = thread.is_some_and(|room| self.has_live_bot_round(&room.id));
+        let stop_label = if running_rounds > 1 {
+            "停止全部"
+        } else {
+            "停止本轮"
+        };
         let parsed = parse_message(&value, None, &self.bot_store.bots).ok();
         let selected_task = replying.and_then(|(room, task, _)| {
             self.bot_store
@@ -146,6 +146,9 @@ impl Workbench {
                 .composer_height
                 .map(|h| h.clamp(40., ((height - 40.) * 0.5 - 76.).max(40.)))
         };
+        let mention_h = (height * 0.42)
+            .min(330.)
+            .min((height - composer_h.unwrap_or(100.) - 124.).max(74.));
         let focused = self.bot_ui.flow.composer_focused;
         let grip = resize_handle("bot-composer-resize", Axis::Vertical)
             .inside(HandleEdge::Leading)
@@ -237,12 +240,12 @@ impl Workbench {
                             .border_color(if focused { p.accent } else { p.line_strong })
                             .bg(p.input)
                             .when(mention_open, |box_| {
-                                box_.child(self.bot_composer_mention_menu(
+                                box_.child(deferred(self.bot_composer_mention_menu(
                                     &suggestions,
-                                    height,
+                                    mention_h,
                                     p,
                                     cx,
-                                ))
+                                )))
                             })
                             .when(self.bot_ui.show_model && replying.is_none(), |box_| {
                                 box_.child(self.bot_composer_model_field(
@@ -378,15 +381,15 @@ impl Workbench {
                                                         .ghost()
                                                         .w(px(28.))
                                                         .px(px(2.))
-                                                        .accessibility_label("停止本轮")
-                                                        .tooltip("停止本轮")
+                                                        .accessibility_label(stop_label)
+                                                        .tooltip(stop_label)
                                                         .icon(icon(
                                                             IconName::CircleStop,
                                                             16.,
                                                             p.danger,
                                                         ))
                                                 } else {
-                                                    button("bot-stop-round", "停止本轮", p)
+                                                    button("bot-stop-round", stop_label, p)
                                                         .icon(icon(
                                                             IconName::CircleStop,
                                                             13.,
@@ -397,7 +400,7 @@ impl Workbench {
                                                 };
                                                 row.child(stop.h(px(28.)).on_click(cx.listener(
                                                     move |view, _, _, cx| {
-                                                        view.stop_bot_round(&room, cx)
+                                                        view.stop_bot_rounds(&room, cx)
                                                     },
                                                 )))
                                             })
@@ -619,7 +622,7 @@ impl Workbench {
     fn bot_composer_mention_menu(
         &self,
         suggestions: &[MentionOption],
-        height: f32,
+        max_height: f32,
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -632,81 +635,94 @@ impl Workbench {
             .iter()
             .position(|item| !item.member && item.bot.is_some());
         let first_member = suggestions.first().is_some_and(|item| item.member);
+        let scroll = &self.bot_ui.flow.mention_scroll;
+        let options = suggestions.iter().enumerate().map(|(index, item)| {
+            let title = if index == 0 && first_member {
+                Some("成员")
+            } else if Some(index) == first_other {
+                Some("其他助手（发送后邀请）")
+            } else {
+                None
+            };
+            let name = item.name.clone();
+            let selected_item = index == selected;
+            let option = row()
+                .id(("mention-option", index))
+                .h(px(37.))
+                .flex_shrink_0()
+                .w_full()
+                .px(px(7.))
+                .gap(px(8.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .when(selected_item, |row| row.bg(p.hover))
+                .when_some(item.bot.as_ref(), |row, bot| {
+                    let (status, color) = self.bot_display_status(bot, p);
+                    row.child(bot_avatar(
+                        &bot.name,
+                        avatar_color(&bot.color),
+                        bot.avatar.as_ref(),
+                        22.,
+                        p,
+                    ))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(heading(bot.name.clone()))
+                            .when(!bot.role.is_empty(), |row| {
+                                row.child(muted(bot.role.clone(), p).truncate())
+                            }),
+                    )
+                    .child(
+                        muted(status, p)
+                            .text_color(color)
+                            .flex_shrink_0()
+                            .max_w(px(112.))
+                            .truncate(),
+                    )
+                })
+                .when(item.bot.is_none(), |row| {
+                    row.child(icon(IconName::Users, 15., p.muted))
+                        .child(heading("@全体"))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.insert_bot_mention(&name, window, cx)
+                }));
+            col()
+                .flex_shrink_0()
+                .when_some(title, |col, title| {
+                    col.child(muted(title, p).px(px(7.)).pt(px(5.)))
+                })
+                .child(option)
+        });
         col()
-            .id("bot-composer-mentions")
             .absolute()
             .bottom_full()
             .left_0()
             .w(px(334.))
             .max_w_full()
-            .max_h(px((height * 0.42).min(330.)))
-            .overflow_y_scroll()
-            .track_scroll(&self.bot_ui.flow.mention_scroll)
             .rounded(px(8.))
             .bg(p.raised)
             .border_1()
             .border_color(p.line_strong)
             .shadow_lg()
-            .p(px(4.))
-            .children(suggestions.iter().enumerate().map(|(index, item)| {
-                let title = if index == 0 && first_member {
-                    Some("成员")
-                } else if Some(index) == first_other {
-                    Some("其他助手（发送后邀请）")
-                } else {
-                    None
-                };
-                let name = item.name.clone();
-                let selected_item = index == selected;
-                let option = row()
-                    .id(("mention-option", index))
-                    .h(px(37.))
-                    .w_full()
-                    .px(px(7.))
-                    .gap(px(8.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.hover))
-                    .when(selected_item, |row| row.bg(p.hover))
-                    .when_some(item.bot.as_ref(), |row, bot| {
-                        let (status, color) = self.bot_display_status(bot, p);
-                        row.child(bot_avatar(
-                            &bot.name,
-                            avatar_color(&bot.color),
-                            bot.avatar.as_ref(),
-                            22.,
-                            p,
-                        ))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(heading(bot.name.clone()))
-                                .when(!bot.role.is_empty(), |row| {
-                                    row.child(muted(bot.role.clone(), p).truncate())
-                                }),
-                        )
-                        .child(
-                            muted(status, p)
-                                .text_color(color)
-                                .max_w(px(112.))
-                                .truncate(),
-                        )
-                    })
-                    .when(item.bot.is_none(), |row| {
-                        row.child(icon(IconName::Users, 15., p.muted))
-                            .child(heading("@全体"))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.insert_bot_mention(&name, window, cx)
-                    }));
+            .child(
                 col()
-                    .when_some(title, |col, title| {
-                        col.child(muted(title, p).px(px(7.)).pt(px(5.)))
-                    })
-                    .child(option)
-            }))
+                    .id("bot-composer-mentions")
+                    .occlude()
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .rounded(px(8.))
+                    .pl(px(4.))
+                    .pr(px(9.))
+                    .py(px(4.))
+                    .children(options),
+            )
+            .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
     }
 
     pub(in crate::workbench) fn handle_composer_key(

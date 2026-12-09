@@ -31,7 +31,7 @@ pub(super) struct PanelUi {
     tab: PanelTab,
     selected: Option<PanelSelection>,
     detail: Rc<InspectorState>,
-    all_turns: bool,
+    pub(super) all_turns: bool,
     tree: bool,
     all_rooms: bool,
     zoomed: bool,

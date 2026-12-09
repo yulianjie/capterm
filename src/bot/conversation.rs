@@ -297,7 +297,10 @@ impl BotConversation {
             records.push(line);
             true
         };
-        'history: for turn in self.turns.iter().rev().take(20) {
+        let end = current
+            .and_then(|id| self.turns.iter().rposition(|turn| turn.id == id))
+            .map_or(self.turns.len(), |index| index + 1);
+        'history: for turn in self.turns[..end].iter().rev().take(20) {
             for run in self
                 .runs
                 .iter()
@@ -305,14 +308,14 @@ impl BotConversation {
                 .filter(|run| run.turn_id.as_deref() == Some(&turn.id))
             {
                 if !push(
-                    serde_json::json!({"kind":"assistant_task","task_id":run.task_id,"run_id":run.id,"assistant":run.bot_name,"task":excerpt_head(&run.prompt, 1600),
+                    serde_json::json!({"kind":"assistant_task","turn_id":turn.id,"task_id":run.task_id,"run_id":run.id,"assistant":run.bot_name,"task":excerpt_head(&run.prompt, 1600),
                     "status":run.status.label(),"result":excerpt_tail(&run.output, 4600),"current_turn":Some(turn.id.as_str()) == current}),
                 ) {
                     break 'history;
                 }
             }
             if !push(
-                serde_json::json!({"kind":"conversation","user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
+                serde_json::json!({"kind":"conversation","turn_id":turn.id,"status":turn.status.label(),"user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
                 "current_turn":Some(turn.id.as_str()) == current}),
             ) {
                 break;
@@ -345,6 +348,43 @@ impl BotConversation {
 mod tests {
     use super::*;
     use crate::bot::BotCli;
+
+    #[test]
+    fn an_older_round_keeps_its_context_after_later_messages_arrive() -> Result<()> {
+        let turns: Vec<_> = (0..25)
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.to_string(), "prompt": format!("request {n}"),
+                    "status": "running", "started_at": n,
+                })
+            })
+            .collect();
+        let room: BotConversation = serde_json::from_value(serde_json::json!({
+            "id": "room", "title": "Fixture", "turns": turns,
+            "runs": [{
+                "id": "run", "turn_id": "1", "bot_id": "worker", "bot_name": "Worker",
+                "prompt": "work", "output": "finished", "status": "succeeded", "started_at": 1,
+            }]
+        }))?;
+        let context = room.coordinator_context(Some("1"));
+        let records = context
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert!(records.iter().any(|record| record["user"] == "request 0"));
+        assert!(
+            records
+                .iter()
+                .any(|record| { record["user"] == "request 1" && record["current_turn"] == true })
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| { record["result"] == "finished" && record["turn_id"] == "1" })
+        );
+        assert!(records.iter().all(|record| record["user"] != "request 2"));
+        Ok(())
+    }
 
     fn bot(name: &str) -> BotDefinition {
         BotDefinition {

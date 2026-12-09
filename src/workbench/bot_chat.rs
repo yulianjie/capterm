@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{Event, Workbench, bot_discovery::Target};
 use crate::bot::{
-    BotDefinition, BotRunStatus, DEFAULT_PROJECT_ID, LOCAL_PROFILE,
+    BotDefinition, BotRunStatus, BotStore, DEFAULT_PROJECT_ID, LOCAL_PROFILE,
     board::{TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
     conversation::{MainTurn, TurnEvent, TurnEventKind, parse_message},
     local_agent::{CoordinatorBot, CoordinatorDecision, LocalEngine, coordinate},
@@ -40,30 +40,43 @@ struct Assignment {
     text: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct TurnKey {
+    pub(super) room: String,
+    pub(super) turn: String,
+}
+
+impl TurnKey {
+    pub(super) fn new(room: &str, turn: &str) -> Self {
+        Self {
+            room: room.to_owned(),
+            turn: turn.to_owned(),
+        }
+    }
+}
+
 pub(super) enum ChatEvent {
     CoordinatorConnected {
-        room: String,
-        turn: String,
+        key: TurnKey,
+        attempt: u64,
     },
     CoordinatorReply {
-        room: String,
-        turn: String,
+        key: TurnKey,
+        attempt: u64,
         text: String,
     },
     Decision {
-        room: String,
-        turn: String,
+        key: TurnKey,
+        attempt: u64,
         result: Result<(LocalEngine, CoordinatorDecision)>,
     },
     ConnectionTimeout {
-        room: String,
-        turn: String,
+        key: TurnKey,
         ticket: u64,
     },
 }
 
 pub(super) struct LiveTurn {
-    id: String,
     text: String,
     model: Option<String>,
     mentions: Vec<String>,
@@ -75,6 +88,13 @@ pub(super) struct LiveTurn {
     active: HashSet<String>,
     stopping: bool,
     phase: Phase,
+}
+
+impl LiveTurn {
+    fn is_planning(&self, attempt: u64) -> bool {
+        !self.stopping
+            && matches!(self.phase, Phase::Planning { attempt: active, .. } if active == attempt)
+    }
 }
 
 #[derive(Clone)]
@@ -90,8 +110,8 @@ struct WaitingAssignment {
 
 enum Phase {
     Ready,
-    WaitingUser,
     Planning {
+        attempt: u64,
         _cancel: oneshot::Sender<()>,
         bindings: HashMap<String, String>,
         reply: String,
@@ -99,11 +119,19 @@ enum Phase {
 }
 
 impl Workbench {
+    pub(super) fn has_live_bot_round(&self, room: &str) -> bool {
+        self.main_turns.keys().any(|key| key.room == room)
+    }
+
+    pub(super) fn can_stop_bot_round(&self, key: &TurnKey) -> bool {
+        self.main_turns.get(key).is_some_and(|live| !live.stopping)
+    }
+
     pub(super) fn coordinator_reply_preview(&self, room: &str, turn: &str) -> Option<&str> {
         if !self.settings.bot_stream_replies {
             return None;
         }
-        let live = self.main_turns.get(room).filter(|live| live.id == turn)?;
+        let live = self.main_turns.get(&TurnKey::new(room, turn))?;
         match &live.phase {
             Phase::Planning { reply, .. } if !reply.trim().is_empty() => Some(reply),
             _ => None,
@@ -118,10 +146,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        ensure!(
-            !self.main_turns.contains_key(room),
-            "当前消息仍在处理，可先停止本轮。"
-        );
         let mut addressed = parse_message(prompt, model, &self.bot_store.bots)?;
         let thread = self
             .bot_store
@@ -160,7 +184,8 @@ impl Workbench {
             finished_at: None,
             started_at: crate::config::sync_time(),
         };
-        let id = turn.id.clone();
+        let key = TurnKey::new(room, &turn.id);
+        let owned_here = self.has_live_bot_round(room);
         self.change_bot_store(
             |store| {
                 let thread = store
@@ -169,10 +194,10 @@ impl Workbench {
                     .find(|r| r.id == room)
                     .context("找不到该会话。")?;
                 ensure!(!thread.archived, "请先恢复已归档的会话。");
+                // The persisted execution lease belongs to one window per conversation.
                 ensure!(
-                    !thread.turns.iter().any(|turn| turn.status.is_running())
-                        && !thread.runs.iter().any(|run| run.status.is_running()),
-                    "该会话已有任务正在运行。"
+                    owned_here || !BotStore::room_is_running(thread),
+                    "该会话正在另一窗口运行。"
                 );
                 if thread.turns.is_empty() && thread.runs.is_empty() && thread.title == "新会话"
                 {
@@ -216,9 +241,8 @@ impl Workbench {
             .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
             .collect();
         self.main_turns.insert(
-            room.to_owned(),
+            key.clone(),
             LiveTurn {
-                id,
                 text: addressed.text,
                 model: addressed.model,
                 broadcast: addressed.assistants.len() > 1 || addressed.everyone,
@@ -232,24 +256,27 @@ impl Workbench {
                 phase: Phase::Ready,
             },
         );
-        if !self.main_turns[room].mentions.is_empty() {
-            if let Err(error) = self.queue_user_assignments(room, window, cx) {
+        if !self.main_turns[&key].mentions.is_empty() {
+            if let Err(error) = self.queue_user_assignments(&key, cx) {
                 self.finish_main_turn(
-                    room,
+                    &key,
                     BotRunStatus::Failed,
                     format!("{error:#}"),
                     String::new(),
                     cx,
                 );
+            } else {
+                self.settle_bot_round(&key, window, cx);
             }
         } else {
-            self.ask_coordinator(room, window, cx);
+            self.ask_coordinator(&key, window, cx);
         }
         Ok(())
     }
 
-    fn ask_coordinator(&mut self, room: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = self.main_turns.get(room) else {
+    fn ask_coordinator(&mut self, key: &TurnKey, window: &mut Window, cx: &mut Context<Self>) {
+        let room = key.room.as_str();
+        let Some(live) = self.main_turns.get(key) else {
             return;
         };
         let Some(thread) = self.bot_store.conversations.iter().find(|r| r.id == room) else {
@@ -292,7 +319,7 @@ impl Workbench {
                 })
             })
             .collect();
-        let context = thread.coordinator_context(Some(&live.id));
+        let context = thread.coordinator_context(Some(&key.turn));
         let request = live.text.clone();
         let choice = thread.coordinator.clone();
         let instructions = thread.instructions.clone();
@@ -302,7 +329,7 @@ impl Workbench {
             (project.profile_id.clone(), project.working_dir.clone())
         } else {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Failed,
                 "会话所属项目已不存在。".into(),
                 String::new(),
@@ -313,7 +340,7 @@ impl Workbench {
         let model = thread
             .turns
             .iter()
-            .find(|turn| turn.id == live.id)
+            .find(|turn| turn.id == key.turn)
             .and_then(|turn| {
                 coordinator_turn_model(
                     &turn.prompt,
@@ -325,21 +352,22 @@ impl Workbench {
             });
         let limit = thread
             .task_limits
-            .get(&live.id)
+            .get(&key.turn)
             .copied()
             .unwrap_or(MAX_ASSIGNMENTS);
         let allow = live.assignments < limit && !bots.is_empty();
         let (cancel, cancelled) = oneshot::channel();
-        let turn = live.id.clone();
+        let attempt = self.new_id();
         let ssh = !crate::bot::on_device(&profile);
         let waiting = ssh && !self.bot_online(&profile);
-        self.main_turns.get_mut(room).unwrap().phase = Phase::Planning {
+        self.main_turns.get_mut(key).unwrap().phase = Phase::Planning {
+            attempt,
             _cancel: cancel,
             bindings,
             reply: String::new(),
         };
         self.set_chat_progress(
-            room,
+            key,
             if waiting {
                 "正在连接项目的 SSH 主机…"
             } else {
@@ -349,7 +377,7 @@ impl Workbench {
             cx,
         );
         let target = ssh.then(|| self.target_for_lookup(&profile, window, cx));
-        let room = room.to_owned();
+        let key = key.clone();
         let events = self.events.clone();
         self.runtime.spawn(async move {
             let (preview, mut previews) = watch::channel(String::new());
@@ -371,8 +399,8 @@ impl Workbench {
                     if waiting {
                         let _ = events
                             .send(Event::MainChat(ChatEvent::CoordinatorConnected {
-                                room: room.clone(),
-                                turn: turn.clone(),
+                                key: key.clone(),
+                                attempt,
                             }))
                             .await;
                     }
@@ -402,8 +430,8 @@ impl Workbench {
                     let text = previews.borrow_and_update().clone();
                     if events
                         .send(Event::MainChat(ChatEvent::CoordinatorReply {
-                            room: room.clone(),
-                            turn: turn.clone(),
+                            key: key.clone(),
+                            attempt,
                             text,
                         }))
                         .await
@@ -415,7 +443,11 @@ impl Workbench {
             };
             let (result, ()) = tokio::join!(reply, relay);
             let _ = events
-                .send(Event::MainChat(ChatEvent::Decision { room, turn, result }))
+                .send(Event::MainChat(ChatEvent::Decision {
+                    key,
+                    attempt,
+                    result,
+                }))
                 .await;
         });
     }
@@ -427,16 +459,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChatEvent::CoordinatorConnected { room, turn } => {
-                if self.main_turns.get(&room).is_some_and(|live| {
-                    live.id == turn && matches!(live.phase, Phase::Planning { .. })
-                }) {
-                    self.set_chat_progress(&room, "SSH 主助手正在分析…".into(), cx);
+            ChatEvent::CoordinatorConnected { key, attempt } => {
+                if self
+                    .main_turns
+                    .get(&key)
+                    .is_some_and(|live| live.is_planning(attempt))
+                {
+                    self.set_chat_progress(&key, "SSH 主助手正在分析…".into(), cx);
                 }
             }
-            ChatEvent::CoordinatorReply { room, turn, text } => {
-                if let Some(live) = self.main_turns.get_mut(&room)
-                    && live.id == turn
+            ChatEvent::CoordinatorReply { key, attempt, text } => {
+                if let Some(live) = self.main_turns.get_mut(&key)
+                    && live.is_planning(attempt)
                     && let Phase::Planning { reply, .. } = &mut live.phase
                 {
                     *reply = text;
@@ -446,11 +480,15 @@ impl Workbench {
                 }
                 return;
             }
-            ChatEvent::Decision { room, turn, result } => {
+            ChatEvent::Decision {
+                key,
+                attempt,
+                result,
+            } => {
                 let Some(live) = self
                     .main_turns
-                    .get_mut(&room)
-                    .filter(|live| live.id == turn && matches!(live.phase, Phase::Planning { .. }))
+                    .get_mut(&key)
+                    .filter(|live| live.is_planning(attempt))
                 else {
                     return;
                 };
@@ -462,7 +500,7 @@ impl Workbench {
                 match result {
                     Ok((cli, CoordinatorDecision::Reply { text })) => {
                         let detail = format!("{} · 已完成", cli.label());
-                        self.finish_main_turn(&room, BotRunStatus::Succeeded, detail, text, cx);
+                        self.finish_main_turn(&key, BotRunStatus::Succeeded, detail, text, cx);
                     }
                     Ok((
                         _,
@@ -483,33 +521,36 @@ impl Workbench {
                         if let Err(error) = binding
                             .context("字段「assign.bot_id」指定的助手缺少可用的执行配置")
                             .and_then(|binding| {
-                                self.queue_assignment(&room, assignment, binding, window, cx)
+                                self.queue_assignment(&key, assignment, binding, cx)
                             })
                         {
                             self.finish_main_turn(
-                                &room,
+                                &key,
                                 BotRunStatus::Failed,
                                 format!("{error:#}"),
                                 String::new(),
                                 cx,
                             );
+                        } else {
+                            self.settle_bot_round(&key, window, cx);
                         }
                     }
                     Ok((_, CoordinatorDecision::Plan { assignments, text })) => {
-                        if let Err(error) =
-                            self.queue_plan(&room, assignments, text, &bindings, window, cx)
+                        if let Err(error) = self.queue_plan(&key, assignments, text, &bindings, cx)
                         {
                             self.finish_main_turn(
-                                &room,
+                                &key,
                                 BotRunStatus::Failed,
                                 format!("{error:#}"),
                                 String::new(),
                                 cx,
                             );
+                        } else {
+                            self.settle_bot_round(&key, window, cx);
                         }
                     }
                     Err(error) => self.finish_main_turn(
-                        &room,
+                        &key,
                         BotRunStatus::Failed,
                         format!("主助手：{error:#}"),
                         String::new(),
@@ -517,34 +558,29 @@ impl Workbench {
                     ),
                 }
             }
-            ChatEvent::ConnectionTimeout { room, turn, ticket } => {
-                if let Some(live) = self.main_turns.get_mut(&room)
-                    && live.id == turn
+            ChatEvent::ConnectionTimeout { key, ticket } => {
+                if let Some(live) = self.main_turns.get_mut(&key)
                     && !live.stopping
                     && let Some(waiting) = live.connecting.remove(&ticket)
                 {
                     self.record_dispatch_problem(
-                        &room,
+                        &key,
                         &waiting.task.id,
                         Some(&waiting.profile),
                         "等待 SSH 连接超时，请连接助手所在主机后重试。",
                         cx,
                     );
-                    self.settle_bot_round(&room, window, cx);
+                    self.settle_bot_round(&key, window, cx);
                 }
             }
         }
         self.sync_bot_notices(window, cx);
     }
 
-    fn queue_user_assignments(
-        &mut self,
-        room: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let live = self.main_turns.get(room).context("主对话已结束。")?;
-        let turn = live.id.clone();
+    fn queue_user_assignments(&mut self, key: &TurnKey, cx: &mut Context<Self>) -> Result<()> {
+        let room = key.room.as_str();
+        let live = self.main_turns.get(key).context("主对话已结束。")?;
+        let turn = key.turn.clone();
         let text = live.text.clone();
         let model = live.model.clone();
         let bots = live.mentions.clone();
@@ -573,38 +609,38 @@ impl Workbench {
             },
             cx,
         )?;
-        let live = self.main_turns.get_mut(room).unwrap();
+        let live = self.main_turns.get_mut(key).unwrap();
         for (bot, id) in bots.iter().zip(ids) {
             live.pending.push_back(BoundTask {
                 id,
                 binding: bindings[bot].clone(),
             });
         }
-        self.pump_assignments(room, window, cx)
+        Ok(())
     }
 
     fn queue_plan(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         assignments: Vec<crate::bot::local_agent::PlannedAssignment>,
         text: Option<String>,
         bindings: &HashMap<String, String>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let live = self.main_turns.get(room).context("主对话已结束。")?;
+        let room = key.room.as_str();
+        let live = self.main_turns.get(key).context("主对话已结束。")?;
         let limit = self
             .bot_store
             .conversations
             .iter()
             .find(|r| r.id == room)
-            .and_then(|r| r.task_limits.get(&live.id).copied())
+            .and_then(|r| r.task_limits.get(&key.turn).copied())
             .unwrap_or(MAX_ASSIGNMENTS);
         ensure!(
             !assignments.is_empty() && live.assignments + assignments.len() <= limit,
             "计划超过本轮派工上限。"
         );
-        let turn = live.id.clone();
+        let turn = key.turn.clone();
         for assignment in &assignments {
             ensure!(
                 live.mentions.is_empty() || live.mentions.contains(&assignment.bot_id),
@@ -664,14 +700,14 @@ impl Workbench {
             },
             cx,
         )?;
-        let live = self.main_turns.get_mut(room).unwrap();
+        let live = self.main_turns.get_mut(key).unwrap();
         for (item, id) in assignments.iter().zip(ids) {
             live.pending.push_back(BoundTask {
                 id,
                 binding: bindings[&item.bot_id].clone(),
             });
         }
-        self.pump_assignments(room, window, cx)
+        Ok(())
     }
 
     pub(super) fn assistant_binding(&self, bot: &BotDefinition) -> Result<String> {
@@ -694,19 +730,19 @@ impl Workbench {
 
     fn queue_assignment(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         assignment: Assignment,
         expected: &str,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let live = self.main_turns.get(room).context("主对话已结束。")?;
+        let room = key.room.as_str();
+        let live = self.main_turns.get(key).context("主对话已结束。")?;
         let limit = self
             .bot_store
             .conversations
             .iter()
             .find(|r| r.id == room)
-            .and_then(|r| r.task_limits.get(&live.id).copied())
+            .and_then(|r| r.task_limits.get(&key.turn).copied())
             .unwrap_or(MAX_ASSIGNMENTS);
         ensure!(live.assignments < limit, "已达到本轮派工上限。");
         ensure!(
@@ -724,7 +760,7 @@ impl Workbench {
             expected == binding,
             "派工期间助手的执行配置已更改，请重新发送。"
         );
-        let turn = live.id.clone();
+        let turn = key.turn.clone();
         let id = self.change_bot_store(
             |store| {
                 let id = store.enqueue_task(
@@ -762,21 +798,22 @@ impl Workbench {
             cx,
         )?;
         self.main_turns
-            .get_mut(room)
+            .get_mut(key)
             .unwrap()
             .pending
             .push_back(BoundTask { id, binding });
-        self.pump_assignments(room, window, cx)
+        Ok(())
     }
 
     fn pump_assignments(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let room = key.room.as_str();
         loop {
-            let live = self.main_turns.get(room).context("主对话已结束。")?;
+            let live = self.main_turns.get(key).context("主对话已结束。")?;
             if live.stopping || matches!(live.phase, Phase::Planning { .. }) {
                 return Ok(());
             }
@@ -791,15 +828,15 @@ impl Workbench {
             };
             let task = self
                 .main_turns
-                .get_mut(room)
+                .get_mut(key)
                 .unwrap()
                 .pending
                 .remove(index)
                 .unwrap();
             let id = task.id.clone();
-            if let Err(error) = self.dispatch_board_task(room, task, window, cx) {
-                self.record_dispatch_problem(room, &id, None, &format!("{error:#}"), cx);
-                if !self.main_turns.contains_key(room) {
+            if let Err(error) = self.dispatch_board_task(key, task, window, cx) {
+                self.record_dispatch_problem(key, &id, None, &format!("{error:#}"), cx);
+                if !self.main_turns.contains_key(key) {
                     return Ok(());
                 }
             }
@@ -808,11 +845,12 @@ impl Workbench {
 
     fn dispatch_board_task(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         task: BoundTask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let room = key.room.as_str();
         let row = self
             .bot_store
             .conversations
@@ -828,7 +866,7 @@ impl Workbench {
             .context("任务指定的助手已删除。")?;
         let profile = bot.profile_id.clone();
         if crate::bot::on_device(&profile) || self.bot_online(&profile) {
-            return self.start_bound_assignment(room, &task, &profile, cx);
+            return self.start_bound_assignment(key, &task, &profile, cx);
         }
         let name = bot.name.clone();
         if !self.bot_connecting(&profile)
@@ -837,28 +875,26 @@ impl Workbench {
             && self.stored_password(host).ok().flatten().is_none()
         {
             let reason = format!("{} 所在的 {} 需要 SSH 密码。", name, host.name);
-            self.record_dispatch_problem(room, &task.id, Some(&profile), &reason, cx);
+            self.record_dispatch_problem(key, &task.id, Some(&profile), &reason, cx);
             self.sync_bot_notices(window, cx);
             return Ok(());
         }
-        let turn = row.turn_id.clone();
         let ticket = self.new_id();
-        self.main_turns.get_mut(room).unwrap().connecting.insert(
+        self.main_turns.get_mut(key).unwrap().connecting.insert(
             ticket,
             WaitingAssignment {
                 task,
                 profile: profile.clone(),
             },
         );
-        self.set_chat_progress(room, format!("正在连接 @{name} 的 SSH 主机…"), cx);
+        self.set_chat_progress(key, format!("正在连接 @{name} 的 SSH 主机…"), cx);
         let events = self.events.clone();
-        let room = room.to_owned();
+        let key = key.clone();
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_secs(90)).await;
             let _ = events
                 .send(Event::MainChat(ChatEvent::ConnectionTimeout {
-                    room,
-                    turn,
+                    key,
                     ticket,
                 }))
                 .await;
@@ -871,11 +907,12 @@ impl Workbench {
 
     fn start_bound_assignment(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         task: &BoundTask,
         profile: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let room = key.room.as_str();
         let row = self
             .bot_store
             .conversations
@@ -896,29 +933,29 @@ impl Workbench {
         let detail = format!("@{} 正在执行任务…", bot.name);
         let is_new_task = row.run_id.is_none();
         let run = self.start_addressed_task(room, &task.id, cx)?;
-        let live = self.main_turns.get_mut(room).unwrap();
+        let live = self.main_turns.get_mut(key).unwrap();
         live.assignments += usize::from(is_new_task);
         live.active.insert(run);
-        self.set_chat_progress(room, detail, cx);
+        self.set_chat_progress(key, detail, cx);
         Ok(())
     }
 
     pub(super) fn resume_chat_assignments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ready = self.connection_tickets(|profile| self.bot_online(profile));
-        for (room, tickets) in ready {
+        for (key, tickets) in ready {
             for ticket in tickets {
                 let Some(waiting) = self
                     .main_turns
-                    .get_mut(&room)
+                    .get_mut(&key)
                     .and_then(|live| live.connecting.remove(&ticket))
                 else {
                     continue;
                 };
                 if let Err(error) =
-                    self.start_bound_assignment(&room, &waiting.task, &waiting.profile, cx)
+                    self.start_bound_assignment(&key, &waiting.task, &waiting.profile, cx)
                 {
                     self.record_dispatch_problem(
-                        &room,
+                        &key,
                         &waiting.task.id,
                         None,
                         &format!("{error:#}"),
@@ -926,7 +963,7 @@ impl Workbench {
                     );
                 }
             }
-            self.settle_bot_round(&room, window, cx);
+            self.settle_bot_round(&key, window, cx);
         }
     }
 
@@ -937,15 +974,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for (room, tickets) in self.connection_tickets(|profile| profile == profile_id) {
+        for (key, tickets) in self.connection_tickets(|profile| profile == profile_id) {
             for ticket in tickets {
                 if let Some(waiting) = self
                     .main_turns
-                    .get_mut(&room)
+                    .get_mut(&key)
                     .and_then(|live| live.connecting.remove(&ticket))
                 {
                     self.record_dispatch_problem(
-                        &room,
+                        &key,
                         &waiting.task.id,
                         Some(profile_id),
                         reason,
@@ -953,34 +990,35 @@ impl Workbench {
                     );
                 }
             }
-            self.settle_bot_round(&room, window, cx);
+            self.settle_bot_round(&key, window, cx);
         }
     }
 
-    fn connection_tickets(&self, matches: impl Fn(&str) -> bool) -> Vec<(String, Vec<u64>)> {
+    fn connection_tickets(&self, matches: impl Fn(&str) -> bool) -> Vec<(TurnKey, Vec<u64>)> {
         self.main_turns
             .iter()
             .filter(|(_, live)| !live.stopping)
-            .filter_map(|(room, live)| {
+            .filter_map(|(key, live)| {
                 let mut tickets: Vec<_> = live
                     .connecting
                     .iter()
                     .filter_map(|(&ticket, waiting)| matches(&waiting.profile).then_some(ticket))
                     .collect();
                 tickets.sort_unstable();
-                (!tickets.is_empty()).then(|| (room.clone(), tickets))
+                (!tickets.is_empty()).then(|| (key.clone(), tickets))
             })
             .collect()
     }
 
     fn record_dispatch_problem(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         task: &str,
         profile: Option<&str>,
         reason: &str,
         cx: &mut Context<Self>,
     ) {
+        let room = key.room.as_str();
         let reconnect = profile
             .filter(|id| !self.bot_online(id))
             .and_then(|id| self.bot_profile(id).map(|host| (id, host.name.clone())));
@@ -997,28 +1035,29 @@ impl Workbench {
         );
         if let Err(error) = result {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Failed,
                 format!("{error:#}"),
                 String::new(),
                 cx,
             );
         } else {
-            self.set_chat_progress(room, reason.to_owned(), cx);
+            self.set_chat_progress(key, reason.to_owned(), cx);
         }
     }
 
     pub(super) fn apply_worker_controls(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         run_id: &str,
         actions: Vec<WorkerAction>,
         cx: &mut Context<Self>,
     ) {
+        let room = key.room.as_str();
         if actions.is_empty() {
             return;
         }
-        let Some(live) = self.main_turns.get(room) else {
+        let Some(live) = self.main_turns.get(key) else {
             return;
         };
         if live.stopping || !live.active.contains(run_id) {
@@ -1086,7 +1125,7 @@ impl Workbench {
         match next.save() {
             Ok(()) => {
                 self.bot_store = next;
-                if let Some(live) = self.main_turns.get_mut(room) {
+                if let Some(live) = self.main_turns.get_mut(key) {
                     live.pending.extend(children);
                 }
             }
@@ -1097,12 +1136,12 @@ impl Workbench {
 
     pub(super) fn worker_finished(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(live) = self.main_turns.get_mut(room) else {
+        let Some(live) = self.main_turns.get_mut(key) else {
             return;
         };
         if !live.active.remove(id) {
@@ -1111,7 +1150,7 @@ impl Workbench {
         if live.stopping {
             if live.active.is_empty() {
                 self.finish_main_turn(
-                    room,
+                    key,
                     BotRunStatus::Cancelled,
                     "已停止本轮对话".into(),
                     String::new(),
@@ -1120,22 +1159,22 @@ impl Workbench {
             }
             return;
         }
-        self.settle_bot_round(room, window, cx);
+        self.settle_bot_round(key, window, cx);
     }
 
-    pub(super) fn settle_bot_round(
-        &mut self,
-        room: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(error) = self.pump_assignments(room, window, cx) {
+    fn settle_bot_round(&mut self, key: &TurnKey, window: &mut Window, cx: &mut Context<Self>) {
+        let room = key.room.as_str();
+        if !self.main_turns.contains_key(key) {
+            return;
+        }
+        if let Err(error) = self.pump_assignments(key, window, cx) {
             self.bot_problem = Some(format!("{error:#}"));
         }
-        let Some(live) = self.main_turns.get(room) else {
+        let Some(live) = self.main_turns.get(key) else {
             return;
         };
-        if !live.active.is_empty()
+        if live.stopping
+            || !live.active.is_empty()
             || !live.connecting.is_empty()
             || matches!(live.phase, Phase::Planning { .. })
         {
@@ -1147,12 +1186,12 @@ impl Workbench {
         let waiting = thread
             .tasks
             .iter()
-            .any(|task| task.turn_id == live.id && task.status == TaskStatus::WaitingUser);
+            .any(|task| task.turn_id == key.turn && task.status == TaskStatus::WaitingUser);
         let failure = thread
             .tasks
             .iter()
             .find(|task| {
-                task.turn_id == live.id
+                task.turn_id == key.turn
                     && matches!(task.status, TaskStatus::Failed | TaskStatus::Interrupted)
             })
             .map(|task| {
@@ -1163,23 +1202,22 @@ impl Workbench {
         let cancelled = thread
             .tasks
             .iter()
-            .any(|task| task.turn_id == live.id && task.status == TaskStatus::Cancelled);
+            .any(|task| task.turn_id == key.turn && task.status == TaskStatus::Cancelled);
         if waiting {
-            self.main_turns.get_mut(room).unwrap().phase = Phase::WaitingUser;
-            self.set_chat_progress(room, "等待你回答助手的问题。".into(), cx);
+            self.set_chat_progress(key, "等待你回答助手的问题。".into(), cx);
         } else if !live.pending.is_empty() {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Failed,
                 "依赖任务未成功，无法继续派工。".into(),
                 String::new(),
                 cx,
             );
         } else if let Some(reason) = failure {
-            self.finish_main_turn(room, BotRunStatus::Failed, reason, String::new(), cx);
+            self.finish_main_turn(key, BotRunStatus::Failed, reason, String::new(), cx);
         } else if cancelled {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Cancelled,
                 "任务已停止或接管。".into(),
                 String::new(),
@@ -1187,24 +1225,25 @@ impl Workbench {
             );
         } else if live.mentions.len() == 1 || live.broadcast {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Succeeded,
                 "助手任务已完成".into(),
                 String::new(),
                 cx,
             );
         } else {
-            self.ask_coordinator(room, window, cx);
+            self.ask_coordinator(key, window, cx);
         }
     }
 
     // Restore the in-memory scheduler after a restart or a completed round.
-    fn activate_task_round(
+    fn activate_task_round<T>(
         &mut self,
         room: &str,
         task_id: &str,
+        change: impl FnOnce(&mut BotStore) -> Result<T>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Result<(TurnKey, T)> {
         ensure!(
             !self.bot_handoffs.contains_key(task_id),
             "请先关闭此任务的接管终端。"
@@ -1217,18 +1256,18 @@ impl Workbench {
             .context("会话已不存在。")?;
         ensure!(!thread.archived, "请先恢复已归档的会话。");
         let task = thread.task(task_id).context("任务已不存在。")?;
-        let turn_id = task.turn_id.clone();
-        if let Some(live) = self.main_turns.get(room) {
-            ensure!(
-                live.id == turn_id,
-                "当前会话的另一轮正在运行，请先结束该轮。"
-            );
-            return Ok(());
+        let key = TurnKey::new(room, &task.turn_id);
+        if let Some(live) = self.main_turns.get(&key) {
+            ensure!(!live.stopping, "本轮正在停止。");
+            let result = self.change_bot_store(change, cx)?;
+            // A user action changes this round's inputs. Replan after the new work settles.
+            self.main_turns.get_mut(&key).unwrap().phase = Phase::Ready;
+            return Ok((key, result));
         }
         let turn = thread
             .turns
             .iter()
-            .find(|t| t.id == turn_id)
+            .find(|t| t.id == key.turn)
             .context("任务所在轮次已不存在。")?;
         let text = turn.prompt.clone();
         let model = turn.model.clone();
@@ -1245,7 +1284,8 @@ impl Workbench {
             .filter(|bot| thread.members.contains(&bot.id))
             .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
             .collect();
-        self.change_bot_store(
+        let owned_here = self.has_live_bot_round(room);
+        let result = self.change_bot_store(
             |store| {
                 let thread = store
                     .conversations
@@ -1254,24 +1294,22 @@ impl Workbench {
                     .context("会话已不存在。")?;
                 ensure!(!thread.archived, "请先恢复已归档的会话。");
                 ensure!(
-                    !thread.turns.iter().any(|turn| turn.status.is_running())
-                        && !thread.runs.iter().any(|run| run.status.is_running()),
-                    "该会话已有任务正在运行。"
+                    owned_here || !BotStore::room_is_running(thread),
+                    "该会话正在另一窗口运行。"
                 );
                 let turn = thread
-                    .turn_mut(&turn_id)
+                    .turn_mut(&key.turn)
                     .context("任务所在轮次已不存在。")?;
                 turn.status = BotRunStatus::Running;
                 turn.finished_at = None;
                 turn.detail = "正在恢复任务…".into();
-                Ok(())
+                change(store)
             },
             cx,
         )?;
         self.main_turns.insert(
-            room.to_owned(),
+            key.clone(),
             LiveTurn {
-                id: turn_id,
                 text,
                 model,
                 mentions,
@@ -1285,7 +1323,7 @@ impl Workbench {
                 phase: Phase::Ready,
             },
         );
-        Ok(())
+        Ok((key, result))
     }
 
     fn resume_task(
@@ -1327,22 +1365,16 @@ impl Workbench {
                 "任务没有可恢复的原生会话。"
             );
         }
-        self.activate_task_round(room, task_id, cx)?;
-        let thread = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .context("会话已不存在。")?;
-        let row = thread.task(task_id).context("任务已不存在。")?;
         let bot = self
             .bot_store
             .bots
             .iter()
-            .find(|b| b.id == row.bot_id)
+            .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?;
         let binding = self.assistant_binding(bot)?;
-        self.change_bot_store(
+        let (key, ()) = self.activate_task_round(
+            room,
+            task_id,
             |store| {
                 if answer {
                     store.answer_task(room, task_id, text)
@@ -1352,15 +1384,13 @@ impl Workbench {
             },
             cx,
         )?;
-        let live = self.main_turns.get_mut(room).unwrap();
-        if matches!(live.phase, Phase::WaitingUser) {
-            live.phase = Phase::Ready;
-        }
+        let live = self.main_turns.get_mut(&key).unwrap();
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),
             binding,
         });
-        self.pump_assignments(room, window, cx)
+        self.settle_bot_round(&key, window, cx);
+        Ok(())
     }
 
     pub(super) fn connect_waiting_bot_task(
@@ -1485,41 +1515,44 @@ impl Workbench {
         if !is_limit {
             return self.resume_task(room, task_id, answer, true, window, cx);
         }
-        let mut checked = self.bot_store.clone();
-        checked.resolve_task_limit(room, task_id, answer)?;
-        self.activate_task_round(room, task_id, cx)?;
-        let ids =
-            self.change_bot_store(|store| store.resolve_task_limit(room, task_id, answer), cx)?;
+        let bindings: HashMap<_, _> = self
+            .bot_store
+            .bots
+            .iter()
+            .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
+            .collect();
+        let (key, tasks) = self.activate_task_round(
+            room,
+            task_id,
+            |store| {
+                let ids = store.resolve_task_limit(room, task_id, answer)?;
+                let thread = store
+                    .conversations
+                    .iter()
+                    .find(|r| r.id == room)
+                    .context("会话已不存在。")?;
+                ids.into_iter()
+                    .map(|id| {
+                        let row = thread.task(&id).context("派工任务已不存在。")?;
+                        let binding = bindings
+                            .get(&row.bot_id)
+                            .context("助手的执行配置不可用。")?;
+                        Ok(BoundTask {
+                            id,
+                            binding: binding.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+            cx,
+        )?;
         if answer == "结束本轮" {
-            self.cancel_main_turn(room, cx);
+            self.cancel_main_turn(&key, cx);
             return Ok(());
         }
-        let mut tasks = Vec::new();
-        for id in ids {
-            let row = self
-                .bot_store
-                .conversations
-                .iter()
-                .find(|r| r.id == room)
-                .and_then(|r| r.task(&id))
-                .context("派工任务已不存在。")?;
-            let bot = self
-                .bot_store
-                .bots
-                .iter()
-                .find(|b| b.id == row.bot_id)
-                .context("助手已不存在。")?;
-            tasks.push(BoundTask {
-                id,
-                binding: self.assistant_binding(bot)?,
-            });
-        }
-        let live = self.main_turns.get_mut(room).unwrap();
-        if matches!(live.phase, Phase::WaitingUser) {
-            live.phase = Phase::Ready;
-        }
-        live.pending.extend(tasks);
-        self.pump_assignments(room, window, cx)
+        self.main_turns.get_mut(&key).unwrap().pending.extend(tasks);
+        self.settle_bot_round(&key, window, cx);
+        Ok(())
     }
 
     pub(super) fn reply_bot_task(
@@ -1561,7 +1594,6 @@ impl Workbench {
         }
         let mut checked = self.bot_store.clone();
         checked.retry_task(room, task_id)?;
-        self.activate_task_round(room, task_id, cx)?;
         let row = self
             .bot_store
             .conversations
@@ -1576,16 +1608,15 @@ impl Workbench {
             .find(|b| b.id == row.bot_id)
             .context("助手已不存在。")?;
         let binding = self.assistant_binding(bot)?;
-        self.change_bot_store(|store| store.retry_task(room, task_id), cx)?;
-        let live = self.main_turns.get_mut(room).unwrap();
-        if matches!(live.phase, Phase::WaitingUser) {
-            live.phase = Phase::Ready;
-        }
+        let (key, ()) =
+            self.activate_task_round(room, task_id, |store| store.retry_task(room, task_id), cx)?;
+        let live = self.main_turns.get_mut(&key).unwrap();
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),
             binding,
         });
-        self.pump_assignments(room, window, cx)
+        self.settle_bot_round(&key, window, cx);
+        Ok(())
     }
 
     pub(super) fn reassign_bot_task(
@@ -1605,21 +1636,22 @@ impl Workbench {
             .find(|bot| bot.id == bot_id)
             .context("助手已不存在。")?;
         let binding = self.assistant_binding(bot)?;
-        self.activate_task_round(room, task_id, cx)?;
-        self.change_bot_store(|store| store.reassign_task(room, task_id, bot_id), cx)?;
-        let live = self.main_turns.get_mut(room).unwrap();
+        let (key, ()) = self.activate_task_round(
+            room,
+            task_id,
+            |store| store.reassign_task(room, task_id, bot_id),
+            cx,
+        )?;
+        let live = self.main_turns.get_mut(&key).unwrap();
         live.pending.retain(|task| task.id != task_id);
         live.connecting
             .retain(|_, waiting| waiting.task.id != task_id);
-        if matches!(live.phase, Phase::WaitingUser) {
-            live.phase = Phase::Ready;
-        }
         live.peers.insert(bot_id.to_owned(), binding.clone());
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),
             binding,
         });
-        self.pump_assignments(room, window, cx)?;
+        self.settle_bot_round(&key, window, cx);
         self.sync_bot_notices(window, cx);
         Ok(())
     }
@@ -1631,33 +1663,51 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        self.change_bot_store(|store| store.cancel_waiting_task(room, task_id), cx)?;
-        if let Some(live) = self.main_turns.get_mut(room) {
+        let key = self.change_bot_store(
+            |store| {
+                let task = store
+                    .conversations
+                    .iter()
+                    .find(|r| r.id == room)
+                    .and_then(|r| r.task(task_id))
+                    .context("任务已不存在。")?;
+                let key = TurnKey::new(room, &task.turn_id);
+                store.cancel_waiting_task(room, task_id)?;
+                Ok(key)
+            },
+            cx,
+        )?;
+        if let Some(live) = self.main_turns.get_mut(&key) {
             live.pending.retain(|task| task.id != task_id);
             live.connecting
                 .retain(|_, waiting| waiting.task.id != task_id);
-            if matches!(live.phase, Phase::WaitingUser) {
-                live.phase = Phase::Ready;
-            }
-            self.settle_bot_round(room, window, cx);
+            self.settle_bot_round(&key, window, cx);
         }
         self.sync_bot_notices(window, cx);
         Ok(())
     }
 
-    pub(super) fn stop_bot_round(&mut self, room: &str, cx: &mut Context<Self>) {
-        self.cancel_main_turn(room, cx);
+    pub(super) fn stop_bot_rounds(&mut self, room: &str, cx: &mut Context<Self>) {
+        let keys: Vec<_> = self
+            .main_turns
+            .keys()
+            .filter(|key| key.room == room)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.cancel_main_turn(&key, cx);
+        }
     }
 
-    pub(super) fn cancel_main_turn(&mut self, room: &str, cx: &mut Context<Self>) {
-        let Some(live) = self.main_turns.get_mut(room) else {
+    pub(super) fn cancel_main_turn(&mut self, key: &TurnKey, cx: &mut Context<Self>) {
+        let Some(live) = self.main_turns.get_mut(key).filter(|live| !live.stopping) else {
             return;
         };
         live.stopping = true;
         let runs: Vec<_> = live.active.iter().cloned().collect();
         if runs.is_empty() {
             self.finish_main_turn(
-                room,
+                key,
                 BotRunStatus::Cancelled,
                 "已停止本轮对话".into(),
                 String::new(),
@@ -1667,18 +1717,18 @@ impl Workbench {
             for run in runs {
                 self.cancel_bot_task(&run, cx);
             }
-            self.set_chat_progress(room, "正在停止助手…".into(), cx);
+            self.set_chat_progress(key, "正在停止助手…".into(), cx);
         }
     }
 
-    fn set_chat_progress(&mut self, room: &str, detail: String, cx: &mut Context<Self>) {
-        if let Some(live) = self.main_turns.get(room)
-            && let Some(turn) = self
-                .bot_store
-                .conversations
-                .iter_mut()
-                .find(|r| r.id == room)
-                .and_then(|r| r.turn_mut(&live.id))
+    fn set_chat_progress(&mut self, key: &TurnKey, detail: String, cx: &mut Context<Self>) {
+        let room = key.room.as_str();
+        if let Some(turn) = self
+            .bot_store
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .and_then(|r| r.turn_mut(&key.turn))
         {
             turn.detail = detail;
         }
@@ -1687,13 +1737,14 @@ impl Workbench {
 
     fn finish_main_turn(
         &mut self,
-        room: &str,
+        key: &TurnKey,
         status: BotRunStatus,
         detail: String,
         reply: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(live) = self.main_turns.remove(room) else {
+        let room = key.room.as_str();
+        let Some(live) = self.main_turns.remove(key) else {
             return;
         };
         if status != BotRunStatus::Succeeded {
@@ -1706,7 +1757,7 @@ impl Workbench {
                 );
             }
             self.bot_store
-                .cancel_queued_tasks(room, &live.id, TaskStatus::Cancelled);
+                .cancel_queued_tasks(room, &key.turn, TaskStatus::Cancelled);
             let waiting: Vec<_> = self
                 .bot_store
                 .conversations
@@ -1716,7 +1767,7 @@ impl Workbench {
                     r.tasks
                         .iter()
                         .filter(|task| {
-                            task.turn_id == live.id && task.status == TaskStatus::WaitingUser
+                            task.turn_id == key.turn && task.status == TaskStatus::WaitingUser
                         })
                         .map(|task| task.id.clone())
                         .collect()
@@ -1736,7 +1787,7 @@ impl Workbench {
             .conversations
             .iter_mut()
             .find(|r| r.id == room)
-            .and_then(|r| r.turn_mut(&live.id))
+            .and_then(|r| r.turn_mut(&key.turn))
         {
             turn.status = status;
             turn.finished_at = Some(crate::config::sync_time());

@@ -93,7 +93,7 @@ impl Workbench {
         }
     }
     pub(super) fn can_archive_bot_room(&self, room: &BotConversation) -> bool {
-        !self.main_turns.contains_key(&room.id) && !room_has_pending_work(room)
+        !self.has_live_bot_round(&room.id) && !room_has_pending_work(room)
     }
 
     pub(super) fn set_bot_room_archived(
@@ -103,7 +103,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let main_turn_running = self.main_turns.contains_key(id);
+        let main_turn_running = self.has_live_bot_round(id);
         let result = self.change_bot_store(
             |store| {
                 let room = store
