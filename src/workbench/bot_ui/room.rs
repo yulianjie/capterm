@@ -174,6 +174,7 @@ impl Workbench {
         let Some(r) = self.bot_store.conversations.iter().find(|r| r.id == id) else {
             return;
         };
+        let streaming = self.settings.bot_stream_replies;
         let mut md = format!("# {}\n", r.title);
         for run in r.runs.iter().filter(|run| run.turn_id.is_none()) {
             let _ = writeln!(
@@ -182,7 +183,7 @@ impl Workbench {
                 run.bot_name,
                 run.status.label(),
                 run.prompt,
-                run.output
+                visible_run_reply(run, streaming)
             );
         }
         for (i, t) in r.turns.iter().enumerate() {
@@ -209,7 +210,7 @@ impl Workbench {
                     .iter()
                     .filter(|run| run.task_id.as_deref() == Some(&task.id))
                 {
-                    let _ = writeln!(md, "{}\n", run.output);
+                    let _ = writeln!(md, "{}\n", visible_run_reply(run, streaming));
                 }
             }
             for run in r
@@ -220,7 +221,9 @@ impl Workbench {
                 let _ = writeln!(
                     md,
                     "\n### {}\n\n{}\n\n{}\n",
-                    run.bot_name, run.prompt, run.output
+                    run.bot_name,
+                    run.prompt,
+                    visible_run_reply(run, streaming)
                 );
             }
             if !t.reply.is_empty() {

@@ -21,7 +21,7 @@ fn legacy_conversations_keep_their_runtime_in_the_default_project() -> Result<()
             }]
         }))?,
     )?;
-    let store = BotStore::load_from(&path)?;
+    let store = BotStore::load_from(&path, true)?;
     assert_eq!(store.active_project_id, DEFAULT_PROJECT_ID);
     assert_eq!(store.default_coordinator.cli, Some(BotCli::Pi));
     let room = &store.conversations[0];
@@ -513,6 +513,15 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
         BotRunStatus::Interrupted
     );
     assert!(!loaded.conversations[0].turns[0].detail.is_empty());
+    let (mut another, _another_lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(
+        another.run_mut(&room, &active.run_id).unwrap().status,
+        BotRunStatus::Interrupted
+    );
+    assert_eq!(
+        another.conversations[0].turns[0].status,
+        BotRunStatus::Interrupted
+    );
 
     let next = loaded.begin_run_on_profile(&room, &id, "continue", &profile())?;
     assert!(!next.command.contains("resume"));
@@ -521,39 +530,111 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
 }
 
 #[test]
-fn locks_store_until_the_current_writer_drops_its_lease() -> Result<()> {
+fn multiple_windows_merge_and_protect_concurrent_edits() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (store, lease) = BotStore::open_in(dir.path())?;
-    assert!(store.conversations.is_empty());
-    assert!(
-        BotStore::open_in(dir.path())
-            .unwrap_err()
-            .to_string()
-            .contains("重试")
+    let (mut first, first_lease) = BotStore::open_in(dir.path())?;
+    let (mut second, second_lease) = BotStore::open_in(dir.path())?;
+    first.transaction(|store| {
+        store.create_conversation("First")?;
+        Ok(())
+    })?;
+    second.transaction(|store| {
+        store.create_conversation("Second")?;
+        Ok(())
+    })?;
+    let (mut third, third_lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(third.conversations.len(), 2);
+    let room = third.conversations[0].id.clone();
+    first.transaction(|store| {
+        store
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .unwrap()
+            .title = "first edit".into();
+        Ok(())
+    })?;
+    third.conversations[0].title = "conflicting edit".into();
+    assert!(third.save().is_err());
+    drop((first_lease, second_lease, third_lease));
+    let (saved, _) = BotStore::open_in(dir.path())?;
+    assert_eq!(
+        saved
+            .conversations
+            .iter()
+            .find(|r| r.id == room)
+            .unwrap()
+            .title,
+        "first edit"
     );
+    Ok(())
+}
 
-    let data_path = dir.path().join(STATE_FILE);
-    fs::write(&data_path, b"corrupt record")?;
-    assert!(
-        BotStore::open_in(dir.path())
-            .unwrap_err()
-            .to_string()
-            .contains("重试")
-    );
-    drop(lease);
-    assert!(
-        BotStore::open_in(dir.path())
-            .unwrap_err()
-            .to_string()
-            .contains("读取")
-    );
+#[test]
+fn project_selection_stays_local_and_only_explicit_selection_is_persisted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut first, _first_lease) = BotStore::open_in(dir.path())?;
+    first.transaction(|store| {
+        for id in ["project-a", "project-b"] {
+            store.projects.push(BotProject {
+                id: id.into(),
+                name: id.into(),
+                profile_id: LOCAL_PROFILE.into(),
+                working_dir: dir.path().to_string_lossy().into_owned(),
+                coordinator: CoordinatorChoice::default(),
+            });
+        }
+        Ok(())
+    })?;
+    first.transaction(|store| store.select_project("project-a"))?;
+    let (mut second, _second_lease) = BotStore::open_in(dir.path())?;
+    second.transaction(|store| store.select_project("project-b"))?;
+    first.transaction(|store| {
+        store.create_conversation("unrelated")?;
+        Ok(())
+    })?;
+    assert_eq!(first.active_project_id, "project-a");
+    assert_eq!(second.active_project_id, "project-b");
+    let (saved, _third_lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(saved.active_project_id, "project-b");
+    assert!(second.refresh_if_changed()?);
+    assert_eq!(second.active_project_id, "project-b");
+    Ok(())
+}
 
-    fs::write(
-        data_path,
-        br#"{"conversations":[{"id":"saved","title":"Saved"}]}"#,
-    )?;
-    let (store, _lease) = BotStore::open_in(dir.path())?;
-    assert_eq!(store.conversations[0].id, "saved");
+#[test]
+fn another_live_window_does_not_interrupt_running_tasks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut first, first_lease) = BotStore::open_in(dir.path())?;
+    let room = first.create_conversation("live")?;
+    let bot = first.save_definition(definition(BotCli::Codex))?;
+    let run = first.begin_run_on_profile(&room, &bot, "running", &profile())?;
+    first.save()?;
+    let (mut second, second_lease) = BotStore::open_in(dir.path())?;
+    assert!(
+        second
+            .run_mut(&room, &run.run_id)
+            .unwrap()
+            .status
+            .is_running()
+    );
+    drop((first, first_lease));
+    assert!(second.refresh_if_changed()?);
+    assert_eq!(
+        second.run_mut(&room, &run.run_id).unwrap().status,
+        BotRunStatus::Interrupted
+    );
+    let (mut third, third_lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(
+        third.run_mut(&room, &run.run_id).unwrap().status,
+        BotRunStatus::Interrupted
+    );
+    drop((second, second_lease, third, third_lease));
+    let (mut recovered, _) = BotStore::open_in(dir.path())?;
+    assert_eq!(
+        recovered.run_mut(&room, &run.run_id).unwrap().status,
+        BotRunStatus::Interrupted
+    );
     Ok(())
 }
 
@@ -1876,5 +1957,102 @@ fn actions_are_only_extracted_from_native_assistant_reply_blocks() -> Result<()>
     custom.finish_to(&mut custom_output);
     assert!(custom.take_actions().is_empty());
     assert_eq!(custom_output.text, action);
+    Ok(())
+}
+
+#[test]
+fn pi_streams_markdown_and_reconciles_authoritative_messages() {
+    let mut parser = BotOutputParser::new(BotCli::Pi);
+    let mut output = AgentOutput::default();
+    let send =
+        |parser: &mut BotOutputParser, output: &mut AgentOutput, event: serde_json::Value| {
+            parser.stdout_to(output, (event.to_string() + "\n").as_bytes());
+        };
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"# Hello "}}),
+    );
+    assert_eq!(output.text, "# Hello ");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"world\n\n**bold**"}}),
+    );
+    assert_eq!(output.text, "# Hello world\n\n**bold**");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"# Hello world\n\n**bold**!"}}),
+    );
+    assert_eq!(output.text, "# Hello world\n\n**bold**!");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"# Hello world\n\n**bold**!"}]}}),
+    );
+    assert_eq!(output.text, "# Hello world\n\n**bold**!");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Old draft"}}),
+    );
+    assert_eq!(output.text, "# Hello world\n\n**bold**!\n\nOld draft");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"Revised"}]}}),
+    );
+    assert_eq!(output.text, "# Hello world\n\n**bold**!\n\nRevised");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"No deltas"}]}}),
+    );
+    assert_eq!(
+        output.text,
+        "# Hello world\n\n**bold**!\n\nRevised\n\nNo deltas"
+    );
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"agent_end","willRetry":false}),
+    );
+    parser.finish_to(&mut output);
+    assert!(parser.failure().is_none());
+}
+
+#[test]
+fn pi_stream_hides_split_actions_until_final_message() -> Result<()> {
+    let id = Uuid::new_v4().to_string();
+    let action = format!(
+        "CAPTERM_ACTION {{\"type\":\"progress\",\"task_id\":\"{id}\",\"status\":\"working\",\"message\":\"test\"}}"
+    );
+    let mut parser = BotOutputParser::new(BotCli::Pi);
+    let mut output = AgentOutput::default();
+    let send =
+        |parser: &mut BotOutputParser, output: &mut AgentOutput, event: serde_json::Value| {
+            parser.stdout_to(output, (event.to_string() + "\n").as_bytes());
+        };
+    for delta in ["visible\nCAP", &action[3..], "\n```\n", &action, "\n```\n"] {
+        send(
+            &mut parser,
+            &mut output,
+            serde_json::json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":delta}}),
+        );
+    }
+    assert_eq!(output.text.matches("CAPTERM_ACTION").count(), 1);
+    assert!(parser.take_actions().is_empty());
+    let text = format!("visible\n{action}\n```\n{action}\n```\n");
+    send(
+        &mut parser,
+        &mut output,
+        serde_json::json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}]}}),
+    );
+    assert_eq!(output.text.matches("CAPTERM_ACTION").count(), 1);
+    assert_eq!(
+        parser.take_actions(),
+        [WorkerAction::parse_line(&action)?.unwrap()]
+    );
     Ok(())
 }

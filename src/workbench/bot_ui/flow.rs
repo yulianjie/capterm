@@ -1,6 +1,5 @@
 use super::*;
 use crate::bot::board::{BoardTask, TaskCaller, TaskStatus};
-use crate::bot::{ActivityKind, BotActivity};
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 
 mod cards;
@@ -354,11 +353,12 @@ impl Workbench {
         let header = if let Some(room) = thread.filter(|room| room.archived) {
             let id = room.id.clone();
             header
-                .child(
-                    heading(room.title.clone())
-                        .id("bot-room-title")
-                        .text_size(ui_text(14.)),
-                )
+                .child(copyable_text(
+                    "bot-room-title",
+                    "复制会话名称",
+                    room.title.clone(),
+                    |title| heading(title).text_size(ui_text(14.)),
+                ))
                 .child(flow_dm_chip(IconName::Archive, "已归档".into(), p).flex_shrink_0())
                 .child(div().flex_1().min_w_0())
                 .child(
@@ -455,24 +455,28 @@ impl Workbench {
                 .filter(|task| task.status == TaskStatus::WaitingUser)
                 .count()
         });
+        let title = if let Some(room) = room {
+            let id = room.id.clone();
+            let name = room.title.clone();
+            heading(name.clone())
+                .id("bot-room-title")
+                .text_size(ui_text(14.))
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.rename_bot_room(&id, window, cx)),
+                )
+                .context_menu(move |menu, _, _| {
+                    menu.item(copy_text_item("复制会话名称", name.clone()))
+                })
+                .into_any_element()
+        } else {
+            heading("Bot 工作区")
+                .id("bot-room-title")
+                .text_size(ui_text(14.))
+                .into_any_element()
+        };
         header
-            .child(
-                div()
-                    .id("bot-room-title")
-                    .truncate()
-                    .min_w_0()
-                    .text_size(ui_text(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when_some(room, |title, room| {
-                        let id = room.id.clone();
-                        title
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.rename_bot_room(&id, window, cx);
-                            }))
-                    })
-                    .child(room.map_or_else(|| "Bot 工作区".to_owned(), |room| room.title.clone())),
-            )
+            .child(title)
             .when_some(room.filter(|_| width >= 640.), |header, room| {
                 let members: Vec<_> = room
                     .members
@@ -589,7 +593,12 @@ impl Workbench {
             .child(
                 col()
                     .min_w_0()
-                    .child(heading(bot.name.clone()).text_size(ui_text(14.)).truncate())
+                    .child(copyable_text(
+                        "bot-dm-name",
+                        "复制助手名称",
+                        bot.name.clone(),
+                        |name| heading(name).text_size(ui_text(14.)).truncate(),
+                    ))
                     .child(
                         row()
                             .min_w_0()
@@ -886,6 +895,8 @@ impl Workbench {
         let room_id = room.id.clone();
         let task_id = task.id.clone();
         let bot = task.bot_id.clone();
+        let title = task.title.clone();
+        let sequence = format!("#{}", task.seq);
         row()
             .id(format!("{prefix}-{task_id}"))
             .h(px(20.))
@@ -908,6 +919,10 @@ impl Workbench {
                     .truncate()
                     .text_size(ui_text(11.5)),
             )
+            .context_menu(move |menu, _, _| {
+                menu.item(copy_text_item("复制任务标题", title.clone()))
+                    .item(copy_text_item("复制任务编号", sequence.clone()))
+            })
     }
 }
 
@@ -949,13 +964,22 @@ fn flow_card_header() -> Div {
         .text_size(ui_text(12.))
 }
 
-fn flow_message_header(name: impl Into<SharedString>, at: u64, p: Palette) -> Div {
+fn flow_message_header(id: &str, name: impl Into<SharedString>, at: u64, p: Palette) -> Div {
     row()
         .h(px(22.))
         .min_w_0()
         .gap(px(8.))
-        .child(heading(name).text_size(ui_text(13.)).flex_shrink_0())
-        .children(flow_time(at, "%H:%M:%S").map(|time| muted(time, p).flex_shrink_0()))
+        .child(copyable_text(
+            format!("{id}-author"),
+            "复制助手名称",
+            name,
+            |name| heading(name).text_size(ui_text(13.)).flex_shrink_0(),
+        ))
+        .children(flow_time(at, "%H:%M:%S").map(|time| {
+            copyable_text(format!("{id}-time"), "复制时间", time, |time| {
+                muted(time, p).flex_shrink_0()
+            })
+        }))
 }
 
 fn flow_id(seq: u64, p: Palette, cx: &Context<Workbench>) -> Div {

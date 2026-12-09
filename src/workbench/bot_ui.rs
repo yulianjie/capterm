@@ -21,14 +21,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Theme, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::bot::conversation::{MainTurn, mention, parse_message};
-use crate::bot::{BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus, CoordinatorChoice};
+use crate::bot::{
+    ActivityKind, BotActivity, BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus,
+    CoordinatorChoice,
+};
 
 use super::Workbench;
 use super::markdown;
@@ -41,6 +44,25 @@ use navigation::{avatar_color, bot_avatar};
 const TRANSCRIPT_PAGE: usize = 14;
 const TRANSCRIPT_JUMP_DISTANCE: Pixels = px(48.);
 const LONG_MESSAGE_BYTES: usize = 16 * 1024;
+
+fn visible_run_reply(run: &BotRun, streaming: bool) -> &str {
+    if streaming || !run.status.is_running() {
+        &run.output
+    } else {
+        ""
+    }
+}
+
+fn visible_run_activity(
+    run: &BotRun,
+    streaming: bool,
+) -> impl DoubleEndedIterator<Item = &BotActivity> + Clone {
+    let show_notes = streaming || !run.status.is_running();
+    // Plain CLI output can also be mirrored as an activity note.
+    run.activity
+        .iter()
+        .filter(move |event| show_notes || event.kind != ActivityKind::Note)
+}
 
 pub(super) struct BotWorkspaceUi {
     active: Option<String>,
@@ -541,6 +563,28 @@ fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+fn copy_text_item(label: &'static str, text: impl Into<SharedString>) -> PopupMenuItem {
+    let text = text.into();
+    PopupMenuItem::new(label)
+        .icon(IconName::Copy)
+        .disabled(text.is_empty())
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        })
+}
+
+fn copyable_text(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    text: impl Into<SharedString>,
+    render: impl FnOnce(SharedString) -> Div,
+) -> impl IntoElement {
+    let text = text.into();
+    render(text.clone())
+        .id(id)
+        .context_menu(move |menu, _, _| menu.item(copy_text_item(label, text.clone())))
+}
+
 fn bot_state_icon(glyph: IconName, size: f32, color: Hsla) -> AnyElement {
     use gpui_kit::component::{Sizable, spinner::Spinner};
     if glyph == IconName::LoaderCircle {
@@ -594,7 +638,7 @@ fn mention_query<'a>(text: &'a str, selection: &Range<usize>) -> Option<(Range<u
     Some((start..selection.start, query))
 }
 
-fn message_text(text: String, color: Hsla) -> Div {
+fn message_text(text: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -602,7 +646,7 @@ fn message_text(text: String, color: Hsla) -> Div {
         .text_size(ui_text(13.))
         .line_height(ui_text(21.))
         .text_color(color)
-        .child(text)
+        .child(text.into())
 }
 
 #[derive(Clone, Copy)]

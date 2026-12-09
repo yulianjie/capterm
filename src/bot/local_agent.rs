@@ -29,6 +29,7 @@ mod codex_config;
 mod environment;
 mod opencode_config;
 mod remote;
+mod reply_stream;
 use environment::{ConfigEnvironment, run_wsl_plan, wsl_engine};
 
 const LOCAL_AGENT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -165,6 +166,7 @@ pub(crate) async fn coordinate(
     assistants: &[CoordinatorBot],
     context: &str,
     allow_assignment: bool,
+    on_reply: impl FnMut(String) + Send,
     cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, CoordinatorDecision)> {
     let prompt = coordinator_prompt(
@@ -174,6 +176,7 @@ pub(crate) async fn coordinate(
         context,
         allow_assignment,
     );
+    let mut on_reply = on_reply;
     let (cli, response) = infer(
         choice,
         connection,
@@ -181,6 +184,7 @@ pub(crate) async fn coordinate(
         COORDINATOR_SCHEMA,
         working_dir,
         model,
+        Some(&mut on_reply),
         cancel,
     )
     .await?;
@@ -201,7 +205,9 @@ fn coordinator_prompt(
         "assistants": assistants,
         "conversation_and_assignment_history": excerpt_tail(context, MAX_CONTEXT_BYTES),
     });
-    format!("{COORDINATOR_INSTRUCTIONS}\n\nConversation instructions:\n{instructions}\n\n{data}")
+    format!(
+        "{COORDINATOR_INSTRUCTIONS}\nFor a reply, output action before text.\n\nConversation instructions:\n{instructions}\n\n{data}"
+    )
 }
 
 pub(crate) async fn summarize_agent(
@@ -218,7 +224,17 @@ pub(crate) async fn summarize_agent(
     ensure!(!agent_md.trim().is_empty(), "agent.md 内容为空");
     let data = serde_json::json!({ "agent_md": excerpt_head(agent_md, MAX_AGENT_FILE_BYTES) });
     let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\n{data}");
-    let (_, response) = infer(choice, None, &prompt, SUMMARY_SCHEMA, "", None, cancel).await?;
+    let (_, response) = infer(
+        choice,
+        None,
+        &prompt,
+        SUMMARY_SCHEMA,
+        "",
+        None,
+        None,
+        cancel,
+    )
+    .await?;
     let summary: SummaryResponse =
         serde_json::from_str(json_response(&response)).context("本机 Agent 返回的简介格式无效")?;
     checked_text(Some(summary.summary), MAX_SUMMARY_BYTES, "助手简介")
@@ -425,6 +441,7 @@ async fn infer(
     schema: &str,
     working_dir: &str,
     model: Option<&str>,
+    on_reply: Option<&mut (dyn FnMut(String) + Send)>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, String)> {
     ensure!(prompt.len() <= MAX_PROMPT_BYTES, "主助手请求过长");
@@ -528,6 +545,15 @@ async fn infer(
         remote: connection.is_some(),
     };
     let deadline = Instant::now() + LOCAL_AGENT_TIMEOUT;
+    let mut reply_stream = reply_stream::ReplyStream::default();
+    let mut on_reply = on_reply;
+    let mut on_stdout = |bytes: &[u8]| {
+        if cli == BotCli::Pi
+            && let Some(callback) = on_reply.as_deref_mut()
+        {
+            reply_stream.push(bytes, callback);
+        }
+    };
     let (output, output_file) = loop {
         let mut command = match launch.as_ref() {
             None => Command::new(if choice.executable.is_empty() {
@@ -562,17 +588,27 @@ async fn infer(
                 output_file.as_deref(),
                 &mut cancel,
                 remaining,
+                &mut on_stdout,
             )
             .await
         } else if let Some(guest) = &guest {
-            run_wsl_plan(guest, &command, input, working_dir, &mut cancel, remaining).await
+            environment::run_wsl_plan_stream(
+                guest,
+                &command,
+                input,
+                working_dir,
+                &mut cancel,
+                remaining,
+                &mut on_stdout,
+            )
+            .await
         } else {
             command.current_dir(if working_dir.is_empty() {
                 workspace
             } else {
                 Path::new(working_dir)
             });
-            run_process(command, input, &mut cancel, remaining).await
+            run_process_stream(command, input, &mut cancel, remaining, &mut on_stdout).await
         };
         match result {
             Ok(output) => break (output, output_file),
@@ -835,10 +871,20 @@ fn exit_diagnostic(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 async fn run_process(
+    command: Command,
+    input: &[u8],
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: Duration,
+) -> Result<ProcessOutput> {
+    run_process_stream(command, input, cancel, deadline, &mut |_| {}).await
+}
+
+async fn run_process_stream(
     mut command: Command,
     input: &[u8],
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<ProcessOutput> {
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         bail!("已取消本机 Agent 请求");
@@ -869,7 +915,7 @@ async fn run_process(
             let wait = async { child.wait().await.context("等待本机 Agent 退出") };
             tokio::try_join!(
                 wait,
-                read_limited(stdout, MAX_STDOUT_BYTES),
+                read_limited_stream(stdout, MAX_STDOUT_BYTES, on_stdout),
                 read_limited(stderr, MAX_STDERR_BYTES),
                 write_input,
             )
@@ -903,6 +949,25 @@ async fn read_limited(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Ve
     Ok(bytes)
 }
 
+async fn read_limited_stream(
+    mut reader: impl AsyncRead + Unpin,
+    limit: usize,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        ensure!(bytes.len() + count <= limit, "本机 Agent 输出过长");
+        on_stdout(&chunk[..count]);
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;
@@ -930,6 +995,7 @@ mod tests {
             &[],
             "",
             false,
+            |_| {},
             cancel,
         )
         .await?;
@@ -984,8 +1050,62 @@ mod tests {
                 std::io::stdout().write_all(&vec![b'x'; MAX_STDOUT_BYTES + 1])?;
             }
             Ok("wait") => std::thread::sleep(Duration::from_secs(20)),
+            Ok("stream") => {
+                let delta = r#"{"action":"reply","text":"preview"#;
+                let event = serde_json::json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta", "contentIndex":0, "delta":delta}});
+                writeln!(std::io::stdout(), "{event}")?;
+                std::io::stdout().flush()?;
+                let gate = env::var("CAPTERM_TEST_STREAM_GATE")?;
+                for _ in 0..500 {
+                    if std::path::Path::new(&gate).exists() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                bail!("stream gate not released");
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_reply_is_previewed_before_process_exits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = dir.path().join("release");
+        let mut command = Command::new(env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "bot::local_agent::tests::fixture_process",
+                "--nocapture",
+            ])
+            .env("CAPTERM_TEST_LOCAL_PROCESS", "stream")
+            .env("CAPTERM_TEST_STREAM_GATE", &gate);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_keep, mut cancel) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut stream = reply_stream::ReplyStream::default();
+            run_process_stream(
+                command,
+                &[],
+                &mut cancel,
+                Duration::from_secs(10),
+                &mut |bytes| {
+                    stream.push(bytes, &mut |text| {
+                        let _ = sender.send(text);
+                    });
+                },
+            )
+            .await
+        });
+        let preview = timeout(Duration::from_secs(5), receiver.recv())
+            .await?
+            .context("no preview")?;
+        assert_eq!(preview, "preview");
+        assert!(!task.is_finished());
+        fs::write(&gate, "release").await?;
+        task.await??;
         Ok(())
     }
 

@@ -319,7 +319,7 @@ fn detail_content(
                 if source.is_empty() {
                     muted("暂无内容。", p).into_any_element()
                 } else {
-                    markdown::render("bot-inspector-markdown", source.clone()).into_any_element()
+                    markdown::render_bot("bot-inspector-markdown", text).into_any_element()
                 },
             ),
         )

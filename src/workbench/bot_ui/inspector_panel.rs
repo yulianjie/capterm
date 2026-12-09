@@ -546,9 +546,9 @@ impl Workbench {
                             .px(px(7.))
                             .gap(px(6.))
                             .child(self.bot_task_back(p, cx))
-                            .child(
-                                panel_text("主助手", 13.5, p.ink).font_weight(FontWeight::SEMIBOLD),
-                            ),
+                            .child(copyable_text("bot-coordinator-detail-name", "复制助手名称", "主助手", |name| {
+                                panel_text(name, 13.5, p.ink).font_weight(FontWeight::SEMIBOLD)
+                            })),
                     )
                     .child(detail_tabs(
                         state,

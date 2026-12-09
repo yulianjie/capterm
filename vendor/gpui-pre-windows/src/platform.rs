@@ -1049,7 +1049,8 @@ impl Platform for WindowsPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(item);
+        // EmptyClipboard needs an app-owned window so SetClipboardData can publish the data.
+        write_to_clipboard(self.handle, item);
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
@@ -1945,15 +1946,14 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use gpui::ClipboardItem;
+    use gpui::{ClipboardItem, Platform};
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{WindowsPlatform, encode_restart_arguments, username_and_password};
 
     #[test]
     fn test_read_credential_with_username() {
@@ -2025,28 +2025,30 @@ mod tests {
     }
 
     #[test]
-    fn test_clipboard() {
+    fn test_clipboard() -> anyhow::Result<()> {
+        let platform = WindowsPlatform::new(true)?;
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        platform.write_to_clipboard(item.clone());
+        assert!(platform.read_from_clipboard() == Some(item));
 
         let item = ClipboardItem::new_string("12345".to_string());
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        platform.write_to_clipboard(item.clone());
+        assert!(platform.read_from_clipboard() == Some(item));
 
         let item = ClipboardItem::new_string_with_json_metadata("abcdef".to_string(), vec![3, 4]);
-        write_to_clipboard(item.clone());
-        assert_eq!(read_from_clipboard(), Some(item));
+        platform.write_to_clipboard(item.clone());
+        assert!(platform.read_from_clipboard() == Some(item));
 
         let item =
             ClipboardItem::new_string_with_json_metadata("before\0after".to_string(), vec![12]);
-        write_to_clipboard(item);
-        assert_eq!(
-            read_from_clipboard(),
-            Some(ClipboardItem::new_string_with_json_metadata(
-                "before after".to_string(),
-                vec![12],
-            )),
+        platform.write_to_clipboard(item);
+        assert!(
+            platform.read_from_clipboard()
+                == Some(ClipboardItem::new_string_with_json_metadata(
+                    "before after".to_string(),
+                    vec![12],
+                ))
         );
+        Ok(())
     }
 }

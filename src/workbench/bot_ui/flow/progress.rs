@@ -245,7 +245,10 @@ impl Workbench {
         let waiting = task.status == TaskStatus::WaitingUser;
         let run = self.flow_task_run(room, task);
         let deps = flow_dependencies(room, task);
-        let latest = run.and_then(|run| flow_running_command(run).or_else(|| run.activity.last()));
+        let latest = run.and_then(|run| {
+            flow_running_command(run)
+                .or_else(|| visible_run_activity(run, self.settings.bot_stream_replies).next_back())
+        });
         let action = if waiting {
             task.question
                 .as_ref()

@@ -119,6 +119,26 @@ pub(super) fn toggle_setting(
         })
 }
 
+fn bot_appearance_toggle(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    view: &View,
+    set: fn(&mut Settings, bool),
+) -> Switch {
+    let view = view.clone();
+    Switch::new(id)
+        .accessibility_label(label)
+        .checked(checked)
+        .on_click(move |checked, _, cx| {
+            let _ = view.update(cx, |this, cx| {
+                let mut settings = this.settings.clone();
+                set(&mut settings, *checked);
+                this.persist(settings, cx);
+            });
+        })
+}
+
 fn choices(
     id: &'static str,
     value: String,
@@ -769,6 +789,34 @@ fn appearance(
                 palette,
             )
             .child(theme_cards(settings, view, palette, show_caption)),
+        )
+        .child(
+            settings_section("Bot", "", palette)
+                .border_t_1()
+                .child(setting_line(
+                    "默认展开 Bot 回复",
+                    "关闭后，长回复和长代码块默认显示预览。逐条展开或收起的选择优先。",
+                    bot_appearance_toggle(
+                        "set-bot-expand-replies",
+                        "默认展开 Bot 回复",
+                        settings.bot_expand_replies_by_default,
+                        view,
+                        |settings, checked| settings.bot_expand_replies_by_default = checked,
+                    ),
+                    palette,
+                ))
+                .child(setting_line(
+                    "流式回答",
+                    "开启后逐步显示回复，关闭后等助手结束本次回答再一起显示。",
+                    bot_appearance_toggle(
+                        "set-bot-stream-replies",
+                        "流式回答",
+                        settings.bot_stream_replies,
+                        view,
+                        |settings, checked| settings.bot_stream_replies = checked,
+                    ),
+                    palette,
+                )),
         )
         .child(
             settings_section("字体", "", palette)

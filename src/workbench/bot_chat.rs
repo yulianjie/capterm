@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{Context, Window};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use super::{Event, Workbench, bot_discovery::Target};
@@ -43,6 +43,11 @@ pub(super) enum ChatEvent {
     CoordinatorConnected {
         room: String,
         turn: String,
+    },
+    CoordinatorReply {
+        room: String,
+        turn: String,
+        text: String,
     },
     Decision {
         room: String,
@@ -88,10 +93,22 @@ enum Phase {
     Planning {
         _cancel: oneshot::Sender<()>,
         bindings: HashMap<String, String>,
+        reply: String,
     },
 }
 
 impl Workbench {
+    pub(super) fn coordinator_reply_preview(&self, room: &str, turn: &str) -> Option<&str> {
+        if !self.settings.bot_stream_replies {
+            return None;
+        }
+        let live = self.main_turns.get(room).filter(|live| live.id == turn)?;
+        match &live.phase {
+            Phase::Planning { reply, .. } if !reply.trim().is_empty() => Some(reply),
+            _ => None,
+        }
+    }
+
     pub(super) fn submit_main_turn(
         &mut self,
         room: &str,
@@ -150,6 +167,12 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("找不到该会话。")?;
+                ensure!(!thread.archived, "请先恢复已归档的会话。");
+                ensure!(
+                    !thread.turns.iter().any(|turn| turn.status.is_running())
+                        && !thread.runs.iter().any(|run| run.status.is_running()),
+                    "该会话已有任务正在运行。"
+                );
                 if thread.turns.is_empty() && thread.runs.is_empty() && thread.title == "新会话"
                 {
                     thread.title = addressed
@@ -312,6 +335,7 @@ impl Workbench {
         self.main_turns.get_mut(room).unwrap().phase = Phase::Planning {
             _cancel: cancel,
             bindings,
+            reply: String::new(),
         };
         self.set_chat_progress(
             room,
@@ -327,7 +351,8 @@ impl Workbench {
         let room = room.to_owned();
         let events = self.events.clone();
         self.runtime.spawn(async move {
-            let result = async {
+            let (preview, mut previews) = watch::channel(String::new());
+            let reply = async {
                 let mut cancelled = cancelled;
                 let connection = if let Some(target) = target {
                     let target = tokio::select! {
@@ -364,11 +389,30 @@ impl Workbench {
                     &bots,
                     &context,
                     allow,
+                    move |text| {
+                        preview.send_replace(text);
+                    },
                     cancelled,
                 )
                 .await
-            }
-            .await;
+            };
+            let relay = async {
+                while previews.changed().await.is_ok() {
+                    let text = previews.borrow_and_update().clone();
+                    if events
+                        .send(Event::MainChat(ChatEvent::CoordinatorReply {
+                            room: room.clone(),
+                            turn: turn.clone(),
+                            text,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(reply, relay);
             let _ = events
                 .send(Event::MainChat(ChatEvent::Decision { room, turn, result }))
                 .await;
@@ -388,6 +432,18 @@ impl Workbench {
                 }) {
                     self.set_chat_progress(&room, "SSH 主助手正在分析…".into(), cx);
                 }
+            }
+            ChatEvent::CoordinatorReply { room, turn, text } => {
+                if let Some(live) = self.main_turns.get_mut(&room)
+                    && live.id == turn
+                    && let Phase::Planning { reply, .. } = &mut live.phase
+                {
+                    *reply = text;
+                    if self.bot_mode && self.settings.bot_stream_replies {
+                        cx.notify();
+                    }
+                }
+                return;
             }
             ChatEvent::Decision { room, turn, result } => {
                 let Some(live) = self
@@ -1167,11 +1223,19 @@ impl Workbench {
             .collect();
         self.change_bot_store(
             |store| {
-                let turn = store
+                let thread = store
                     .conversations
                     .iter_mut()
                     .find(|r| r.id == room)
-                    .and_then(|r| r.turn_mut(&turn_id))
+                    .context("会话已不存在。")?;
+                ensure!(!thread.archived, "请先恢复已归档的会话。");
+                ensure!(
+                    !thread.turns.iter().any(|turn| turn.status.is_running())
+                        && !thread.runs.iter().any(|run| run.status.is_running()),
+                    "该会话已有任务正在运行。"
+                );
+                let turn = thread
+                    .turn_mut(&turn_id)
                     .context("任务所在轮次已不存在。")?;
                 turn.status = BotRunStatus::Running;
                 turn.finished_at = None;

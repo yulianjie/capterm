@@ -10,6 +10,7 @@ enum TurnEntry<'a> {
     Handoff(&'a BoardTask),
     System(&'a crate::bot::conversation::TurnEvent),
     Run(&'a BotRun),
+    ReplyPreview(&'a str),
     Reply,
 }
 
@@ -28,8 +29,36 @@ fn prior_task_runs<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::prior_task_runs;
-    use crate::bot::BotRun;
+    use super::{prior_task_runs, visible_run_activity, visible_run_reply};
+    use crate::bot::{BotRun, BotRunStatus};
+
+    #[test]
+    fn streaming_off_hides_partial_replies_but_keeps_tool_activity() -> anyhow::Result<()> {
+        let mut run = serde_json::from_value::<BotRun>(serde_json::json!({
+            "id": "run", "bot_id": "assistant", "bot_name": "Assistant",
+            "prompt": "request", "output": "partial reply", "status": "running", "started_at": 1,
+            "activity": [
+                { "at": 1, "kind": "note", "text": "partial reply" },
+                { "at": 2, "kind": "tool", "text": "reading files" }
+            ]
+        }))?;
+        let activity_count = |run: &BotRun, streaming| visible_run_activity(run, streaming).count();
+
+        assert_eq!(visible_run_reply(&run, true), "partial reply");
+        assert_eq!(activity_count(&run, true), 2);
+        assert_eq!(visible_run_reply(&run, false), "");
+        assert_eq!(
+            visible_run_activity(&run, false).next().unwrap().text,
+            "reading files"
+        );
+        assert_eq!(activity_count(&run, false), 1);
+
+        run.status = BotRunStatus::Succeeded;
+        run.output.push_str(" finished");
+        assert_eq!(visible_run_reply(&run, false), "partial reply finished");
+        assert_eq!(activity_count(&run, false), 2);
+        Ok(())
+    }
 
     #[test]
     fn continuation_keeps_prior_replies_without_duplicating_the_current_run() {
@@ -687,6 +716,8 @@ impl Workbench {
                 end.unwrap_or(u64::MAX)
             };
             events.push((at, TurnEntry::Reply));
+        } else if let Some(text) = self.coordinator_reply_preview(&room.id, &turn.id) {
+            events.push((u64::MAX, TurnEntry::ReplyPreview(text)));
         }
         events.sort_by_key(|(t, event)| {
             (
@@ -696,7 +727,7 @@ impl Workbench {
                     TurnEntry::Work(_, _) | TurnEntry::Run(_) => 1,
                     TurnEntry::Question(_, _) | TurnEntry::PreviousAnswer(_, _) => 2,
                     TurnEntry::System(_) => 3,
-                    TurnEntry::Reply => 4,
+                    TurnEntry::Reply | TurnEntry::ReplyPreview(_) => 4,
                 },
             )
         });
@@ -716,7 +747,7 @@ impl Workbench {
                     _ => Some("coordinator"),
                 },
                 TurnEntry::Run(run) => Some(run.bot_id.as_str()),
-                TurnEntry::Reply => Some("coordinator"),
+                TurnEntry::Reply | TurnEntry::ReplyPreview(_) => Some("coordinator"),
                 TurnEntry::System(_) | TurnEntry::PreviousAnswer(_, _) => None,
             };
             let continuation = author
@@ -729,7 +760,11 @@ impl Workbench {
                 TurnEntry::Work(task, run) => {
                     // A paused task without any output or activity is represented by its question.
                     if task.status == TaskStatus::WaitingUser
-                        && run.is_none_or(|run| run.output.is_empty() && run.activity.is_empty())
+                        && run.is_none_or(|run| {
+                            let streaming = self.settings.bot_stream_replies;
+                            visible_run_reply(run, streaming).is_empty()
+                                && visible_run_activity(run, streaming).next().is_none()
+                        })
                         && task.question.as_ref().is_some_and(|q| q.answer.is_none())
                     {
                         previous = None;
@@ -747,17 +782,7 @@ impl Workbench {
                                 cx,
                                 col()
                                     .gap(px(4.))
-                                    .when_some(
-                                        run.filter(|run| !run.output.is_empty()),
-                                        |body, run| {
-                                            body.child(self.bot_markdown(
-                                                format!("run-{}-reply", run.id),
-                                                &run.output,
-                                                p,
-                                                cx,
-                                            ))
-                                        },
-                                    )
+                                    .children(run.and_then(|run| self.bot_run_markdown(run, p, cx)))
                                     .child(self.bot_flow_work_card(room, task, run, width, p, cx)),
                             ),
                         )
@@ -819,7 +844,12 @@ impl Workbench {
                                         .min_w_0()
                                         .flex_1()
                                         .gap(px(4.))
-                                        .child(flow_message_header("主助手", at, p))
+                                        .child(flow_message_header(
+                                            &format!("handoff-{}", task.id),
+                                            "主助手",
+                                            at,
+                                            p,
+                                        ))
                                         .child(card),
                                 ),
                         )
@@ -831,6 +861,28 @@ impl Workbench {
                 TurnEntry::System(event) => {
                     entry.child(self.bot_turn_system_event(room, event, inset, p, cx))
                 }
+                TurnEntry::ReplyPreview(text) => entry.child(
+                    row()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(self.coordinator_avatar(avatar_size, p))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(flow_message_header(
+                                    &format!("synth-{}", turn.id),
+                                    "主助手",
+                                    turn.started_at,
+                                    p,
+                                ))
+                                .child(markdown::render_bot(
+                                    format!("synth-{}-block-0", turn.id),
+                                    text,
+                                )),
+                        ),
+                ),
                 TurnEntry::Reply => entry.child(self.bot_turn_reply(
                     room,
                     turn,
@@ -930,7 +982,7 @@ impl Workbench {
                             .px(px(12.))
                             .pt(px(7.))
                             .pb(px(8.))
-                            .child(self.bot_markdown(id, text, p, cx)),
+                            .child(self.flow_markdown(id, text, false, p, cx)),
                     ),
             )
     }
@@ -1033,17 +1085,22 @@ impl Workbench {
                                 .h(px(22.))
                                 .min_w_0()
                                 .gap(px(8.))
-                                .child(
-                                    heading(task.bot_name.clone())
-                                        .text_size(ui_text(13.))
-                                        .flex_shrink_0(),
-                                )
+                                .child(copyable_text(
+                                    format!("{id}-author"),
+                                    "复制助手名称",
+                                    task.bot_name.clone(),
+                                    |name| heading(name).text_size(ui_text(13.)).flex_shrink_0(),
+                                ))
                                 .child(self.flow_task_chip(room, task, kind, p, cx))
                                 .when(at != u64::MAX, |header| {
-                                    header.children(
-                                        flow_time(at, "%H:%M:%S")
-                                            .map(|time| muted(time, p).flex_shrink_0()),
-                                    )
+                                    header.children(flow_time(at, "%H:%M:%S").map(|time| {
+                                        copyable_text(
+                                            format!("{id}-time"),
+                                            "复制时间",
+                                            time,
+                                            |time| muted(time, p).flex_shrink_0(),
+                                        )
+                                    }))
                                 }),
                         )
                     })
@@ -1074,7 +1131,8 @@ impl Workbench {
         let task_uuid = task.id.clone();
         let copy = self
             .flow_task_run(room, task)
-            .filter(|run| !run.output.is_empty())
+            .map(|run| visible_run_reply(run, self.settings.bot_stream_replies))
+            .filter(|reply| !reply.is_empty())
             .map_or_else(
                 || {
                     task.question.as_ref().map_or_else(
@@ -1082,7 +1140,7 @@ impl Workbench {
                         |question| question.question.clone(),
                     )
                 },
-                |run| run.output.clone(),
+                str::to_owned,
             );
         let weak = cx.weak_entity();
         let choices = room
@@ -1263,7 +1321,7 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .gap(px(4.))
-                    .child(flow_message_header("主助手", time, p))
+                    .child(flow_message_header(&id, "主助手", time, p))
                     .child(if active || tasks.is_empty() {
                         col().child(inside)
                     } else {
@@ -1298,9 +1356,12 @@ impl Workbench {
                                             .or_else(|| task.detail.as_deref())
                                             .or_else(|| {
                                                 self.flow_task_run(room, task).and_then(|run| {
-                                                    run.output
-                                                        .lines()
-                                                        .find(|line| !line.trim().is_empty())
+                                                    visible_run_reply(
+                                                        run,
+                                                        self.settings.bot_stream_replies,
+                                                    )
+                                                    .lines()
+                                                    .find(|line| !line.trim().is_empty())
                                                 })
                                             })
                                             .unwrap_or(&task.title);
@@ -1464,7 +1525,9 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let activity_key = format!("flow-run-activity:{}", run.id);
-        let has_activity = !run.activity.is_empty();
+        let toggle_activity = activity_key.clone();
+        let activity = visible_run_activity(run, self.settings.bot_stream_replies);
+        let has_activity = activity.clone().next().is_some();
         let activity_open = has_activity && self.flow_pref(&activity_key, true);
         let task_avatar = run
             .task_id
@@ -1483,15 +1546,13 @@ impl Workbench {
                     .flex_1()
                     .min_w_0()
                     .gap(px(4.))
-                    .child(flow_message_header(run.bot_name.clone(), run.started_at, p))
-                    .when(!run.output.is_empty(), |body| {
-                        body.child(self.bot_markdown(
-                            format!("run-{}-reply", run.id),
-                            &run.output,
-                            p,
-                            cx,
-                        ))
-                    })
+                    .child(flow_message_header(
+                        &format!("run-{}", run.id),
+                        run.bot_name.clone(),
+                        run.started_at,
+                        p,
+                    ))
+                    .children(self.bot_run_markdown(run, p, cx))
                     .child(
                         flow_card(p)
                             .child(
@@ -1502,7 +1563,7 @@ impl Workbench {
                                             .hover(|style| style.bg(p.hover))
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 view.set_flow_pref(
-                                                    &activity_key,
+                                                    &toggle_activity,
                                                     !activity_open,
                                                     cx,
                                                 );
@@ -1526,7 +1587,8 @@ impl Workbench {
                             )
                             .when(activity_open, |card| {
                                 card.child(flow_activity_lines(
-                                    run.activity.iter().collect(),
+                                    &activity_key,
+                                    activity.collect(),
                                     true,
                                     p,
                                     cx,
@@ -1536,6 +1598,19 @@ impl Workbench {
             )
     }
 
+    fn bot_run_markdown(&self, run: &BotRun, p: Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let reply = visible_run_reply(run, self.settings.bot_stream_replies);
+        if reply.is_empty() {
+            return None;
+        }
+        let id = format!("run-{}-reply", run.id);
+        Some(if run.status.is_running() {
+            markdown::render_bot(format!("{id}-block-0"), reply).into_any_element()
+        } else {
+            self.bot_markdown(id, reply, p, cx)
+        })
+    }
+
     pub(super) fn bot_markdown(
         &self,
         id: String,
@@ -1543,9 +1618,20 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.flow_markdown(id, text, self.settings.bot_expand_replies_by_default, p, cx)
+    }
+
+    fn flow_markdown(
+        &self,
+        id: String,
+        text: &str,
+        expanded_by_default: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let line_count = text.lines().count();
         let long = text.len() > LONG_MESSAGE_BYTES || line_count > 24;
-        let expanded = self.flow_pref(&format!("flow-message:{id}"), false);
+        let expanded = self.flow_pref(&format!("flow-message:{id}"), expanded_by_default);
         let short;
         let display = if long && !expanded {
             short = text.lines().take(12).collect::<Vec<_>>().join("\n");
@@ -1559,23 +1645,24 @@ impl Workbench {
         };
         let mut content = col().min_w_0().gap(px(3.));
         if long && !expanded {
-            content = content.child(markdown::render(id.clone(), display.to_owned()));
+            content = content.child(markdown::render_bot(id.clone(), display));
         } else {
             for (index, (segment, fold)) in flow_markdown_blocks(display).into_iter().enumerate() {
                 let block_id = format!("{id}-block-{index}");
                 if let Some((preview, remaining)) = fold {
-                    let open = self.flow_pref(&format!("flow-message:{block_id}"), false);
+                    let open =
+                        self.flow_pref(&format!("flow-message:{block_id}"), expanded_by_default);
                     content = content.child(
                         col()
                             .min_w_0()
-                            .child(markdown::render(
+                            .child(markdown::render_bot(
                                 block_id.clone(),
-                                if open { segment } else { &preview }.to_owned(),
+                                if open { segment } else { &preview },
                             ))
                             .child(self.flow_expand_link(block_id, open, remaining, p, cx)),
                     );
                 } else if !segment.trim().is_empty() {
-                    content = content.child(markdown::render(block_id, segment.to_owned()));
+                    content = content.child(markdown::render_bot(block_id, segment));
                 }
             }
         }

@@ -249,7 +249,7 @@ impl Workbench {
                         .when(!bot.working_dir.is_empty(), |el| {
                             el.child(panel_metadata(
                                 "目录",
-                                panel_mono(bot.working_dir.clone(), 11.5, p.ink),
+                                copyable_text(format!("member-{}-directory", bot.id), "复制工作目录", bot.working_dir.clone(), |path| panel_mono(path, 11.5, p.ink)),
                                 52.,
                                 p,
                             ))
@@ -274,9 +274,9 @@ impl Workbench {
                         })
                         .when(!bot.description.is_empty(), |el| {
                             el.child(
-                                panel_text(bot.description.clone(), 12., p.muted)
-                                    .line_height(px(19.))
-                                    .mt(px(3.)),
+                                copyable_text(format!("member-{}-description", bot.id), "复制简介", bot.description.clone(), |text| {
+                                    panel_text(text, 12., p.muted).line_height(px(19.)).mt(px(3.))
+                                }),
                             )
                         })
                         .child(
@@ -426,14 +426,12 @@ impl Workbench {
                                         col()
                                             .gap(px(3.))
                                             .min_w_0()
-                                            .child(
-                                                panel_text(bot.name.clone(), 15., p.ink)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .truncate(),
-                                            )
+                                            .child(copyable_text("bot-profile-name", "复制助手名称", bot.name.clone(), |name| {
+                                                panel_text(name, 15., p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
+                                            }))
                                             .when(!bot.role.is_empty(), |el| {
                                                 el.child(
-                                                    panel_subtle(bot.role.clone(), p).truncate(),
+                                                    copyable_text("bot-profile-role", "复制角色", bot.role.clone(), |role| panel_subtle(role, p).truncate()),
                                                 )
                                             }),
                                     ),
@@ -496,13 +494,13 @@ impl Workbench {
                             .child(panel_profile_label("执行位置", p))
                             .child(self.bot_route_line(bot, p))
                             .when(!bot.working_dir.is_empty(), |el| {
-                                el.child(panel_mono(bot.working_dir.clone(), 11.5, p.dim))
+                                el.child(copyable_text("bot-profile-directory", "复制工作目录", bot.working_dir.clone(), |path| panel_mono(path, 11.5, p.dim)))
                             }),
                     )
                     .child(
                         panel_profile_section(p)
                             .child(panel_profile_label("CLI 与模型", p))
-                            .child(panel_text(bot_model_label(bot), 12., p.muted))
+                            .child(copyable_text("bot-profile-model", "复制 CLI 与模型", bot_model_label(bot), |text| panel_text(text, 12., p.muted)))
                             .when(bot.bypass_permissions, |el| {
                                 let label = if matches!(bot.cli, BotCli::Pi | BotCli::Custom) {
                                     "执行权限 · Bypass 请求"
@@ -522,10 +520,9 @@ impl Workbench {
                                         }),
                                     ),
                                 ))
-                                .child(
-                                    panel_text(bot.description.clone(), 12., p.muted)
-                                        .line_height(px(19.)),
-                                ),
+                                .child(copyable_text("bot-profile-description", "复制简介", bot.description.clone(), |text| {
+                                    panel_text(text, 12., p.muted).line_height(px(19.))
+                                })),
                         )
                     })
                     .child(
@@ -812,11 +809,9 @@ fn panel_member_row(
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(
-                    panel_text(name.to_owned(), 13., p.ink)
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
-                )
+                .child(copyable_text("bot-member-name", "复制助手名称", name.to_owned(), |name| {
+                    panel_text(name, 13., p.ink).font_weight(FontWeight::MEDIUM).truncate()
+                }))
                 .child(panel_text(subtitle, 11.5, color).truncate()),
         )
         .child(icon(

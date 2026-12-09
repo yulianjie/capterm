@@ -52,11 +52,25 @@ struct Completion {
     observed: bool,
     failure: Option<String>,
     pi_reply_error: Option<String>,
+    pi_stream: Option<PiStream>,
     dsh_turn_completed: bool,
     actions: Vec<WorkerAction>,
     seen_actions: Vec<WorkerAction>,
     fence: Option<(u8, usize)>,
     saw_assistant_text: bool,
+}
+
+// The live rendering is provisional. At message_end Pi supplies the authoritative
+// message, so retain the earlier output and replay that message exactly once.
+struct PiStream {
+    before: String,
+    fence: Option<(u8, usize)>,
+    index: Option<u64>,
+    block: Option<String>,
+    line: String,
+    line_emitted: usize,
+    skip_line: bool,
+    started: bool,
 }
 
 pub(crate) struct BotOutputParser {
@@ -573,8 +587,44 @@ fn opencode_event(event: &Value, completion: &mut Completion, output: &mut Outpu
 fn pi_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>) {
     match event["type"].as_str() {
         Some("session") => parse_session_id(BotCli::Pi, output, &event["id"]),
+        Some("message_update")
+            if event["message"]["role"].is_null() || event["message"]["role"] == "assistant" =>
+        {
+            let update = &event["assistantMessageEvent"];
+            let index = update["contentIndex"].as_u64().unwrap_or(0);
+            match update["type"].as_str() {
+                Some("text_delta") => {
+                    if let Some(delta) = update["delta"].as_str() {
+                        pi_stream_delta(completion, output, index, delta);
+                    }
+                }
+                Some("text_end") => {
+                    if let Some(text) = update["content"].as_str() {
+                        let suffix = completion.pi_stream.as_ref().and_then(|stream| {
+                            (stream.index == Some(index))
+                                .then_some(stream.block.as_deref())
+                                .flatten()
+                                .and_then(|block| text.strip_prefix(block))
+                        });
+                        if let Some(suffix) = suffix.map(str::to_owned) {
+                            pi_stream_delta(completion, output, index, &suffix);
+                        } else if completion
+                            .pi_stream
+                            .as_ref()
+                            .is_none_or(|stream| stream.index != Some(index))
+                        {
+                            pi_stream_delta(completion, output, index, text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Some("message_end") if event["message"]["role"] == "assistant" => {
             let message = &event["message"];
+            if let Some(stream) = completion.pi_stream.take() {
+                *output.text = stream.before;
+            }
             completion.pi_reply_error = match message["stopReason"].as_str() {
                 Some("aborted" | "error") => Some(
                     excerpt_head(
@@ -606,6 +656,71 @@ fn pi_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>)
         }
         Some("agent_settled") => completion.observed = true,
         _ => {}
+    }
+}
+
+// Stream ordinary text as soon as it is distinguishable from a control line.
+// Controls are hidden until the authoritative message is received and parsed.
+fn pi_stream_delta(completion: &mut Completion, output: &mut Output<'_>, index: u64, delta: &str) {
+    let fence = completion.fence;
+    let stream = completion.pi_stream.get_or_insert_with(|| PiStream {
+        before: output.text.clone(),
+        fence,
+        index: None,
+        block: Some(String::new()),
+        line: String::new(),
+        line_emitted: 0,
+        skip_line: false,
+        started: false,
+    });
+    if stream.index != Some(index) {
+        if !stream.line.is_empty() {
+            track_fence(&mut stream.fence, stream.line.trim_start());
+        }
+        stream.index = Some(index);
+        stream.block = Some(String::new());
+        stream.line.clear();
+        stream.line_emitted = 0;
+        stream.skip_line = false;
+        stream.started = false;
+    }
+    if let Some(block) = &mut stream.block {
+        if block.len().saturating_add(delta.len()) <= MAX_OUTPUT_BYTES {
+            block.push_str(delta);
+        } else {
+            stream.block = None;
+        }
+    }
+    for part in delta.split_inclusive('\n') {
+        // Long single lines are completed from message_end rather than retained
+        // indefinitely while a process is producing output.
+        if stream.skip_line || stream.line.len().saturating_add(part.len()) > MAX_OUTPUT_BYTES {
+            stream.skip_line = !part.ends_with('\n');
+            if !stream.skip_line {
+                stream.line.clear();
+                stream.line_emitted = 0;
+            }
+            continue;
+        }
+        stream.line.push_str(part);
+        let could_be_control = stream.fence.is_none()
+            && (ACTION_PREFIX.starts_with(&stream.line) || stream.line.starts_with(ACTION_PREFIX));
+        if !could_be_control {
+            let visible = &stream.line[stream.line_emitted..];
+            if !visible.is_empty() {
+                if !stream.started {
+                    begin_reply_message(output.text);
+                    stream.started = true;
+                }
+                append_raw(output.text, visible, MAX_OUTPUT_BYTES);
+                stream.line_emitted = stream.line.len();
+            }
+        }
+        if part.ends_with('\n') {
+            track_fence(&mut stream.fence, stream.line.trim_start());
+            stream.line.clear();
+            stream.line_emitted = 0;
+        }
     }
 }
 
@@ -669,7 +784,7 @@ fn set_failure(output: &mut Output<'_>, completion: &mut Completion, message: &s
 fn reply(output: &mut Output<'_>, completion: &mut Completion, text: &str) {
     completion.saw_assistant_text = true;
     let text = assistant_text(output, completion, text, true);
-    append_text(output.text, &text, MAX_OUTPUT_BYTES);
+    append_reply_message(output.text, &text);
 }
 
 fn final_reply(output: &mut Output<'_>, completion: &mut Completion, text: &str) {
@@ -680,8 +795,30 @@ fn final_reply(output: &mut Output<'_>, completion: &mut Completion, text: &str)
     let text = assistant_text(output, completion, text, allow_controls);
     completion.fence = previous_fence;
     if !output.text.trim_end().ends_with(text.trim_end()) {
-        append_text(output.text, &text, MAX_OUTPUT_BYTES);
+        append_reply_message(output.text, &text);
     }
+}
+
+// Each completed assistant message is a Markdown block. Keep these helpers
+// separate from append_raw so a stream of fragments can share one boundary.
+fn begin_reply_message(target: &mut String) {
+    if !target.is_empty() {
+        if !target.ends_with('\n') {
+            target.push('\n');
+        }
+        if !target.ends_with("\n\n") {
+            target.push('\n');
+        }
+    }
+}
+
+fn append_reply_message(target: &mut String, text: &str) {
+    let text = text.trim_end();
+    if text.is_empty() {
+        return;
+    }
+    begin_reply_message(target);
+    append_raw(target, text, MAX_OUTPUT_BYTES);
 }
 
 fn assistant_text<'a>(
@@ -760,5 +897,28 @@ fn append_raw(target: &mut String, text: &str, limit: usize) {
     );
     if let std::borrow::Cow::Owned(tail) = excerpt_tail(target, limit) {
         *target = tail;
+    }
+}
+
+#[cfg(test)]
+mod message_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn completed_codex_messages_are_separate_markdown_paragraphs() {
+        let mut parser = BotOutputParser::new(BotCli::Codex);
+        let mut output = AgentOutput::default();
+        parser.stdout_to(&mut output, b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Checking files.\\nNext line.\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done.\"}}\n{\"type\":\"turn.completed\"}\n");
+        parser.finish_to(&mut output);
+        assert_eq!(output.text, "Checking files.\nNext line.\n\nDone.");
+    }
+
+    #[test]
+    fn claude_final_summary_does_not_repeat_the_last_message() {
+        let mut parser = BotOutputParser::new(BotCli::Claude);
+        let mut output = AgentOutput::default();
+        parser.stdout_to(&mut output, b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}\n{\"type\":\"result\",\"result\":\"Done.\"}\n");
+        parser.finish_to(&mut output);
+        assert_eq!(output.text, "Looking.\n\nDone.");
     }
 }

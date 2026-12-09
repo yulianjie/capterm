@@ -107,12 +107,12 @@ impl Workbench {
                             .flex_1()
                             .min_w_0()
                             .child(status_glyph(task.status, 14., p))
-                            .child(panel_mono(format!("#{}", task.seq), 12., p.dim).flex_shrink_0())
-                            .child(
-                                panel_text(task_title(task), 13.5, p.ink)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate(),
-                            ),
+                            .child(copyable_text("bot-detail-sequence", "复制任务编号", format!("#{}", task.seq), |text| {
+                                panel_mono(text, 12., p.dim).flex_shrink_0()
+                            }))
+                            .child(copyable_text("bot-detail-title", "复制任务标题", task_title(task), |title| {
+                                panel_text(title, 13.5, p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
+                            })),
                     )
                     .when(stop, |el| {
                         el.child(
@@ -195,7 +195,9 @@ impl Workbench {
                             .gap(px(5.))
                             .child(task_status(task.status, p))
                             .when_some(description, |el, description| {
-                                el.child(panel_text(description, 12., p.dim).line_height(px(18.)))
+                                el.child(copyable_text("bot-detail-status-description", "复制状态说明", description, |text| {
+                                    panel_text(text, 12., p.dim).line_height(px(18.))
+                                }))
                             }),
                         52.,
                         p,
@@ -206,7 +208,9 @@ impl Workbench {
                             .gap(px(6.))
                             .flex_wrap()
                             .child(self.panel_task_avatar(task, 16., p))
-                            .child(panel_text(task.bot_name.clone(), 12., p.ink))
+                            .child(copyable_text("bot-detail-owner", "复制助手名称", task.bot_name.clone(), |name| {
+                                panel_text(name, 12., p.ink)
+                            }))
                             .child(panel_action("task-avatar-picker", IconName::Pencil, "更换头像", true, p)
                                 .dropdown_menu(move |menu, _, _| {
                                     super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
@@ -223,7 +227,7 @@ impl Workbench {
                     .when_some(path, |el, path| {
                         el.child(panel_metadata(
                             "位置",
-                            panel_mono(path, 11.5, p.ink),
+                            copyable_text("bot-detail-location", "复制执行位置", path, |text| panel_mono(text, 11.5, p.ink)),
                             52.,
                             p,
                         ))
@@ -234,14 +238,14 @@ impl Workbench {
                             .min_w_0()
                             .flex_wrap()
                             .gap(px(6.))
-                            .child(panel_text(model_label, 12., p.ink))
+                            .child(copyable_text("bot-detail-model", "复制 CLI 与模型", model_label, |text| panel_text(text, 12., p.ink)))
                             .when(default_source, |el| el.child(panel_subtle("助手默认", p))),
                         52.,
                         p,
                     ))
                     .child(panel_metadata(
                         "时间",
-                        panel_text(timing, 12., p.ink),
+                        copyable_text("bot-detail-timing", "复制时间", timing, |text| panel_text(text, 12., p.ink)),
                         52.,
                         p,
                     ))
@@ -269,7 +273,7 @@ impl Workbench {
             TaskCaller::Coordinator => row()
                 .gap(px(6.))
                 .child(self.coordinator_avatar(16., p))
-                .child(panel_text("主助手", 12., p.ink)),
+                .child(copyable_text("bot-detail-caller", "复制助手名称", "主助手", |name| panel_text(name, 12., p.ink))),
             TaskCaller::Assistant {
                 task_id,
                 bot_id,
@@ -282,7 +286,7 @@ impl Workbench {
                     .gap(px(5.))
                     .flex_wrap()
                     .child(self.saved_assistant_avatar(bot_id, bot_name, 16., p))
-                    .child(panel_text(bot_name.clone(), 12., p.ink))
+                    .child(copyable_text("bot-detail-caller", "复制助手名称", bot_name.clone(), |name| panel_text(name, 12., p.ink)))
                     .when_some(room.task(task_id), |el, parent| {
                         let id = parent.id.clone();
                         el.child(panel_subtle("转派自", p)).child(
@@ -324,7 +328,7 @@ impl Workbench {
             .py(px(6.))
             .bg(p.base);
         let body = match tab {
-            DetailTab::Calls => body.children(task_timeline(record).into_iter().map(|entry| {
+            DetailTab::Calls => body.children(task_timeline(record, self.settings.bot_stream_replies).into_iter().enumerate().map(|(index, entry)| {
                 row()
                     .w_full()
                     .flex_shrink_0()
@@ -350,9 +354,14 @@ impl Workbench {
                     )))
                     .child(
                         col().min_w_0().flex_1().overflow_hidden()
-                        .child((if entry.command { panel_mono(entry.text, 11.5, p.ink) }
-                            else { panel_text(entry.text, 12., p.muted) })
-                            .w_full().flex_shrink_0().whitespace_normal().line_height(px(18.)))
+                        .child(copyable_text(
+                            ("bot-detail-call", index),
+                            if entry.command { "复制命令" } else { "复制文本" },
+                            entry.text,
+                            |text| (if entry.command { panel_mono(text, 11.5, p.ink) }
+                                else { panel_text(text, 12., p.muted) })
+                                .w_full().flex_shrink_0().whitespace_normal().line_height(px(18.)),
+                        ))
                         .when_some(entry.duration, |el, seconds| {
                         let duration = if entry.running && entry.command {
                             panel_duration(seconds as u64)
@@ -374,7 +383,9 @@ impl Workbench {
                         .px(px(14.))
                         .py(px(4.))
                         .gap(px(8.))
-                        .child(panel_mono(text.clone(), 12., p.ink).line_height(px(19.)))
+                        .child(copyable_text("bot-detail-request", "复制请求原文", text.clone(), |text| {
+                            panel_mono(text, 12., p.ink).line_height(px(19.))
+                        }))
                         .when_some(
                             record.run().and_then(|run| run.board_snapshot_size),
                             |el, size| {
@@ -406,16 +417,23 @@ impl Workbench {
                 )
             }
             DetailTab::Reply => {
-                let output = record.run().map_or("", |run| run.output.as_str());
+                let streaming = self.settings.bot_stream_replies;
+                let run = record.run();
+                let output = run.map_or("", |run| visible_run_reply(run, streaming));
                 let text = SharedString::from(output);
                 if output.is_empty() {
-                    body.child(panel_empty("暂无回复。", p))
+                    let message = if !streaming && run.is_some_and(|run| run.status.is_running()) {
+                        "回复将在任务结束后显示。"
+                    } else {
+                        "暂无回复。"
+                    };
+                    body.child(panel_empty(message, p))
                 } else {
                     body.child(
                         div()
                             .px(px(14.))
                             .py(px(4.))
-                            .child(markdown::render("bot-inspector-markdown", text.clone())),
+                            .child(markdown::render_bot("bot-inspector-markdown", output)),
                     )
                     .child(
                         row().px(px(10.)).justify_end().child(
@@ -526,11 +544,9 @@ impl Workbench {
                     .gap(px(6.))
                     .child(self.bot_task_back(p, cx))
                     .child(status_glyph(run.status.into(), 14., p))
-                    .child(
-                        panel_text(preview(&run.prompt, 100), 13.5, p.ink)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate(),
-                    ),
+                    .child(copyable_text("bot-legacy-title", "复制请求原文", run.prompt.as_ref().to_owned(), |text| {
+                        panel_text(preview(&text, 100), 13.5, p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
+                    })),
             )
             .child(
                 col()
@@ -541,13 +557,13 @@ impl Workbench {
                     .border_color(p.line)
                     .child(panel_metadata(
                         "负责",
-                        panel_text(run.bot_name.clone(), 12., p.ink),
+                        copyable_text("bot-legacy-owner", "复制助手名称", run.bot_name.clone(), |name| panel_text(name, 12., p.ink)),
                         52.,
                         p,
                     ))
                     .child(panel_metadata(
                         "位置",
-                        panel_mono(panel_location(&run.target, &run.working_dir), 11.5, p.ink),
+                        copyable_text("bot-legacy-location", "复制执行位置", panel_location(&run.target, &run.working_dir), |text| panel_mono(text, 11.5, p.ink)),
                         52.,
                         p,
                     ))
@@ -605,7 +621,7 @@ fn panel_session_id(id: String, p: Palette) -> Div {
     };
     row()
         .gap(px(4.))
-        .child(panel_mono(displayed, 11.5, p.ink))
+        .child(copyable_text("bot-native-session-id", "复制原生会话 ID", id.clone(), |_| panel_mono(displayed, 11.5, p.ink)))
         .child(
             panel_icon(
                 "bot-copy-native-session",
@@ -644,11 +660,11 @@ fn panel_log(state: &Rc<InspectorState>, text: &str, p: Palette) -> Div {
         }
     };
     col()
-        .child(
-            panel_mono(shown.clone(), 11.5, p.muted)
+        .child(copyable_text("bot-detail-log-text", "复制本页日志", shown.clone(), |text| {
+            panel_mono(text, 11.5, p.muted)
                 .line_height(px(18.))
-                .px(px(14.)),
-        )
+                .px(px(14.))
+        }))
         .child(
             row()
                 .justify_end()
@@ -696,12 +712,12 @@ impl TimelineEntry {
     }
 }
 
-fn task_timeline(record: HistoryRecord<'_>) -> Vec<TimelineEntry> {
+fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntry> {
     let runs = record.room.runs.iter().filter(|run| match record.kind {
         HistoryKind::Task(task) => run.task_id.as_deref() == Some(task.id.as_str()),
         HistoryKind::Legacy(legacy) => run.id == legacy.id,
     });
-    let observed = runs.clone().flat_map(|run| &run.activity);
+    let observed = runs.clone().flat_map(|run| visible_run_activity(run, streaming));
     let mut entries = Vec::new();
     if let HistoryKind::Task(task) = record.kind {
         let has_handoff = observed
@@ -751,9 +767,7 @@ fn task_timeline(record: HistoryRecord<'_>) -> Vec<TimelineEntry> {
     }
     for run in runs {
         if !run.target.is_empty()
-            && !run
-                .activity
-                .iter()
+            && !visible_run_activity(run, streaming)
                 .any(|event| event.text.starts_with("启动") || event.text.starts_with("连接"))
         {
             entries.push(TimelineEntry::new(
@@ -762,7 +776,7 @@ fn task_timeline(record: HistoryRecord<'_>) -> Vec<TimelineEntry> {
                 format!("启动 CLI · {}", run.target),
             ));
         }
-        for event in &run.activity {
+        for event in visible_run_activity(run, streaming) {
             let kind = activity_kind(event.kind, &event.text);
             let running = event.running == Some(true) && run.status == BotRunStatus::Running;
             let glyph = if running {

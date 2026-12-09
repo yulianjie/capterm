@@ -110,6 +110,7 @@ pub(super) async fn run_plan(
     response_path: Option<&Path>,
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<ProcessOutput> {
     let directory = environment
         .remote_workspace
@@ -125,13 +126,14 @@ pub(super) async fn run_plan(
         response_path,
     )
     .await?;
-    let (exit, output) = capture(
+    let (exit, output) = capture_stream(
         connection,
         &bootstrap,
         script.as_bytes(),
         cancel,
         deadline,
         MAX_STDOUT_BYTES,
+        on_stdout,
     )
     .await?;
     check_exit(exit, output)
@@ -279,6 +281,27 @@ async fn capture(
     deadline: Duration,
     stdout_limit: usize,
 ) -> Result<(TaskExit, ProcessOutput)> {
+    capture_stream(
+        connection,
+        script,
+        input,
+        cancel,
+        deadline,
+        stdout_limit,
+        &mut |_| {},
+    )
+    .await
+}
+
+async fn capture_stream(
+    connection: &Connection,
+    script: &str,
+    input: &[u8],
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: Duration,
+    stdout_limit: usize,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<(TaskExit, ProcessOutput)> {
     let (stop, stopped) = oneshot::channel();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -287,6 +310,7 @@ async fn capture(
         let run = connection.run_agent_task(script, input, stopped, |output| {
             match output {
                 TaskOutput::Stdout(chunk) if stdout.len() + chunk.len() <= stdout_limit => {
+                    on_stdout(&chunk);
                     stdout.extend_from_slice(&chunk)
                 }
                 TaskOutput::Stdout(_) => overflow = true,

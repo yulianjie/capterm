@@ -288,6 +288,18 @@ pub(super) async fn capture(
     deadline: Duration,
     limit: usize,
 ) -> Result<(TaskExit, Vec<u8>, Vec<u8>)> {
+    capture_stream(distro, script, input, cancel, deadline, limit, &mut |_| {}).await
+}
+
+pub(super) async fn capture_stream(
+    distro: &str,
+    script: &str,
+    input: &[u8],
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: Duration,
+    limit: usize,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<(TaskExit, Vec<u8>, Vec<u8>)> {
     let (kill, signal) = oneshot::channel();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -295,7 +307,12 @@ pub(super) async fn capture(
     let exit = {
         let task = run(distro, script, input, signal, |part| {
             let (buffer, bytes) = match part {
-                TaskOutput::Stdout(b) => (&mut stdout, b),
+                TaskOutput::Stdout(b) => {
+                    if stdout.len() + b.len() <= limit {
+                        on_stdout(&b);
+                    }
+                    (&mut stdout, b)
+                }
                 TaskOutput::Stderr(b) => (&mut stderr, b),
             };
             if buffer.len() + bytes.len() <= limit {

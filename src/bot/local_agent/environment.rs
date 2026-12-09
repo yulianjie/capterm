@@ -172,6 +172,27 @@ pub(super) async fn run_wsl_plan(
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
 ) -> Result<ProcessOutput> {
+    run_wsl_plan_stream(
+        guest,
+        command,
+        input,
+        working_dir,
+        cancel,
+        deadline,
+        &mut |_| {},
+    )
+    .await
+}
+
+pub(super) async fn run_wsl_plan_stream(
+    guest: &wsl::Scratch,
+    command: &Command,
+    input: &[u8],
+    working_dir: &str,
+    cancel: &mut oneshot::Receiver<()>,
+    deadline: Duration,
+    on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<ProcessOutput> {
     let mapped = |s: &std::ffi::OsStr| -> Result<String> {
         let p = Path::new(s);
         if p.starts_with(&guest.host) {
@@ -212,13 +233,14 @@ pub(super) async fn run_wsl_plan(
     let script = guest.host.join("launch.sh");
     fs::write(&script, lines.join("\n")).await?;
     let launch = format!("exec /bin/sh {}", shell_quote(&guest.guest_path(&script)?));
-    let (exit, stdout, stderr) = wsl::capture(
+    let (exit, stdout, stderr) = wsl::capture_stream(
         &guest.distro,
         &launch,
         input,
         cancel,
         deadline,
         MAX_STDOUT_BYTES,
+        on_stdout,
     )
     .await?;
     match exit {

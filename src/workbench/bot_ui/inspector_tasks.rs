@@ -647,7 +647,9 @@ impl Workbench {
                             .child(
                                 panel_mono(format!("#{}", task.seq), 11.5, p.dim).flex_shrink_0(),
                             )
-                            .child(panel_text(title, 12.5, p.ink).min_w_0().truncate()),
+                            .child(copyable_text("bot-task-row-title", "复制任务标题", title, |title| {
+                                panel_text(title, 12.5, p.ink).min_w_0().truncate()
+                            })),
                     )
                     .child(
                         row()
@@ -661,7 +663,7 @@ impl Workbench {
                                         .gap(px(5.))
                                         .flex_shrink_0()
                                         .child(self.panel_task_avatar(task, 16., p))
-                                        .child(panel_text(label.clone(), 11.5, p.muted))
+                                        .child(copyable_text("bot-task-row-owner", "复制助手名称", label.clone(), |name| panel_text(name, 11.5, p.muted)))
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             let _ = weak.update(cx, |view, cx| {
@@ -677,7 +679,7 @@ impl Workbench {
                                 )
                             })
                             .when(direct, |el| {
-                                el.child(panel_text(label, 11.5, p.muted).min_w_0().truncate())
+                                el.child(copyable_text("bot-task-row-room", "复制会话名称", label, |title| panel_text(title, 11.5, p.muted).min_w_0().truncate()))
                             })
                             .when(!detail.is_empty(), |el| {
                                 el.child(panel_subtle("·", p)).child(

@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions, TryLockError},
-    io::ErrorKind,
-    path::Path,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -27,6 +27,7 @@ pub(crate) use output::{AgentOutput, BotOutputParser};
 
 const STATE_FILE: &str = "bots.json";
 const LOCK_FILE: &str = "bots.lock";
+const WRITE_LOCK_FILE: &str = "bots-write.lock";
 const DEFAULT_TITLE: &str = "新会话";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -610,6 +611,10 @@ pub(crate) struct BotStore {
     pub(crate) bots: Vec<BotDefinition>,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    runtime_owners: HashMap<String, String>,
+    #[serde(skip)]
+    persistence: Option<StorePersistence>,
 }
 
 impl Default for BotStore {
@@ -622,8 +627,154 @@ impl Default for BotStore {
             bots: Vec::new(),
             conversations: Vec::new(),
             quick_hosts: Vec::new(),
+            runtime_owners: HashMap::new(),
+            persistence: None,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct StorePersistence {
+    directory: PathBuf,
+    baseline: Arc<serde_json::Value>,
+    owner: String,
+    _owner_lease: Arc<OwnerLease>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+#[derive(Debug)]
+struct OwnerLease {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for OwnerLease {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+// A change may be committed only if every concurrently changed value can be
+// reconciled against the snapshot from which this window started editing.
+fn merge_store_value(
+    base: Option<&serde_json::Value>,
+    local: Option<&serde_json::Value>,
+    remote: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>> {
+    if local == base {
+        return Ok(remote.cloned());
+    }
+    if remote == base || local == remote {
+        return Ok(local.cloned());
+    }
+    if let (
+        Some(serde_json::Value::Object(b)),
+        Some(serde_json::Value::Object(l)),
+        Some(serde_json::Value::Object(r)),
+    ) = (base, local, remote)
+    {
+        let mut result = serde_json::Map::new();
+        let mut keys = std::collections::BTreeSet::new();
+        keys.extend(b.keys());
+        keys.extend(l.keys());
+        keys.extend(r.keys());
+        for key in keys {
+            if let Some(value) = merge_store_value(b.get(key), l.get(key), r.get(key))? {
+                result.insert(key.clone(), value);
+            }
+        }
+        return Ok(Some(serde_json::Value::Object(result)));
+    }
+    if let (
+        Some(serde_json::Value::Array(b)),
+        Some(serde_json::Value::Array(l)),
+        Some(serde_json::Value::Array(r)),
+    ) = (base, local, remote)
+    {
+        fn id(value: &serde_json::Value) -> Option<&str> {
+            value.get("id")?.as_str()
+        }
+        if b.iter().chain(l).chain(r).all(|item| id(item).is_some()) {
+            fn index(items: &[serde_json::Value]) -> HashMap<&str, &serde_json::Value> {
+                items.iter().map(|item| (id(item).unwrap(), item)).collect()
+            }
+            let (bi, li, ri) = (index(b), index(l), index(r));
+            let mut seen = std::collections::HashSet::new();
+            let mut result = Vec::new();
+            for item in r.iter().chain(l).chain(b) {
+                let key = id(item).unwrap();
+                if seen.insert(key) {
+                    if let Some(value) = merge_store_value(
+                        bi.get(key).copied(),
+                        li.get(key).copied(),
+                        ri.get(key).copied(),
+                    )? {
+                        result.push(value);
+                    }
+                }
+            }
+            return Ok(Some(serde_json::Value::Array(result)));
+        }
+    }
+    anyhow::bail!("Bot 工作台已在另一个窗口更改了相同内容，请刷新后重试。")
+}
+
+fn store_stamp(directory: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = fs::metadata(directory.join(STATE_FILE)).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+fn owner_path(directory: &Path, owner: &str) -> PathBuf {
+    directory.join("bot-owners").join(format!("{owner}.lock"))
+}
+
+fn owner_alive(directory: &Path, owner: &str) -> Result<bool> {
+    // Owner IDs are generated UUIDs; reject malformed values from the state file.
+    if Uuid::parse_str(owner).is_err() {
+        return Ok(false);
+    }
+    let path = owner_path(directory, owner);
+    let lease = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match lease.try_lock() {
+        Ok(()) => {
+            drop(lease);
+            let _ = fs::remove_file(path);
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn store_write_lock(directory: &Path) -> Result<File> {
+    let path = directory.join(WRITE_LOCK_FILE);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    lock.lock()
+        .with_context(|| format!("锁定 {}", path.display()))?;
+    Ok(lock)
+}
+
+fn write_store(directory: &Path, value: &serde_json::Value) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(directory.join(STATE_FILE))?;
+    Ok(())
 }
 
 fn is_default_project(id: &str) -> bool {
@@ -821,7 +972,7 @@ impl BotStore {
             .count())
     }
 
-    /// Keep the returned file open while this store is in use.
+    /// The shared lease also excludes older versions, which use an exclusive lease.
     pub(crate) fn open() -> Result<(Self, File)> {
         let settings = config::settings_path()?;
         Self::open_in(settings.parent().context("查找 CapTerm 配置目录")?)
@@ -829,6 +980,7 @@ impl BotStore {
 
     fn open_in(directory: &Path) -> Result<(Self, File)> {
         fs::create_dir_all(directory).with_context(|| format!("创建 {}", directory.display()))?;
+        let _write_lock = store_write_lock(directory)?;
         let path = directory.join(LOCK_FILE);
         let lease = OpenOptions::new()
             .read(true)
@@ -837,22 +989,57 @@ impl BotStore {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("打开 {}", path.display()))?;
-        match lease.try_lock() {
+        let recover = match lease.try_lock() {
+            Ok(()) => {
+                lease.unlock()?;
+                true
+            }
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("锁定 {}", path.display()));
+            }
+        };
+        // Shared locking fails fast against older versions, so the UI never blocks
+        // indefinitely while an older process holds its exclusive lease.
+        match lease.try_lock_shared() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return Err(anyhow!(
-                    "另一个 CapTerm 窗口正在使用机器人工作台。关闭该窗口后，切换到终端模式再进入机器人模式重试。"
-                ));
+                anyhow::bail!("旧版本 CapTerm 正在使用 Bot 工作台，请先关闭该版本。")
             }
             Err(TryLockError::Error(error)) => {
                 return Err(error).with_context(|| format!("锁定 {}", path.display()));
             }
         }
-
-        Ok((Self::load_from(&directory.join(STATE_FILE))?, lease))
+        let owner = Uuid::new_v4().to_string();
+        fs::create_dir_all(directory.join("bot-owners"))?;
+        let owner_file_path = owner_path(directory, &owner);
+        let owner_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&owner_file_path)?;
+        owner_file.lock()?;
+        let owner_lease = OwnerLease {
+            file: Some(owner_file),
+            path: owner_file_path,
+        };
+        let mut store = Self::load_from(&directory.join(STATE_FILE), false)?;
+        let changed = store.recover_dead_owners(directory, recover)?;
+        if changed {
+            write_store(directory, &serde_json::to_value(&store)?)?;
+        }
+        let baseline = Arc::new(serde_json::to_value(&store)?);
+        store.persistence = Some(StorePersistence {
+            directory: directory.to_owned(),
+            baseline,
+            owner,
+            _owner_lease: Arc::new(owner_lease),
+            stamp: store_stamp(directory),
+        });
+        Ok((store, lease))
     }
 
-    fn load_from(path: &Path) -> Result<Self> {
+    fn load_from(path: &Path, recover: bool) -> Result<Self> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
@@ -866,7 +1053,6 @@ impl BotStore {
             store.active_project_id = default_project_id();
         }
         let legacy_members: Vec<_> = store.bots.iter().map(|bot| bot.id.clone()).collect();
-        let interrupted_detail = "CapTerm 已重新启动，远端任务状态未知。";
         for room in &mut store.conversations {
             if room.legacy_members_missing {
                 room.members = legacy_members.clone();
@@ -905,31 +1091,194 @@ impl BotStore {
                 {
                     run.prompt = Arc::clone(request);
                 }
-                if run.status.is_running() {
-                    run.status = BotRunStatus::Interrupted;
-                    run.detail = Some(interrupted_detail.to_owned());
-                }
             }
-            for turn in room
-                .turns
-                .iter_mut()
-                .filter(|turn| turn.status.is_running())
-            {
-                let turn = Arc::make_mut(turn);
-                turn.status = BotRunStatus::Interrupted;
-                turn.detail = interrupted_detail.to_owned();
-            }
-            for task in room.tasks.iter_mut().filter(|task| task.status.is_active()) {
-                let task = Arc::make_mut(task);
-                task.status = board::TaskStatus::Interrupted;
-                task.detail = Some(interrupted_detail.to_owned());
-            }
+        }
+        if recover {
+            store.recover_interrupted();
         }
         Ok(store)
     }
 
-    pub(crate) fn save(&self) -> Result<()> {
-        config::save_json(STATE_FILE, self).context("保存机器人工作台")
+    fn recover_interrupted_room(room: &mut BotConversation) -> bool {
+        let detail = "CapTerm 已重新启动，远端任务状态未知。";
+        let mut changed = false;
+        for run in &mut room.runs {
+            let run = Arc::make_mut(run);
+            if run.status.is_running() {
+                run.status = BotRunStatus::Interrupted;
+                run.detail = Some(detail.to_owned());
+                changed = true;
+            }
+        }
+        for turn in room
+            .turns
+            .iter_mut()
+            .filter(|turn| turn.status.is_running())
+        {
+            let turn = Arc::make_mut(turn);
+            turn.status = BotRunStatus::Interrupted;
+            turn.detail = detail.to_owned();
+            changed = true;
+        }
+        for task in room.tasks.iter_mut().filter(|task| task.status.is_active()) {
+            let task = Arc::make_mut(task);
+            task.status = board::TaskStatus::Interrupted;
+            task.detail = Some(detail.to_owned());
+            changed = true;
+        }
+        changed
+    }
+
+    fn recover_interrupted(&mut self) {
+        for room in &mut self.conversations {
+            Self::recover_interrupted_room(room);
+        }
+    }
+
+    fn recover_dead_owners(&mut self, directory: &Path, recover_legacy: bool) -> Result<bool> {
+        let mut changed = false;
+        for room in &mut self.conversations {
+            let dead = match self.runtime_owners.get(&room.id) {
+                Some(owner) => !owner_alive(directory, owner)?,
+                None => recover_legacy,
+            };
+            if dead {
+                changed |= Self::recover_interrupted_room(room);
+                changed |= self.runtime_owners.remove(&room.id).is_some();
+            }
+        }
+        Ok(changed)
+    }
+
+    fn room_is_running(room: &BotConversation) -> bool {
+        room.turns.iter().any(|turn| turn.status.is_running())
+            || room.runs.iter().any(|run| run.status.is_running())
+    }
+
+    pub(crate) fn refresh_if_changed(&mut self) -> Result<bool> {
+        let persistence = self.persistence.clone().context("Bot 工作台尚未打开")?;
+        // Even without file changes, an owning process may have exited.
+        let _lock = store_write_lock(&persistence.directory)?;
+        let stamp = store_stamp(&persistence.directory);
+        if stamp == persistence.stamp {
+            let mut dead = false;
+            for owner in self.runtime_owners.values() {
+                if !owner_alive(&persistence.directory, owner)? {
+                    dead = true;
+                    break;
+                }
+            }
+            if !dead {
+                return Ok(false);
+            }
+        }
+        let mut remote = Self::load_from(&persistence.directory.join(STATE_FILE), false)?;
+        let recovered = remote.recover_dead_owners(&persistence.directory, false)?;
+        if recovered {
+            write_store(&persistence.directory, &serde_json::to_value(&remote)?)?;
+        }
+        if !recovered && stamp == persistence.stamp {
+            return Ok(false);
+        }
+        let baseline = Arc::new(serde_json::to_value(&remote)?);
+        let selected = self.active_project_id.clone();
+        if is_default_project(&selected) || remote.project(&selected).is_some() {
+            remote.active_project_id = selected;
+        }
+        remote.persistence = Some(StorePersistence {
+            baseline,
+            stamp: store_stamp(&persistence.directory),
+            ..persistence
+        });
+        *self = remote;
+        Ok(true)
+    }
+
+    pub(crate) fn save(&mut self) -> Result<()> {
+        self.transaction(|_| Ok(()))
+    }
+
+    pub(crate) fn transaction<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let persistence = self.persistence.clone().context("Bot 工作台尚未打开")?;
+        let _lock = store_write_lock(&persistence.directory)?;
+        let mut remote = Self::load_from(&persistence.directory.join(STATE_FILE), false)?;
+        remote.recover_dead_owners(&persistence.directory, false)?;
+        let mut remote = serde_json::to_value(remote)?;
+        let mut local = serde_json::to_value(&*self)?;
+        let mut baseline = (*persistence.baseline).clone();
+        // The current project is a window preference. Unrelated edits must not
+        // change another window's choice or write our stale choice to disk.
+        let disk_project = remote
+            .as_object_mut()
+            .and_then(|map| map.remove("active_project_id"));
+        local.as_object_mut().unwrap().remove("active_project_id");
+        baseline
+            .as_object_mut()
+            .unwrap()
+            .remove("active_project_id");
+        let merged = merge_store_value(Some(&baseline), Some(&local), Some(&remote))?
+            .context("Bot 工作台数据已被删除")?;
+        let mut next: Self = serde_json::from_value(merged)?;
+        if is_default_project(&self.active_project_id)
+            || next.project(&self.active_project_id).is_some()
+        {
+            next.active_project_id.clone_from(&self.active_project_id);
+        }
+        let selected = next.active_project_id.clone();
+        // Parser activity identifiers are intentionally not persisted, but must
+        // survive a checkpoint while this window is still receiving output.
+        for room in &mut next.conversations {
+            if self.runtime_owners.get(&room.id) != Some(&persistence.owner) {
+                continue;
+            }
+            if let Some(previous) = self.conversations.iter().find(|old| old.id == room.id) {
+                for run in &mut room.runs {
+                    let run = Arc::make_mut(run);
+                    if let Some(old) = previous.runs.iter().find(|old| old.id == run.id) {
+                        for (event, old_event) in run.activity.iter_mut().zip(&old.activity) {
+                            if old_event.source_id.is_some()
+                                && serde_json::to_value(&*event)?
+                                    == serde_json::to_value(old_event)?
+                            {
+                                event.source_id.clone_from(&old_event.source_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let result = change(&mut next)?;
+        for room in &next.conversations {
+            if Self::room_is_running(room) {
+                next.runtime_owners
+                    .entry(room.id.clone())
+                    .or_insert_with(|| persistence.owner.clone());
+            } else {
+                next.runtime_owners.remove(&room.id);
+            }
+        }
+        next.runtime_owners
+            .retain(|id, _| next.conversations.iter().any(|room| &room.id == id));
+        let mut saved = serde_json::to_value(&next)?;
+        if next.active_project_id == selected {
+            let map = saved.as_object_mut().unwrap();
+            if let Some(project) = disk_project {
+                map.insert("active_project_id".into(), project);
+            } else {
+                map.remove("active_project_id");
+            }
+        }
+        write_store(&persistence.directory, &saved).context("保存机器人工作台")?;
+        next.persistence = Some(StorePersistence {
+            stamp: store_stamp(&persistence.directory),
+            baseline: Arc::new(saved),
+            ..persistence
+        });
+        *self = next;
+        Ok(result)
     }
 
     pub(crate) fn save_definition(&mut self, mut bot: BotDefinition) -> Result<String> {

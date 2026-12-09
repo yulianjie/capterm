@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -901,6 +901,7 @@ dependencies = [
  "image",
  "keyring-core",
  "libc",
+ "markdown",
  "portable-pty",
  "regex",
  "russh",

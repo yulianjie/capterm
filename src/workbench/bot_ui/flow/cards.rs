@@ -31,7 +31,12 @@ impl Workbench {
             .unwrap_or(turn.started_at);
         col()
             .gap(px(4.))
-            .child(flow_message_header("主助手", start, p))
+            .child(flow_message_header(
+                &format!("plan-{}", turn.id),
+                "主助手",
+                start,
+                p,
+            ))
             .children(plan.map(|event| {
                 self.bot_markdown(format!("plan-{}-narrative", turn.id), &event.message, p, cx)
             }))
@@ -94,7 +99,12 @@ impl Workbench {
                                     .when(width >= 640., |owner| owner.w(px(100.)))
                                     .child(self.flow_task_avatar(task, 20., p))
                                     .when(width >= 640., |owner| {
-                                        owner.child(muted(task.bot_name.clone(), p).truncate())
+                                        owner.child(copyable_text(
+                                            format!("plan-task-{}-owner", task.id),
+                                            "复制助手名称",
+                                            task.bot_name.clone(),
+                                            |name| muted(name, p).truncate(),
+                                        ))
                                     }),
                             )
                             .child(
@@ -102,12 +112,14 @@ impl Workbench {
                                     .gap(px(6.))
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(ui_text(12.5))
-                                            .truncate()
-                                            .child(task.title.clone()),
-                                    )
+                                    .child(copyable_text(
+                                        "bot-plan-task-title",
+                                        "复制任务标题",
+                                        task.title.clone(),
+                                        |title| {
+                                            div().text_size(ui_text(12.5)).truncate().child(title)
+                                        },
+                                    ))
                                     .when_some(blocked, |title, note| {
                                         title.child(muted(note, p).min_w_0().truncate())
                                     }),
@@ -184,10 +196,20 @@ impl Workbench {
                                     || self.coordinator_avatar(18., p),
                                     |id| self.saved_assistant_avatar(id, from, 18., p),
                                 ))
-                                .child(muted(from.to_owned(), p).truncate())
+                                .child(copyable_text(
+                                    format!("handoff-{}-from", task.id),
+                                    "复制助手名称",
+                                    from.to_owned(),
+                                    |name| muted(name, p).truncate(),
+                                ))
                                 .child(icon(IconName::ArrowRight, 11., p.muted))
                                 .child(self.flow_task_avatar(task, 18., p))
-                                .child(muted(task.bot_name.clone(), p).truncate()),
+                                .child(copyable_text(
+                                    format!("handoff-{}-to", task.id),
+                                    "复制助手名称",
+                                    task.bot_name.clone(),
+                                    |name| muted(name, p).truncate(),
+                                )),
                         )
                     })
                     .child(self.flow_task_chip(room, task, "handoff-task", p, cx))
@@ -203,7 +225,12 @@ impl Workbench {
                         .gap(px(6.))
                         .border_t_1()
                         .border_color(p.line)
-                        .child(flow_handoff_field("请求", task.request.as_ref(), p))
+                        .child(flow_handoff_field(
+                            &task.id,
+                            "请求",
+                            task.request.as_ref(),
+                            p,
+                        ))
                         .children(if width >= 900. {
                             let items = fields.collect::<Vec<_>>();
                             items
@@ -213,14 +240,14 @@ impl Workbench {
                                         .items_start()
                                         .gap(px(12.))
                                         .children(pair.iter().map(|(name, value)| {
-                                            flow_handoff_field(name, value, p)
+                                            flow_handoff_field(&task.id, name, value, p)
                                         }))
                                         .when(pair.len() == 1, |row| row.child(div().flex_1()))
                                 })
                                 .collect::<Vec<_>>()
                         } else {
                             fields
-                                .map(|(name, value)| flow_handoff_field(name, value, p))
+                                .map(|(name, value)| flow_handoff_field(&task.id, name, value, p))
                                 .collect()
                         }),
                 )
@@ -246,14 +273,18 @@ impl Workbench {
             .get(&task.id)
             .copied()
             .unwrap_or(!live);
-        let entries = run.map_or(&[][..], |run| run.activity.as_slice());
-        let last = entries.last();
+        let streaming = self.settings.bot_stream_replies;
+        let entries = run
+            .into_iter()
+            .flat_map(|run| visible_run_activity(run, streaming));
+        let entry_count = entries.clone().count();
+        let last = entries.clone().next_back();
         let commands = entries
-            .iter()
+            .clone()
             .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
             .count();
         let files = entries
-            .iter()
+            .clone()
             .filter(|event| flow_activity_kind(event) == ActivityKind::File)
             .map(|event| event.text.as_str())
             .collect::<std::collections::HashSet<_>>()
@@ -286,8 +317,8 @@ impl Workbench {
             if files > 0 {
                 summary.push(format!("修改 {files} 个文件"));
             }
-            if commands == 0 && files == 0 && !entries.is_empty() {
-                summary.push(format!("{} 条动态", entries.len()));
+            if commands == 0 && files == 0 && entry_count > 0 {
+                summary.push(format!("{entry_count} 条动态"));
             }
             return flow_card(p)
                 .when(self.bot_panel_task_selected(&task.id), |card| {
@@ -309,7 +340,13 @@ impl Workbench {
                         .child(flow_chevron(show_all, p)),
                 )
                 .when(show_all, |card| {
-                    card.child(flow_activity_lines(entries.iter().collect(), true, p, cx))
+                    card.child(flow_activity_lines(
+                        &card_id,
+                        entries.collect(),
+                        true,
+                        p,
+                        cx,
+                    ))
                 });
         }
         let (now, command) = if waiting {
@@ -397,8 +434,9 @@ impl Workbench {
                     })
                     .child(muted(elapsed, p).flex_shrink_0()),
             )
-            .when(!entries.is_empty(), |card| {
+            .when(last.is_some(), |card| {
                 card.child(flow_activity_lines(
+                    &card_id,
                     flow_work_entries(run, entries, show_all),
                     show_all,
                     p,
@@ -412,7 +450,7 @@ impl Workbench {
                     .px(px(8.))
                     .pt(px(4.))
                     .pb(px(6.))
-                    .when(entries.len() > 3, |footer| {
+                    .when(entry_count > 3, |footer| {
                         footer.child(
                             Button::new(format!("{card_id}-toggle"))
                                 .ghost()
@@ -424,7 +462,7 @@ impl Workbench {
                                 .label(if show_all {
                                     "只看最近 3 条".to_owned()
                                 } else {
-                                    format!("展开全部动态（{} 条）", entries.len())
+                                    format!("展开全部动态（{entry_count} 条）")
                                 })
                                 .on_click(toggle_all),
                         )
@@ -512,7 +550,9 @@ impl Workbench {
         let system = question.system;
         let archived = room.archived;
         let id = format!("ask-{}", task.id);
-        let recent = run.and_then(|run| run.activity.last());
+        let recent = run.and_then(|run| {
+            visible_run_activity(run, self.settings.bot_stream_replies).next_back()
+        });
         let context = question
             .context
             .as_deref()
@@ -607,12 +647,17 @@ impl Workbench {
                             .map(|at| muted(format!("等待 {}", flow_long_elapsed(at, None)), p)),
                     ),
             )
-            .child(
-                message_text(question.question.clone(), p.ink)
-                    .px(px(12.))
-                    .text_size(ui_text(13.5))
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
+            .child(copyable_text(
+                format!("{id}-question"),
+                "复制问题",
+                question.question.clone(),
+                |text| {
+                    message_text(text, p.ink)
+                        .px(px(12.))
+                        .text_size(ui_text(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                },
+            ))
             .when_some(context, |card, text| {
                 card.child(div().mx(px(12.)).mt(px(4.)).child(self.bot_markdown(
                     format!("{id}-context"),
@@ -931,7 +976,7 @@ fn split_question_context(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn flow_handoff_field(name: &'static str, value: &str, p: Palette) -> Div {
+fn flow_handoff_field(task: &str, name: &'static str, value: &str, p: Palette) -> Div {
     row()
         .items_start()
         .flex_1()
@@ -943,25 +988,30 @@ fn flow_handoff_field(name: &'static str, value: &str, p: Palette) -> Div {
                 .w(px(44.))
                 .flex_shrink_0(),
         )
-        .child(
-            message_text(value.to_owned(), p.ink)
-                .flex_1()
-                .text_size(ui_text(12.5))
-                .line_height(ui_text(19.)),
-        )
+        .child(copyable_text(
+            format!("handoff-{task}-{name}"),
+            "复制文本",
+            value.to_owned(),
+            |text| {
+                message_text(text, p.ink)
+                    .flex_1()
+                    .text_size(ui_text(12.5))
+                    .line_height(ui_text(19.))
+            },
+        ))
 }
 
 fn flow_work_entries<'a>(
     run: Option<&'a BotRun>,
-    entries: &'a [BotActivity],
+    entries: impl DoubleEndedIterator<Item = &'a BotActivity> + Clone,
     timeline: bool,
 ) -> Vec<&'a BotActivity> {
     if timeline {
-        return entries.iter().collect();
+        return entries.collect();
     }
     if let Some(active) = run.and_then(flow_running_command) {
         let mut preview = entries
-            .iter()
+            .clone()
             .rev()
             .filter(|event| event.running != Some(true))
             .filter(|event| {
@@ -973,11 +1023,7 @@ fn flow_work_entries<'a>(
             })
             .take(2)
             .collect::<Vec<_>>();
-        for event in entries
-            .iter()
-            .rev()
-            .filter(|event| event.running != Some(true))
-        {
+        for event in entries.rev().filter(|event| event.running != Some(true)) {
             if preview.len() == 2 {
                 break;
             }
@@ -989,10 +1035,13 @@ fn flow_work_entries<'a>(
         preview.push(active);
         return preview;
     }
-    entries[entries.len().saturating_sub(3)..].iter().collect()
+    let mut preview: Vec<_> = entries.rev().take(3).collect();
+    preview.reverse();
+    preview
 }
 
 pub(super) fn flow_activity_lines(
+    id: &str,
     entries: Vec<&BotActivity>,
     timeline: bool,
     p: Palette,
@@ -1003,7 +1052,7 @@ pub(super) fn flow_activity_lines(
         .border_color(p.line)
         .bg(p.base.opacity(0.5))
         .py(px(3.))
-        .children(entries.into_iter().map(|event| {
+        .children(entries.into_iter().enumerate().map(|(index, event)| {
             let kind = flow_activity_kind(event);
             let running = event.running == Some(true);
             let icon_name = if running {
@@ -1032,11 +1081,6 @@ pub(super) fn flow_activity_lines(
                 })
                 .or_else(|| running.then(|| flow_elapsed(event.at, None)));
             let text = flow_activity_text(event);
-            let text = if timeline {
-                text
-            } else {
-                text.lines().next().unwrap_or_default()
-            };
             row()
                 .px(px(10.))
                 .gap(px(8.))
@@ -1054,18 +1098,32 @@ pub(super) fn flow_activity_lines(
                     13.,
                     if running { p.accent } else { p.muted },
                 ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_size(ui_text(12.))
-                        .text_color(if running { p.ink } else { p.muted })
-                        .when(kind == ActivityKind::Command, |text| {
-                            text.font_family(Theme::global(cx).mono_font_family.clone())
-                        })
-                        .when(!timeline, |text| text.truncate())
-                        .child(text.to_owned()),
-                )
+                .child(copyable_text(
+                    format!("{id}-entry-{index}"),
+                    if kind == ActivityKind::Command {
+                        "复制命令"
+                    } else {
+                        "复制文本"
+                    },
+                    text.to_owned(),
+                    |text| {
+                        let shown = if timeline {
+                            text
+                        } else {
+                            text.lines().next().unwrap_or_default().to_owned().into()
+                        };
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(ui_text(12.))
+                            .text_color(if running { p.ink } else { p.muted })
+                            .when(kind == ActivityKind::Command, |text| {
+                                text.font_family(Theme::global(cx).mono_font_family.clone())
+                            })
+                            .when(!timeline, |text| text.truncate())
+                            .child(shown)
+                    },
+                ))
                 .children(duration.map(|time| muted(time, p).flex_shrink_0()))
         }))
 }

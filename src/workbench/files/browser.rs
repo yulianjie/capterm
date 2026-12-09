@@ -1081,7 +1081,7 @@ impl Workbench {
         let view = cx.weak_entity();
         let entry = entry.clone();
         // The loaded directory matches the visible rows even while the address is being edited.
-        let relative_path = if entry.is_dir && !local {
+        let relative_path = if !local {
             relative_sftp_path(&files.directory, &entry.path).map(str::to_owned)
         } else {
             None
@@ -2059,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_folder_paths_relative_to_the_loaded_sftp_directory() {
+    fn copies_entry_paths_relative_to_the_loaded_sftp_directory() {
         assert_eq!(
             relative_sftp_path("/srv/api", "/srv/api/logs"),
             Some("logs")
@@ -2067,6 +2067,14 @@ mod tests {
         assert_eq!(
             relative_sftp_path("/srv/api///", "/srv/api/logs/历史 归档 "),
             Some("logs/历史 归档 ")
+        );
+        assert_eq!(
+            relative_sftp_path("/srv/api", "/srv/api/config.toml"),
+            Some("config.toml")
+        );
+        assert_eq!(
+            relative_sftp_path("/srv/api", "/srv/api/logs/历史 归档.txt"),
+            Some("logs/历史 归档.txt")
         );
         assert_eq!(
             relative_sftp_path("/", "/站点/历史 归档"),

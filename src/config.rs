@@ -446,6 +446,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_mode: Option<StartupMode>,
     pub bot_layout: BotLayout,
+    pub bot_expand_replies_by_default: bool,
+    pub bot_stream_replies: bool,
     pub bot_completion_notifications: bool,
     pub profiles: Vec<ConnectionProfile>,
     pub config_path: String,
@@ -503,6 +505,8 @@ impl Default for Settings {
         Self {
             startup_mode: None,
             bot_layout: Default::default(),
+            bot_expand_replies_by_default: true,
+            bot_stream_replies: true,
             bot_completion_notifications: true,
             profiles: Vec::new(),
             config_path: "~/.ssh/config".into(),
@@ -1739,6 +1743,28 @@ mod tests {
             assert_eq!(restored.startup_mode, Some(mode));
             assert!(restored.light);
         }
+    }
+
+    #[test]
+    fn bot_replies_default_to_expanded_and_the_preference_round_trips() -> Result<()> {
+        let mut settings: Settings = serde_json::from_str("{}")?;
+        assert!(settings.bot_expand_replies_by_default);
+
+        settings.bot_expand_replies_by_default = false;
+        let restored: Settings = serde_json::from_value(serde_json::to_value(settings)?)?;
+        assert!(!restored.bot_expand_replies_by_default);
+        Ok(())
+    }
+
+    #[test]
+    fn bot_streaming_is_enabled_in_legacy_settings_and_can_be_disabled() -> Result<()> {
+        let mut settings: Settings = serde_json::from_str("{}")?;
+        assert!(settings.bot_stream_replies);
+
+        settings.bot_stream_replies = false;
+        let restored: Settings = serde_json::from_value(serde_json::to_value(settings)?)?;
+        assert!(!restored.bot_stream_replies);
+        Ok(())
     }
 
     #[test]

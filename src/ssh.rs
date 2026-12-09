@@ -2660,6 +2660,7 @@ mod tests {
             &[],
             "Earlier chat in this folder",
             false,
+            |_| {},
             cancellation,
         )
         .await?;

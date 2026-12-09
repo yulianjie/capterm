@@ -11,6 +11,10 @@ pub(super) fn render(id: impl Into<ElementId>, source: impl Into<SharedString>) 
     configure(TextView::markdown(id, source))
 }
 
+pub(super) fn render_bot(id: impl Into<ElementId>, source: &str) -> TextView {
+    render(id, bot_display_markdown(source))
+}
+
 /// Use an existing Markdown state when the caller owns focus and scroll state.
 pub(super) fn render_state(state: &Entity<TextViewState>) -> TextView {
     configure(TextView::new(state))
@@ -78,5 +82,77 @@ mod tests {
         ] {
             assert!(web_link(destination).is_none(), "{destination}");
         }
+    }
+}
+
+// Older transcripts joined separate CLI messages with one newline. Render
+// ordinary prose line breaks explicitly, while leaving Markdown code and
+// other structural syntax untouched. Stored text and copy-button output stay intact.
+fn bot_display_markdown(source: &str) -> String {
+    if !source.contains('\n') {
+        return source.to_owned();
+    }
+    fn collect(node: &::markdown::mdast::Node, source: &str, breaks: &mut Vec<usize>) {
+        if let ::markdown::mdast::Node::Text(text) = node {
+            if let Some(position) = &text.position {
+                let start = position.start.offset;
+                let end = position.end.offset;
+                if let Some(slice) = source.get(start..end) {
+                    for (offset, _) in slice.match_indices('\n') {
+                        let at = start + offset;
+                        breaks.push(if at > 0 && source.as_bytes()[at - 1] == b'\r' {
+                            at - 1
+                        } else {
+                            at
+                        });
+                    }
+                }
+            }
+        } else if let Some(children) = node.children() {
+            for child in children {
+                collect(child, source, breaks);
+            }
+        }
+    }
+
+    let Ok(root) = ::markdown::to_mdast(source, &::markdown::ParseOptions::gfm()) else {
+        return source.to_owned();
+    };
+    let mut breaks = Vec::new();
+    collect(&root, source, &mut breaks);
+    breaks.sort_unstable();
+    breaks.dedup();
+    let mut result = String::with_capacity(source.len() + breaks.len() * 2);
+    let mut start = 0;
+    for offset in breaks {
+        result.push_str(&source[start..offset]);
+        result.push_str("  ");
+        start = offset;
+    }
+    result.push_str(&source[start..]);
+    result
+}
+
+#[cfg(test)]
+mod display_line_break_tests {
+    use super::bot_display_markdown;
+
+    #[test]
+    fn preserves_prose_lines_without_altering_code_or_structures() {
+        let source =
+            "First line\nSecond **bold** line\n\n```text\ncode\nmore\n```\n\n- item\n- next\n";
+        assert_eq!(
+            bot_display_markdown(source),
+            "First line  \nSecond **bold** line\n\n```text\ncode\nmore\n```\n\n- item\n- next\n"
+        );
+    }
+
+    #[test]
+    fn preserves_list_and_quote_prefixes_and_existing_hard_breaks() {
+        let source = "> first\n> second\n\n- item\n  continuation\n- next\n\nline  \nbreak\n\n    indented\n    code";
+        assert_eq!(
+            bot_display_markdown(source),
+            "> first  \n> second\n\n- item  \n  continuation\n- next\n\nline  \nbreak\n\n    indented\n    code"
+        );
     }
 }

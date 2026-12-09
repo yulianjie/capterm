@@ -43,6 +43,7 @@ impl Workbench {
                         self.bot_store = store;
                         self.bot_store_lock = Some(lock);
                         self.bot_problem = None;
+                        self.start_bot_refresh(window, cx);
                     }
                     Err(error) => {
                         self.bot_problem = Some(format!("无法读取 Bot 工作台：{error:#}"))
@@ -59,6 +60,44 @@ impl Workbench {
         self.set_monitored_tab(self.active);
         self.release_idle_bot_store();
         cx.notify();
+    }
+
+    fn start_bot_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_refresh = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        if view.bot_store_lock.is_none() {
+                            return;
+                        }
+                        // Do not replace unsaved output or in-memory parser state.
+                        if view.bot_unsaved
+                            || !view.main_turns.is_empty()
+                            || !view.bot_runs.is_empty()
+                            || !view.bot_handoffs.is_empty()
+                            || view.generating_bot_profile()
+                        {
+                            return;
+                        }
+                        match view.bot_store.refresh_if_changed() {
+                            Ok(true) => {
+                                view.sync_bot_notices(window, cx);
+                                cx.notify();
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                view.bot_problem = Some(format!("无法刷新 Bot 工作台：{error:#}"));
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(super) fn refresh_wsl_distributions(
@@ -114,6 +153,7 @@ impl Workbench {
             self.bot_unsaved = false;
         }
         self.bot_checkpoint.take();
+        self.bot_refresh.take();
         self.cache_bot_counts();
         self.bot_store = BotStore::default();
         self.bot_summaries.clear();
@@ -263,8 +303,7 @@ impl Workbench {
                 .unwrap_or("请重新打开 Bot 模式。")
         );
         let mut next = self.bot_store.clone();
-        let result = change(&mut next)?;
-        next.save()?;
+        let result = next.transaction(change)?;
         self.bot_store = next;
         self.bot_unsaved = false;
         self.bot_problem = None;
