@@ -115,5 +115,12 @@ window.BOT_DATA = (function () {
     ] }
   };
 
-  return { bots, conversations, tasks, earlierTasks, doneTasks, work, now: '09:18:12' };
+  const buildCommands = [
+    { time: '09:15:25', k: 'cmd', text: 'git rev-parse --short HEAD', dur: '0.1 秒' },
+    { time: '09:15:26', k: 'cmd', text: 'docker version', dur: '0.3 秒' },
+    { time: '09:15:27', k: 'cmd', text: 'docker build -t registry.example.test/shop/api:0.2.2 .', dur: '1 分 12 秒' },
+    { time: '09:16:39', k: 'cmd', text: 'docker run --rm registry.example.test/shop/api:0.2.2 \\\n  pytest -q tests/orders tests/payments', dur: '11 秒' },
+    { time: '09:16:50', k: 'cmd', text: 'docker push registry.example.test/shop/api:0.2.2', dur: '21 秒' }
+  ];
+  return { bots, conversations, tasks, earlierTasks, doneTasks, work, buildCommands, now: '09:18:12' };
 })();

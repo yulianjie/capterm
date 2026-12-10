@@ -17,11 +17,11 @@ impl Workbench {
             run.status.is_running() && entries.iter().any(|event| event.running == Some(true));
         let commands = entries
             .iter()
-            .filter(|event| event.kind == ActivityKind::Command)
+            .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
             .count();
         let files = entries
             .iter()
-            .filter(|event| event.kind == ActivityKind::File)
+            .filter(|event| flow_activity_kind(event) == ActivityKind::File)
             .count();
         let tools = entries.len() - commands - files;
         let summary = [
@@ -41,19 +41,39 @@ impl Workbench {
         .map(|(count, label)| format!("{count} {label}"))
         .collect::<Vec<_>>()
         .join(" · ");
+        const PREVIEW_LIMIT: usize = 3;
+        let summary = if !open && commands > PREVIEW_LIMIT {
+            format!("最近 {PREVIEW_LIMIT} / {summary}")
+        } else {
+            summary
+        };
+        let visible = if open {
+            entries
+        } else {
+            entries
+                .into_iter()
+                .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
+                .skip(commands.saturating_sub(PREVIEW_LIMIT))
+                .collect()
+        };
         let toggle = key.clone();
-        col()
-            .min_w_0()
+        let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
+        let action = if open { "收起详情" } else { "展开详情" };
+        let header = Button::new(key.clone())
+            .ghost()
+            .w_full()
+            .h(px(28.))
+            .px(px(8.))
+            .cursor_pointer()
+            .accessibility_label(format!("{summary}，{action}"))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_flow_pref(&toggle, !open, cx);
+            }))
             .child(
                 row()
-                    .id(key.clone())
+                    .w_full()
+                    .min_w_0()
                     .gap(px(6.))
-                    .py(px(3.))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(p.ink))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.set_flow_pref(&toggle, !open, cx);
-                    }))
                     .child(icon(
                         if running {
                             IconName::LoaderCircle
@@ -63,11 +83,54 @@ impl Workbench {
                         13.,
                         if running { p.accent } else { p.dim },
                     ))
-                    .child(muted(summary, p))
-                    .child(flow_chevron(open, p)),
+                    .child(muted(summary, p).flex_1().min_w_0().truncate())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(ui_text(12.))
+                            .text_color(p.accent)
+                            .child(action),
+                    )
+                    .child(icon(
+                        if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        12.,
+                        p.accent,
+                    )),
+            );
+        col()
+            .min_w_0()
+            .child(
+                div()
+                    .id(format!("{key}-header"))
+                    .anchor_scroll(Some(anchor.clone()))
+                    .child(header),
             )
+            .when(!visible.is_empty(), |body| {
+                body.child(flow_activity_lines(&key, visible, open, p, cx))
+            })
             .when(open, |body| {
-                body.child(flow_activity_lines(&key, entries, true, p, cx))
+                body.child(
+                    row().child(
+                        flow_link(
+                            format!("{key}-collapse"),
+                            "收起详情",
+                            IconName::ChevronUp,
+                            p,
+                        )
+                        .h(px(28.))
+                        .px(px(8.))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                anchor.scroll_to(window, cx);
+                                view.set_flow_pref(&key, false, cx);
+                            },
+                        )),
+                    ),
+                )
             })
     }
 

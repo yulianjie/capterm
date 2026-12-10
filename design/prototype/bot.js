@@ -164,6 +164,7 @@
     proc: {},
     work: {},
     workDone: {},
+    buildCommandsOpen: P.get('commands') === 'open',
     handoff: true,
     members: { db: SCENE === 'done' },
     view: 'list',
@@ -513,6 +514,18 @@
   function wlines(lines, timeline) {
     return `<div class="wlines">${lines.map((l) => `<div class="wline ${l.st} ${l.k}${timeline ? ' tline' : ''}">${timeline ? `<span class="time">${l.time || ''}</span>` : ''}${ic(l.st === 'run' ? 'loader-circle' : KIND_ICON[l.k] || 'info', 'ic')}<span class="tx">${esc(l.text)}</span><span class="dur">${esc(l.dur || '')}</span></div>`).join('')}</div>`;
   }
+  function buildCommandGroup() {
+    const open = S.buildCommandsOpen, lines = D.buildCommands;
+    const count = !open && lines.length > 3 ? `最近 3 / ${lines.length} 条命令` : `${lines.length} 条命令`;
+    const visible = open ? lines : lines.slice(-3).map((line) => ({ ...line, text: line.text.split('\n')[0] }));
+    return `<section class="inline-commands">
+      <button class="command-head" data-act="build-commands" aria-expanded="${open}" aria-controls="build-command-lines">
+        ${ic('terminal', 'sm')}<span>${count}</span><span class="command-action">${open ? '收起详情' : '展开详情'} ${ic('chevron-right', 'xs')}</span>
+      </button>
+      <div id="build-command-lines">${wlines(visible, open)}</div>
+      ${open ? `<button class="command-foot" data-act="build-commands" aria-expanded="true" aria-controls="build-command-lines">${ic('chevron-right', 'xs')}收起详情</button>` : ''}
+    </section>`;
+  }
   function workCard(id) {
     const t = T(id), w = D.work[id] || {}, b = bots[t.owner];
     if (t.status === 'done' || t.status === 'cancelled') {
@@ -572,7 +585,7 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
     h += msg('m1', 'me', { to: toCoord(), time: '09:15:00', body: 'v0.2.2 发 staging：先跑数据库迁移 0042，镜像构建好以后部署并做冒烟测试；同时起草发布说明。' });
     h += msg('m2', 'coord', { time: '09:15:12', body: '拆成 5 项。#23 部署要等迁移和镜像都完成，#24 验证要等部署完成。', cards: planCard() });
     h += msg('m3', 'db', { chip: tchip(21), time: '09:15:20', cards: workCard(21) });
-    h += msg('m4', 'deploy', { chip: tchip(22), time: '09:15:25', body: '镜像已推送：<code>registry.example.test/shop/api:0.2.2</code>，容器内 128 项单测通过。', cards: workCard(22) });
+    h += msg('m4', 'deploy', { chip: tchip(22), time: '09:15:25', body: '镜像已推送：<code>registry.example.test/shop/api:0.2.2</code>，容器内 128 项单测通过。', cards: buildCommandGroup() });
     h += msg('m5', 'docs', { chip: tchip(25), time: '09:15:30', cards: workCard(25) });
     h += msg('m6', 'deploy', { chip: tchip(22), time: '09:17:13', cards: handoffCard() });
     h += msg('m7', 'verify', { chip: tchip(26), time: '09:17:31', cards: workCard(26) });
@@ -1436,6 +1449,13 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     turn: (a) => { const n = +a.dataset.turn, was = S.turns[n]; S.turns[n] = !was; renderThread({ anchor: anchorOf(a), after: was ? 'turn' + n : 'sep' + n }); },
     proc: (a) => { const n = +a.dataset.turn; S.proc[n] = !S.proc[n]; renderThread({ anchor: anchorOf(a) }); },
     'work-all': (a) => { const id = +a.dataset.task; S.work[id] = !S.work[id]; renderThread({ anchor: anchorOf(a) }); },
+    'build-commands': (a) => {
+      S.buildCommandsOpen = !S.buildCommandsOpen;
+      a.closest('.inline-commands').outerHTML = buildCommandGroup();
+      $('.command-head').focus({ preventScroll: true });
+      $('.command-head').scrollIntoView({ block: 'nearest' });
+      syncLatest();
+    },
     'work-done': (a) => { const id = +a.dataset.task; S.workDone[id] = !S.workDone[id]; renderThread({ anchor: anchorOf(a) }); },
     handoff: (a) => { S.handoff = !S.handoff; renderThread({ anchor: anchorOf(a) }); },
     answer: (a) => answer(a.dataset.v),
@@ -1859,6 +1879,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       if (m) sc.scrollTop = m.offsetTop - 12;
     }
     if (P.get('position') === 'history') sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 180);
+    if (P.has('commands')) $('#thread > [data-key="m4"]')?.scrollIntoView({ block: 'start' });
     syncLatest();
   }
   init();
