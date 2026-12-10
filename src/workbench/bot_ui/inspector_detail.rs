@@ -175,14 +175,12 @@ impl Workbench {
                     )
                     .child(self.bot_task_menu(room, task, p, cx)),
             )
-            .child(
-                col()
+            .child({
+                let metadata = col()
                     .id("bot-panel-task-meta")
-                    .mt(px(9.))
-                    .mb(px(10.))
                     .min_h_0()
-                    .max_h(relative(0.54))
                     .overflow_y_scroll()
+                    .track_scroll(&state.metadata_scroll)
                     .px(px(14.))
                     .pt(px(4.))
                     .pb(px(10.))
@@ -251,8 +249,16 @@ impl Workbench {
                     ))
                     .when_some(run_id.map(str::to_owned), |el, id| {
                         el.child(panel_metadata("会话", panel_session_id(id, p), 52., p))
-                    }),
-            )
+                    });
+                col()
+                    .relative()
+                    .mt(px(9.))
+                    .mb(px(10.))
+                    .min_h_0()
+                    .max_h(relative(0.54))
+                    .child(metadata)
+                    .child(Scrollbar::vertical(&state.metadata_scroll).mode(ScrollbarMode::Always))
+            })
             .child(detail_tabs(state, &TASK_DETAIL_TABS, p))
             .child(self.bot_task_detail_body(state, record, p))
             .child(self.bot_task_detail_footer(room, task, p, cx))
@@ -325,6 +331,7 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&state.scroll)
             .py(px(6.))
             .bg(p.base);
         let body = match tab {
@@ -458,7 +465,12 @@ impl Workbench {
                 p,
             )),
         };
-        col().flex_1().min_h_0().child(body)
+        col()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .child(Scrollbar::vertical(&state.scroll).mode(ScrollbarMode::Always))
     }
 
     fn bot_task_detail_footer(
@@ -656,6 +668,7 @@ fn panel_log(state: &Rc<InspectorState>, text: &str, p: Palette) -> Div {
         let state = state.clone();
         move |_: &ClickEvent, window: &mut Window, _: &mut App| {
             state.text_page.set(step_page(page, older, pages));
+            state.scroll.set_offset(point(px(0.), px(0.)));
             window.refresh();
         }
     };

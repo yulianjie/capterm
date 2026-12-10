@@ -173,12 +173,16 @@ impl DetailTab {
 struct InspectorState {
     text_page: Cell<usize>,
     tab: Cell<DetailTab>,
+    scroll: ScrollHandle,
+    metadata_scroll: ScrollHandle,
 }
 impl InspectorState {
     fn new(_focus_task: Option<&str>) -> Self {
         Self {
             text_page: Cell::new(0),
             tab: Cell::new(DetailTab::Calls),
+            scroll: ScrollHandle::new(),
+            metadata_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -279,6 +283,9 @@ fn detail_tabs(state: &Rc<InspectorState>, tabs: &[DetailTab], p: Palette) -> Di
                 p,
             )
             .on_click(move |_, window, _| {
+                if state.tab.get() != tab {
+                    state.scroll.set_offset(point(px(0.), px(0.)));
+                }
                 state.tab.set(tab);
                 state.text_page.set(0);
                 window.refresh();
@@ -286,14 +293,29 @@ fn detail_tabs(state: &Rc<InspectorState>, tabs: &[DetailTab], p: Palette) -> Di
         }))
 }
 
-fn detail_viewport(id: impl Into<ElementId>, max_height: Pixels, p: Palette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .max_h(max_height)
-        .overflow_y_scroll()
-        .bg(p.base)
-        .px(px(14.))
-        .py(px(7.))
+fn detail_viewport(
+    id: impl Into<ElementId>,
+    max_height: Pixels,
+    scroll: &ScrollHandle,
+    p: Palette,
+    content: impl IntoElement,
+) -> Div {
+    col()
+        .relative()
+        .min_h_0()
+        .child(
+            div()
+                .id(id)
+                .min_h_0()
+                .max_h(max_height)
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .bg(p.base)
+                .px(px(14.))
+                .py(px(7.))
+                .child(content),
+        )
+        .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
 }
 
 fn detail_content(
@@ -314,15 +336,17 @@ fn detail_content(
     col()
         .gap(px(4.))
         .min_h_0()
-        .child(
-            detail_viewport(format!("bot-inspector-{id}-{kind}"), max_height, p).child(
-                if source.is_empty() {
-                    muted("暂无内容。", p).into_any_element()
-                } else {
-                    markdown::render_bot("bot-inspector-markdown", text).into_any_element()
-                },
-            ),
-        )
+        .child(detail_viewport(
+            format!("bot-inspector-{id}-{kind}"),
+            max_height,
+            &state.scroll,
+            p,
+            if source.is_empty() {
+                muted("暂无内容。", p).into_any_element()
+            } else {
+                markdown::render_bot("bot-inspector-markdown", text).into_any_element()
+            },
+        ))
         .when(!source.is_empty(), |el| {
             el.child(row().justify_end().child(
                 icon_tool("copy-bot-markdown", IconName::Copy, "复制原文", p).on_click(
@@ -345,27 +369,30 @@ fn detail_text(state: &Rc<InspectorState>, text: &str, max_height: Pixels, p: Pa
         let state = state.clone();
         move |_: &ClickEvent, window: &mut Window, _: &mut App| {
             state.text_page.set(step_page(page, older, pages));
+            state.scroll.set_offset(point(px(0.), px(0.)));
             window.refresh();
         }
     };
     col()
         .gap(px(4.))
         .min_h_0()
-        .child(
-            detail_viewport(("bot-inspector-text", page), max_height, p).child(
-                if page_text.is_empty() {
-                    muted("暂无内容。", p).into_any_element()
-                } else {
-                    copyable_text(
-                        "bot-inspector-page-text",
-                        "复制本页",
-                        page_text,
-                        |text| message_text(text, p.ink),
-                    )
-                    .into_any_element()
-                },
-            ),
-        )
+        .child(detail_viewport(
+            ("bot-inspector-text", page),
+            max_height,
+            &state.scroll,
+            p,
+            if page_text.is_empty() {
+                muted("暂无内容。", p).into_any_element()
+            } else {
+                copyable_text(
+                    "bot-inspector-page-text",
+                    "复制本页",
+                    page_text,
+                    |text| message_text(text, p.ink),
+                )
+                .into_any_element()
+            },
+        ))
         .when(!copy.is_empty(), |el| {
             el.child(
                 row()

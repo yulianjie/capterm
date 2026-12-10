@@ -87,10 +87,10 @@ impl Workbench {
             .filter(|bot| !bot.hidden && !room.members.contains(&bot.id));
         col().flex_1().min_h_0().child(
             col()
-                .id("bot-panel-member-list")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("bot-panel-member-list")
                 .py(px(6.))
                 .child(
                     div().px(px(10.)).pt(px(4.)).pb(px(8.)).child(
@@ -410,10 +410,10 @@ impl Workbench {
             .min_h_0()
             .child(
                 col()
-                    .id("bot-profile-detail")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("bot-profile-detail")
                     .child(
                         col()
                             .px(px(14.))

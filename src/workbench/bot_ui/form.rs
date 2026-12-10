@@ -262,12 +262,12 @@ impl Workbench {
             let fields = col()
                 .flex_1()
                 .min_w_0()
-                .id("bot-form-fields")
                 .min_h_0()
                 .gap(px(15.))
                 .p(px(20.))
                 .max_h((window.viewport_size().height - px(145.)).max(px(170.)))
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("bot-form-fields")
                 .child(
                     assistant_form_section("助手头像", p).child(avatar_form_field(
                         &form.avatar,
@@ -729,42 +729,50 @@ impl Workbench {
             .child(
                 col().gap(px(7.)).p(px(12.)).child(helper).child(
                     col()
-                        .id("bot-folder-list")
-                        // The dialog body also scrolls. Give the list its own
-                        // bounded viewport below the header and above the footer.
-                        .h((height - px(185.)).max(px(0.)))
+                        .relative()
                         .flex_shrink_0()
-                        .gap(px(3.))
-                        .overflow_y_scroll()
-                        .track_scroll(&picker.scroll)
-                        .when(picker.folders.pending.get(), |el| {
-                            el.child(muted("正在读取目录…", p))
-                        })
-                        .children(
-                            picker
-                                .folders
-                                .error
-                                .borrow()
-                                .as_ref()
-                                .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                        .child(
+                            col()
+                                .id("bot-folder-list")
+                                // The dialog body also scrolls. Give the list its own
+                                // bounded viewport below the header and above the footer.
+                                .h((height - px(185.)).max(px(0.)))
+                                .flex_shrink_0()
+                                .gap(px(3.))
+                                .overflow_y_scroll()
+                                .track_scroll(&picker.scroll)
+                                .when(picker.folders.pending.get(), |el| {
+                                    el.child(muted("正在读取目录…", p))
+                                })
+                                .children(
+                                    picker
+                                        .folders
+                                        .error
+                                        .borrow()
+                                        .as_ref()
+                                        .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                                )
+                                .children(
+                                    listing
+                                        .as_ref()
+                                        .into_iter()
+                                        .flat_map(|listing| listing.folders.iter())
+                                        .enumerate()
+                                        .map(|(index, (label, directory))| {
+                                            frame_folder_button(
+                                                index, label, directory, &picker, &weak, p,
+                                            )
+                                        }),
+                                )
+                                .when(
+                                    listing
+                                        .as_ref()
+                                        .is_some_and(|listing| listing.folders.is_empty())
+                                        && !picker.folders.pending.get(),
+                                    |el| el.child(muted("此目录没有子目录。", p)),
+                                ),
                         )
-                        .children(
-                            listing
-                                .as_ref()
-                                .into_iter()
-                                .flat_map(|listing| listing.folders.iter())
-                                .enumerate()
-                                .map(|(index, (label, directory))| {
-                                    frame_folder_button(index, label, directory, &picker, &weak, p)
-                                }),
-                        )
-                        .when(
-                            listing
-                                .as_ref()
-                                .is_some_and(|listing| listing.folders.is_empty())
-                                && !picker.folders.pending.get(),
-                            |el| el.child(muted("此目录没有子目录。", p)),
-                        ),
+                        .child(Scrollbar::vertical(&picker.scroll).mode(ScrollbarMode::Always)),
                 ),
             )
             .footer(
@@ -973,11 +981,11 @@ impl Workbench {
                     )
                     .child(
                         col()
-                            .id("bot-model-catalog-list")
                             .min_h_0()
                             .gap(px(3.))
-                            .overflow_y_scroll()
                             .max_h((window.viewport_size().height - px(260.)).max(px(105.)))
+                            .overflow_y_scrollbar()
+                            .id(("bot-model-catalog-list", page))
                             .children(filtered.skip(page * 15).take(15).enumerate().map(
                                 |(index, model)| {
                                     let model = model.clone();

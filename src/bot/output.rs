@@ -320,7 +320,7 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
             if let Some(parts) = event["message"]["content"].as_array() {
                 for part in parts {
                     match part["type"].as_str() {
-                        Some("tool_use") => {
+                        Some("tool_use") if !event["parent_tool_use_id"].is_null() => {
                             if let Some(name) = part["name"].as_str() {
                                 record_tool(
                                     output,
@@ -467,6 +467,12 @@ fn record_activity(
         return;
     }
     let mut entry = BotActivity::observed(kind, text);
+    if matches!(
+        kind,
+        ActivityKind::Command | ActivityKind::File | ActivityKind::Tool
+    ) {
+        entry.reply_offset = Some(output.text.len());
+    }
     entry.running = running;
     entry.duration_seconds = seconds.filter(|s| s.is_finite() && *s >= 0.);
     entry.source_id = id.filter(|s| s.len() <= 1024).map(str::to_owned);
@@ -536,6 +542,14 @@ fn claude_event(event: &Value, completion: &mut Completion, output: &mut Output<
                         }
                         Some("tool_use") => {
                             if let Some(name) = item["name"].as_str() {
+                                record_tool(
+                                    output,
+                                    name,
+                                    &item["input"],
+                                    item["id"].as_str(),
+                                    Some(true),
+                                    None,
+                                );
                                 diagnostic(output, &format!("工具：{name}"));
                             }
                         }
@@ -669,6 +683,15 @@ fn pi_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>)
                     }
                 }
             }
+            if let Some(entries) = output.activity.as_deref_mut() {
+                for entry in entries {
+                    if let Some(offset) = &mut entry.reply_offset {
+                        *offset = output
+                            .text
+                            .floor_char_boundary((*offset).min(output.text.len()));
+                    }
+                }
+            }
         }
         Some("tool_execution_start") => {
             if let Some(name) = event["toolName"].as_str() {
@@ -737,7 +760,7 @@ fn pi_stream_delta(completion: &mut Completion, output: &mut Output<'_>, index: 
                     begin_reply_message(output.text);
                     stream.started = true;
                 }
-                append_raw(output.text, visible, MAX_OUTPUT_BYTES);
+                append_visible_reply(output, visible);
                 stream.line_emitted = stream.line.len();
             }
         }
@@ -809,7 +832,7 @@ fn set_failure(output: &mut Output<'_>, completion: &mut Completion, message: &s
 fn reply(output: &mut Output<'_>, completion: &mut Completion, text: &str) {
     completion.saw_assistant_text = true;
     let text = assistant_text(output, completion, text, true);
-    append_reply_message(output.text, &text);
+    append_reply_message(output, &text);
 }
 
 fn final_reply(output: &mut Output<'_>, completion: &mut Completion, text: &str) {
@@ -820,7 +843,7 @@ fn final_reply(output: &mut Output<'_>, completion: &mut Completion, text: &str)
     let text = assistant_text(output, completion, text, allow_controls);
     completion.fence = previous_fence;
     if !output.text.trim_end().ends_with(text.trim_end()) {
-        append_reply_message(output.text, &text);
+        append_reply_message(output, &text);
     }
 }
 
@@ -837,13 +860,25 @@ fn begin_reply_message(target: &mut String) {
     }
 }
 
-fn append_reply_message(target: &mut String, text: &str) {
+fn append_reply_message(output: &mut Output<'_>, text: &str) {
     let text = text.trim_end();
     if text.is_empty() {
         return;
     }
-    begin_reply_message(target);
-    append_raw(target, text, MAX_OUTPUT_BYTES);
+    begin_reply_message(output.text);
+    append_visible_reply(output, text);
+}
+
+fn append_visible_reply(output: &mut Output<'_>, text: &str) {
+    if let Some(removed) = append_raw(output.text, text, MAX_OUTPUT_BYTES)
+        && let Some(entries) = output.activity.as_deref_mut()
+    {
+        for entry in entries {
+            if let Some(offset) = &mut entry.reply_offset {
+                *offset = offset.saturating_sub(removed) + '…'.len_utf8();
+            }
+        }
+    }
 }
 
 fn assistant_text<'a>(
@@ -914,14 +949,18 @@ fn append_text(target: &mut String, text: &str, limit: usize) {
     append_raw(target, text, limit);
 }
 
-fn append_raw(target: &mut String, text: &str, limit: usize) {
+fn append_raw(target: &mut String, text: &str, limit: usize) -> Option<usize> {
     let text = excerpt_tail(text, limit);
     target.extend(
         text.chars()
             .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t')),
     );
     if let std::borrow::Cow::Owned(tail) = excerpt_tail(target, limit) {
+        let removed = target.len() - tail.len() + '…'.len_utf8();
         *target = tail;
+        Some(removed)
+    } else {
+        None
     }
 }
 

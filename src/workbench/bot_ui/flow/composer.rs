@@ -146,7 +146,7 @@ impl Workbench {
         };
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
-        let compact_images = minimal || height < 600.;
+        let compact_images = minimal || height < 600. || window.viewport_size().width < px(640.);
         let images = &self.bot_ui.images;
         let image_band = if images.is_empty() {
             0.
@@ -881,20 +881,37 @@ impl Workbench {
                         .map(|path| format!("\"{}\"", path.display()))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    view.bot_ui.composer.update(cx, |input, cx| {
-                        let value = input.value();
-                        let range = input.selected_range();
-                        let start = value[..range.start].encode_utf16().count();
-                        let end = value[..range.end].encode_utf16().count();
-                        input.replace_text_in_range(Some(start..end), &text, window, cx);
-                    });
-                    view.focus_bot_composer(window, cx);
+                    view.insert_bot_attachment(&text, window, cx);
                 }
                 Ok(Err(error)) => view.show_bot_ui_error(error, cx),
                 _ => {}
             });
         })
         .detach();
+    }
+
+    fn insert_bot_attachment(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_ui.composer.update(cx, |input, cx| {
+            let value = input.value();
+            let range = input.selected_range();
+            let start = value[..range.start].encode_utf16().count();
+            let end = value[..range.end].encode_utf16().count();
+            let before = value[..range.start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace());
+            let after = value[range.end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace());
+            let text = format!(
+                "{}{text}{}",
+                if before { " " } else { "" },
+                if after { " " } else { "" }
+            );
+            input.replace_text_in_range(Some(start..end), &text, window, cx);
+        });
+        self.focus_bot_composer(window, cx);
     }
 }
 

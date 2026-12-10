@@ -217,10 +217,7 @@ impl Workbench {
     ) -> Div {
         let members = form.members.borrow();
         let query = form.filter.read(cx).value().trim().to_lowercase();
-        let mut list = col()
-            .id("room-members-list")
-            .max_h(px(230.))
-            .overflow_y_scroll();
+        let mut list = col().max_h(px(230.));
         let mut shown = 0;
         for bot in &self.bot_store.bots {
             let selected = members.contains(&bot.id);
@@ -381,7 +378,7 @@ impl Workbench {
                             .text_size(ui_text(13.))
                             .prefix(icon(IconName::Search, 14., p.dim)),
                     )
-                    .child(list)
+                    .child(list.overflow_y_scrollbar().id("room-members-list"))
                     .child(footer),
             )
     }

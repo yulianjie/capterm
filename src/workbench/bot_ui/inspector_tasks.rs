@@ -415,13 +415,13 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let state = &self.bot_ui.panel;
-        let scroll = state.task_scroll.clone();
+        let scroll = &state.task_scroll;
         let list = col()
             .id("bot-panel-task-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&scroll);
+            .track_scroll(scroll);
         if visible.is_empty() {
             return col()
                 .flex_1()
@@ -430,6 +430,7 @@ impl Workbench {
         }
         if state.tree && !direct {
             return col()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .child(panel_group_heading(
@@ -445,7 +446,8 @@ impl Workbench {
                             self.bot_panel_task_row(room, entry.task, Some(entry), false, p, cx)
                         },
                     )),
-                );
+                )
+                .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always));
         }
         let mut groups: [Vec<&BoardTask>; 5] = std::array::from_fn(|_| Vec::new());
         for &task in visible {
@@ -529,6 +531,7 @@ impl Workbench {
             .overflow_hidden()
             .child(list_groups)
             .children(sticky)
+            .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
     }
 
     fn bot_panel_dm_tasks(

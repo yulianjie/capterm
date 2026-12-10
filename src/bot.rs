@@ -325,6 +325,8 @@ pub(crate) struct BotActivity {
     pub(crate) duration_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_offset: Option<usize>,
     #[serde(skip)]
     source_id: Option<String>,
     pub(crate) at: u64,
@@ -345,6 +347,7 @@ impl BotActivity {
             at: config::sync_time(),
             duration_seconds: None,
             running: None,
+            reply_offset: None,
             source_id: None,
         }
     }
@@ -1097,7 +1100,10 @@ impl BotStore {
                 let run = Arc::make_mut(run);
                 if let Some(id) = &run.task_id {
                     let events = task_activity.entry(id.clone()).or_default();
-                    events.append(&mut run.activity);
+                    events.extend(
+                        run.activity
+                            .extract_if(.., |event| event.reply_offset.is_none()),
+                    );
                     if events.len() > 200 {
                         events.drain(..events.len() - 200);
                     }
@@ -1105,7 +1111,10 @@ impl BotStore {
             }
             for run in room.runs.iter_mut().rev() {
                 let run = Arc::make_mut(run);
-                if let Some(events) = run.task_id.as_ref().and_then(|id| task_activity.remove(id)) {
+                if let Some(mut events) =
+                    run.task_id.as_ref().and_then(|id| task_activity.remove(id))
+                {
+                    events.append(&mut run.activity);
                     run.activity = events;
                 }
             }
@@ -1723,7 +1732,11 @@ impl BotStore {
                 .iter_mut()
                 .filter(|run| run.task_id.as_deref() == Some(task_id))
             {
-                activity.append(&mut Arc::make_mut(prior).activity);
+                activity.extend(
+                    Arc::make_mut(prior)
+                        .activity
+                        .extract_if(.., |event| event.reply_offset.is_none()),
+                );
             }
             if activity.len() > 200 {
                 activity.drain(..activity.len() - 200);

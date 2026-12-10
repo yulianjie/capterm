@@ -547,10 +547,19 @@ impl Workbench {
                         .child(flow_chevron(false, p))
                         .child(heading(format!("第 {number} 轮")).flex_shrink_0())
                         .child(
-                            muted(format!("你：{}", preview(&crate::bot::attachments::message_label(&turn.prompt), 120)), p)
-                                .flex_1()
-                                .min_w_0()
-                                .truncate(),
+                            muted(
+                                format!(
+                                    "你：{}",
+                                    preview(
+                                        &crate::bot::attachments::message_label(&turn.prompt),
+                                        120
+                                    )
+                                ),
+                                p,
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
                         )
                         .when(width >= 640., |line| {
                             line.child(self.flow_participant_avatars(&tasks, p))
@@ -791,7 +800,7 @@ impl Workbench {
                                 cx,
                                 col()
                                     .gap(px(4.))
-                                    .children(run.and_then(|run| self.bot_run_markdown(run, p, cx)))
+                                    .children(run.map(|run| self.bot_run_content(run, p, cx)))
                                     .child(self.bot_flow_work_card(room, task, run, width, p, cx)),
                             ),
                         )
@@ -1554,7 +1563,9 @@ impl Workbench {
     ) -> Div {
         let activity_key = format!("flow-run-activity:{}", run.id);
         let toggle_activity = activity_key.clone();
-        let activity = visible_run_activity(run, self.settings.bot_stream_replies);
+        let streaming = self.settings.bot_stream_replies;
+        let activity = visible_run_activity(run, streaming)
+            .filter(|event| inline_activity_offset(run, event, streaming).is_none());
         let has_activity = activity.clone().next().is_some();
         let activity_open = has_activity && self.flow_pref(&activity_key, run.status.is_running());
         let task_avatar = run
@@ -1580,7 +1591,7 @@ impl Workbench {
                         run.started_at,
                         p,
                     ))
-                    .children(self.bot_run_markdown(run, p, cx))
+                    .child(self.bot_run_content(run, p, cx))
                     .child(
                         flow_card(p)
                             .child(
@@ -1626,17 +1637,56 @@ impl Workbench {
             )
     }
 
-    fn bot_run_markdown(&self, run: &BotRun, p: Palette, cx: &Context<Self>) -> Option<AnyElement> {
-        let reply = visible_run_reply(run, self.settings.bot_stream_replies);
-        if reply.is_empty() {
-            return None;
+    fn bot_run_content(&self, run: &BotRun, p: Palette, cx: &Context<Self>) -> Div {
+        let streaming = self.settings.bot_stream_replies;
+        let reply = visible_run_reply(run, streaming);
+        let mut activities = visible_run_activity(run, streaming)
+            .filter_map(|event| {
+                inline_activity_offset(run, event, streaming).map(|offset| (offset, event))
+            })
+            .peekable();
+        let mut content = col().min_w_0().gap(px(5.));
+        let mut cursor = 0;
+        let mut index = 0;
+        while let Some((offset, activity)) = activities.next() {
+            // Keep the display order even if an older store contains out-of-order offsets.
+            let end = cursor.max(offset);
+            let text = reply[cursor..end].trim_end();
+            if !text.is_empty() {
+                content = content.child(self.bot_run_markdown(run, index, text, p, cx));
+            }
+            let mut group = vec![activity];
+            while activities.peek().is_some_and(|(offset, _)| *offset <= end) {
+                group.push(activities.next().unwrap().1);
+            }
+            content = content.child(self.bot_inline_activity(run, index, group, p, cx));
+            cursor = end;
+            index += 1;
         }
-        let id = format!("run-{}-reply", run.id);
-        Some(if run.status.is_running() {
-            markdown::render_bot(format!("{id}-block-0"), reply).into_any_element()
+        let tail = reply[cursor..].trim_matches('\n');
+        if !tail.is_empty() {
+            content = content.child(self.bot_run_markdown(run, index, tail, p, cx));
+        }
+        content
+    }
+
+    fn bot_run_markdown(
+        &self,
+        run: &BotRun,
+        index: usize,
+        text: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = match index {
+            0 => format!("run-{}-reply", run.id),
+            _ => format!("run-{}-reply-{index}", run.id),
+        };
+        if run.status.is_running() {
+            markdown::render_bot(format!("{id}-block-0"), text).into_any_element()
         } else {
-            self.bot_markdown(id, reply, p, cx)
-        })
+            self.bot_markdown(id, text, p, cx)
+        }
     }
 
     pub(super) fn bot_markdown(

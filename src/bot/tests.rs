@@ -1420,6 +1420,32 @@ fn board_tasks_share_an_assistant_without_sharing_a_live_or_completed_cli_sessio
 }
 
 #[test]
+fn keeps_cli_activity_at_the_corresponding_reply_boundary() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let task = store.enqueue_task(&room, &turn, &bot, "Inspect", None, TaskCaller::User)?;
+    let id = store.begin_task(&room, &task, None)?.run_id;
+    let run = store.run_mut(&room, &id).unwrap();
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    parser.stdout(run, concat!(
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"开始检查。\"}}\n",
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"command\",\"type\":\"command_execution\",\"command\":\"git status\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"检查完成。\"}}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"command\",\"type\":\"command_execution\",\"command\":\"git status\"}}\n",
+    ).as_bytes());
+    assert_eq!(run.activity.len(), 1);
+    assert_eq!(run.activity[0].running, Some(false));
+    let offset = run.activity[0].reply_offset.unwrap();
+    assert_eq!(run.output[..offset].trim(), "开始检查。");
+    assert_eq!(run.output[offset..].trim(), "检查完成。");
+    let stored: BotRun = serde_json::from_slice(&serde_json::to_vec(run)?)?;
+    assert_eq!(stored.activity[0].reply_offset, Some(offset));
+    Ok(())
+}
+
+#[test]
 fn concurrent_cli_items_finish_the_correct_activity() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("")?;

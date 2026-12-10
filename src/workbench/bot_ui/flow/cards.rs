@@ -3,6 +3,74 @@ use crate::bot::board::TaskQuestion;
 use crate::bot::conversation::TurnEventKind;
 
 impl Workbench {
+    pub(super) fn bot_inline_activity(
+        &self,
+        run: &BotRun,
+        index: usize,
+        entries: Vec<&BotActivity>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let key = format!("run-{}-inline-activity-{index}", run.id);
+        let open = self.flow_pref(&key, false);
+        let running =
+            run.status.is_running() && entries.iter().any(|event| event.running == Some(true));
+        let commands = entries
+            .iter()
+            .filter(|event| event.kind == ActivityKind::Command)
+            .count();
+        let files = entries
+            .iter()
+            .filter(|event| event.kind == ActivityKind::File)
+            .count();
+        let tools = entries.len() - commands - files;
+        let summary = [
+            (
+                commands,
+                if running {
+                    "条命令（执行中）"
+                } else {
+                    "条命令"
+                },
+            ),
+            (files, "个文件变更"),
+            (tools, "次工具调用"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let toggle = key.clone();
+        col()
+            .min_w_0()
+            .child(
+                row()
+                    .id(key.clone())
+                    .gap(px(6.))
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(p.ink))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_flow_pref(&toggle, !open, cx);
+                    }))
+                    .child(icon(
+                        if running {
+                            IconName::LoaderCircle
+                        } else {
+                            IconName::Terminal
+                        },
+                        13.,
+                        if running { p.accent } else { p.dim },
+                    ))
+                    .child(muted(summary, p))
+                    .child(flow_chevron(open, p)),
+            )
+            .when(open, |body| {
+                body.child(flow_activity_lines(&key, entries, true, p, cx))
+            })
+    }
+
     pub(super) fn bot_flow_plan(
         &self,
         room: &BotConversation,
@@ -278,9 +346,10 @@ impl Workbench {
             .copied()
             .unwrap_or(false);
         let streaming = self.settings.bot_stream_replies;
-        let entries = run
-            .into_iter()
-            .flat_map(|run| visible_run_activity(run, streaming));
+        let entries = run.into_iter().flat_map(|run| {
+            visible_run_activity(run, streaming)
+                .filter(move |event| inline_activity_offset(run, event, streaming).is_none())
+        });
         let entry_count = entries.clone().count();
         let last = entries.clone().next_back();
         let commands = entries
@@ -332,18 +401,22 @@ impl Workbench {
                     flow_card_header()
                         .id(format!("{card_id}-fold"))
                         .min_h(px(30.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .on_click(toggle_all)
+                        .when(entry_count > 0, |head| {
+                            head.cursor_pointer()
+                                .hover(|style| style.bg(p.hover))
+                                .on_click(toggle_all)
+                        })
                         .child(flow_task_status(task.status, true, p))
                         .child(muted(summary.join(" · "), p).flex_shrink_0())
                         .when_some(detail, |head, text| {
                             head.child(muted(text.to_owned(), p).min_w_0().truncate())
                         })
                         .child(div().flex_1())
-                        .child(flow_chevron(show_all, p)),
+                        .when(entry_count > 0, |head| {
+                            head.child(flow_chevron(show_all, p))
+                        }),
                 )
-                .when(show_all, |card| {
+                .when(show_all && entry_count > 0, |card| {
                     card.child(flow_activity_lines(
                         &card_id,
                         entries.collect(),
@@ -441,7 +514,7 @@ impl Workbench {
             .when(last.is_some(), |card| {
                 card.child(flow_activity_lines(
                     &card_id,
-                    flow_work_entries(run, entries, show_all),
+                    flow_work_entries(entries, show_all),
                     show_all,
                     p,
                     cx,
@@ -1018,14 +1091,15 @@ fn flow_handoff_field(task: &str, name: &'static str, value: &str, p: Palette) -
 }
 
 fn flow_work_entries<'a>(
-    run: Option<&'a BotRun>,
     entries: impl DoubleEndedIterator<Item = &'a BotActivity> + Clone,
     timeline: bool,
 ) -> Vec<&'a BotActivity> {
     if timeline {
         return entries.collect();
     }
-    if let Some(active) = run.and_then(flow_running_command) {
+    if let Some(active) = entries.clone().rev().find(|event| {
+        event.running == Some(true) && flow_activity_kind(event) == ActivityKind::Command
+    }) {
         let mut preview = entries
             .clone()
             .rev()

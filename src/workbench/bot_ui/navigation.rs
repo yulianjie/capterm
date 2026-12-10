@@ -220,7 +220,10 @@ fn room_preview(
         )
     } else if let Some(turn) = turn {
         if turn.reply.trim().is_empty() {
-            format!("你：{}", snippet(&crate::bot::attachments::message_label(&turn.prompt)))
+            format!(
+                "你：{}",
+                snippet(&crate::bot::attachments::message_label(&turn.prompt))
+            )
         } else {
             format!("主助手：{}", snippet(&turn.reply))
         }
@@ -454,13 +457,12 @@ impl Workbench {
                 )
             });
         let mut list = col()
-            .id("bot-navigation-list")
             .flex_1()
+            .min_h_0()
             .px(px(6.))
             .pt(px(6.))
             .pb(px(10.))
-            .when(rail, |list| list.items_center().gap(px(4.)))
-            .overflow_y_scroll();
+            .when(rail, |list| list.items_center().gap(px(4.)));
         let waiting: Vec<_> = self
             .bot_store
             .conversations
@@ -711,7 +713,7 @@ impl Workbench {
             .border_r_1()
             .border_color(p.line)
             .child(top)
-            .child(list)
+            .child(list.overflow_y_scrollbar().id("bot-navigation-list"))
     }
 
     fn bot_nav_room(

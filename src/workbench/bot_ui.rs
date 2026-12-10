@@ -23,7 +23,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Theme, WindowExt};
 use gpui_kit::prelude::*;
@@ -65,6 +65,15 @@ fn visible_run_activity(
     run.activity
         .iter()
         .filter(move |event| show_notes || event.kind != ActivityKind::Note)
+}
+
+fn inline_activity_offset(run: &BotRun, activity: &BotActivity, streaming: bool) -> Option<usize> {
+    if !streaming && run.status.is_running() {
+        return None;
+    }
+    activity
+        .reply_offset
+        .filter(|offset| run.output.is_char_boundary(*offset))
 }
 
 pub(super) struct BotWorkspaceUi {
