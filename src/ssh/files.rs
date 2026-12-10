@@ -15,6 +15,8 @@ use crate::file_text::{
 
 use super::*;
 
+mod download_directory;
+
 pub(crate) enum RemoteMutation {
     CreateFile(String),
     CreateDirectory(String),
@@ -533,25 +535,23 @@ impl Connection {
         let sftp = self.sftp().await?;
         let metadata = sftp.symlink_metadata(remote).await?;
         ensure!(metadata.file_type().is_file(), "只能下载普通文件");
-        let mut source = sftp.open(remote).await?;
         let staged = tempfile::Builder::new()
             .prefix(".capterm-")
             .tempfile_in(parent)?;
         let (file, mut temp_path) = staged.into_parts();
         let mut file = File::from_std(file);
-        let copied = copy_chunks(
-            &mut source,
+        if !copy_download(
+            &sftp,
+            remote,
             &mut file,
             metadata.size.unwrap_or_default(),
             &mut signal,
             progress,
         )
-        .await;
-        let closed = source.close().await;
-        if !copied? {
+        .await?
+        {
             return Ok(TransferOutcome::Cancelled);
         }
-        closed?;
         file.sync_all().await?;
         let file = file.into_std().await;
         let Some(_guard) = commit_lock(&self.edit_lock, &mut signal).await else {
@@ -594,6 +594,24 @@ impl Connection {
             destination.to_string_lossy().into_owned(),
         ))
     }
+}
+
+async fn copy_download(
+    sftp: &SftpSession,
+    remote: &str,
+    file: &mut File,
+    total: u64,
+    signal: &mut watch::Receiver<TransferSignal>,
+    progress: impl FnMut(u64, u64),
+) -> Result<bool> {
+    let mut source = sftp.open(remote).await?;
+    let copied = copy_chunks(&mut source, file, total, signal, progress).await;
+    let closed = source.close().await;
+    if copied? {
+        closed?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 struct RawFileChannel(RawSftpSession);

@@ -86,14 +86,14 @@ fn directory_creation_menu(
     let file = directory.to_owned();
     let folder = directory.to_owned();
     menu.item(menu_action(
-        "新建文件…",
+        "新建文件",
         view,
         move |this, window, cx| {
             this.file_name_dialog(id, NameAction::File(file.clone()), window, cx);
         },
     ))
     .item(menu_action(
-        "新建文件夹…",
+        "新建文件夹",
         view,
         move |this, window, cx| {
             this.file_name_dialog(id, NameAction::Directory(folder.clone()), window, cx);
@@ -428,7 +428,7 @@ impl Workbench {
                     })),
             );
         let parent = file_parent(&directory, local);
-        let selected = files.selected.clone().filter(|entry| !entry.is_dir);
+        let selected = files.selected.clone().filter(|entry| !entry.is_symlink);
         let tool_width = if !local && width < px(236.) {
             px(22.)
         } else {
@@ -496,13 +496,21 @@ impl Workbench {
                             })),
                     )
                     .child(
-                        toolbar_tool("file-download", IconName::Download, "下载所选文件")
-                            .disabled(selected.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(entry) = selected.clone() {
-                                    this.download_to_default(id, entry, cx);
-                                }
-                            })),
+                        toolbar_tool(
+                            "file-download",
+                            IconName::Download,
+                            if selected.as_ref().is_some_and(|entry| entry.is_dir) {
+                                "下载所选文件夹"
+                            } else {
+                                "下载所选文件"
+                            },
+                        )
+                        .disabled(!can_operate || selected.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(entry) = selected.clone() {
+                                this.download_to_default(id, entry, cx);
+                            }
+                        })),
                     )
             })
             .child(
@@ -1166,15 +1174,21 @@ impl Workbench {
                             this.open_entry(id, gbk.clone(), true, TextEncoding::Gbk, window, cx)
                         },
                     ))
-                    .item(menu_action(
-                        "下载到…",
-                        &view,
-                        move |this, window, cx| {
-                            this.pick_download(id, download.clone(), window, cx)
-                        },
-                    ))
                 };
                 let menu = menu
+                    .when(!entry.is_symlink, |menu| {
+                        menu.item(menu_action(
+                            if entry.is_dir {
+                                "下载文件夹到本地"
+                            } else {
+                                "下载文件到本地"
+                            },
+                            &view,
+                            move |this, window, cx| {
+                                this.pick_download(id, download.clone(), window, cx)
+                            },
+                        ))
+                    })
                     .item(menu_action("复制路径", &view, move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                     }))
@@ -1198,26 +1212,17 @@ impl Workbench {
                         },
                     ))
                     .separator()
+                    .item(menu_action("重命名", &view, move |this, window, cx| {
+                        this.file_name_dialog(id, NameAction::Rename(rename.clone()), window, cx)
+                    }))
                     .item(menu_action(
-                        "重命名…",
-                        &view,
-                        move |this, window, cx| {
-                            this.file_name_dialog(
-                                id,
-                                NameAction::Rename(rename.clone()),
-                                window,
-                                cx,
-                            )
-                        },
-                    ))
-                    .item(menu_action(
-                        "修改权限…",
+                        "修改权限",
                         &view,
                         move |this, window, cx| {
                             this.file_name_dialog(id, NameAction::Chmod(chmod.clone()), window, cx)
                         },
                     ))
-                    .item(menu_action("删除…", &view, move |this, window, cx| {
+                    .item(menu_action("删除", &view, move |this, window, cx| {
                         this.confirm_delete(id, delete.clone(), window, cx)
                     }))
                     .separator();
@@ -1748,7 +1753,10 @@ impl Workbench {
                                 .px(px(6.))
                                 .text_size(ui_text(12.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .disabled(conflict.directory && choice == TransferChoice::Overwrite)
+                                .disabled(
+                                    choice == TransferChoice::Overwrite
+                                        && !item.source.can_overwrite(conflict),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.resolve_transfer(tab, id, choice, cx)
                                 }))

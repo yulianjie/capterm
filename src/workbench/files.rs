@@ -236,6 +236,7 @@ enum TransferSource {
     Download {
         remote: String,
         local: PathBuf,
+        directory: bool,
         open: bool,
     },
 }
@@ -251,6 +252,17 @@ impl TransferSource {
 
     fn is_upload(&self) -> bool {
         matches!(self, Self::Upload { .. } | Self::Clipboard(_))
+    }
+
+    fn can_overwrite(&self, conflict: &TransferConflict) -> bool {
+        !conflict.directory
+            && !matches!(
+                self,
+                Self::Download {
+                    directory: true,
+                    ..
+                }
+            )
     }
 }
 
@@ -799,6 +811,8 @@ impl Workbench {
     ) {
         let name = if crate::ssh::valid_local_name(&entry.name) {
             &entry.name
+        } else if entry.is_dir {
+            "远端文件夹"
         } else {
             "远端文件"
         };
@@ -809,6 +823,7 @@ impl Workbench {
                 TransferSource::Download {
                     remote: entry.path,
                     local: directory.join(name),
+                    directory: entry.is_dir,
                     open,
                 },
             )],
@@ -954,6 +969,16 @@ impl Workbench {
                                     )
                                     .await
                             }
+                            TransferSource::Download {
+                                remote,
+                                local,
+                                directory: true,
+                                ..
+                            } => {
+                                connection
+                                    .download_directory(&remote, &local, options, watch, progress)
+                                    .await
+                            }
                             TransferSource::Download { remote, local, .. } => {
                                 connection
                                     .download_file(&remote, &local, options, watch, progress)
@@ -1051,7 +1076,7 @@ impl Workbench {
             .iter_mut()
             .filter(|item| item.id == id || (apply_all && item.batch == batch))
         {
-            if matches!(&item.state, TransferState::Conflict(conflict) if !(conflict.directory && choice == TransferChoice::Overwrite))
+            if matches!(&item.state, TransferState::Conflict(conflict) if choice != TransferChoice::Overwrite || item.source.can_overwrite(conflict))
             {
                 retry_transfer(item, choice);
             }
@@ -1158,7 +1183,7 @@ impl Workbench {
             Ok(TransferOutcome::Conflict(conflict)) => {
                 if let Some(choice) = tab.files.conflict_choices.get(&item.batch).copied()
                     && choice != item.options.choice
-                    && !(conflict.directory && choice == TransferChoice::Overwrite)
+                    && (choice != TransferChoice::Overwrite || item.source.can_overwrite(&conflict))
                 {
                     retry_transfer(item, choice);
                     self.schedule_transfers(cx);

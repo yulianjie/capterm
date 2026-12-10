@@ -2110,6 +2110,7 @@ mod tests {
             .await?;
         assert!(matches!(result, TransferOutcome::Cancelled));
         assert!(!cancelled.exists());
+        assert_directory_download(&connection, temp.path()).await?;
 
         let external = "changes from another editor\n";
         assert!(matches!(
@@ -2315,6 +2316,90 @@ mod tests {
             .disconnect()
             .await?;
         assert!(requests.try_recv().is_err());
+        Ok(())
+    }
+
+    async fn assert_directory_download(connection: &Connection, parent: &Path) -> Result<()> {
+        let local = parent.join("download");
+        let options = TransferOptions {
+            choice: TransferChoice::Ask,
+            preserve_metadata: true,
+        };
+        let (signal, watch) = tokio::sync::watch::channel(TransferSignal::Running);
+        let cancelled = connection
+            .download_directory("/download", &local, options, watch.clone(), |copied, _| {
+                if copied > 0 {
+                    signal.send_replace(TransferSignal::Cancelled);
+                }
+            })
+            .await?;
+        assert!(matches!(cancelled, TransferOutcome::Cancelled));
+        assert!(!local.exists());
+        assert!(std::fs::read_dir(parent)?.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".capterm-")
+        }));
+
+        signal.send_replace(TransferSignal::Running);
+        let mut latest = (0, 0);
+        let completed = connection
+            .download_directory(
+                "/download",
+                &local,
+                options,
+                watch.clone(),
+                |copied, total| {
+                    latest = (copied, total);
+                },
+            )
+            .await?;
+        assert!(matches!(completed, TransferOutcome::Complete(path) if Path::new(&path) == local));
+        assert_eq!(
+            latest,
+            (FIXTURE_TEXT.len() as u64, FIXTURE_TEXT.len() as u64)
+        );
+        assert_eq!(
+            fs::read_to_string(local.join("nested/.hidden")).await?,
+            FIXTURE_TEXT
+        );
+        assert!(local.join("nested/empty").is_dir());
+        assert!(!local.join("nested/link").exists());
+
+        let existing = parent.join("raced");
+        let mut create_racing_directory = true;
+        let conflict = connection
+            .download_directory(
+                "/download",
+                &existing,
+                options,
+                watch.clone(),
+                |copied, _| {
+                    if copied > 0 && std::mem::take(&mut create_racing_directory) {
+                        std::fs::create_dir(&existing).unwrap();
+                    }
+                },
+            )
+            .await?;
+        assert!(matches!(conflict, TransferOutcome::Conflict(conflict) if conflict.directory));
+        assert!(fs::read_dir(&existing).await?.next_entry().await?.is_none());
+        let kept = connection
+            .download_directory(
+                "/download",
+                &existing,
+                TransferOptions {
+                    choice: TransferChoice::KeepBoth,
+                    ..options
+                },
+                watch,
+                |_, _| {},
+            )
+            .await?;
+        let kept_path = parent.join("raced (1)");
+        assert!(matches!(kept, TransferOutcome::Complete(path) if Path::new(&path) == kept_path));
+        assert!(kept_path.join("nested/empty").is_dir());
         Ok(())
     }
 
@@ -2712,6 +2797,20 @@ mod tests {
                         ),
                         fixture_link(FIXTURE_DIRECTORY_LINK, FIXTURE_DIRECTORY),
                         fixture_link(FIXTURE_BROKEN_LINK, "/fixture/missing"),
+                        fixture_link("/download/nested/link", "/download"),
+                        ("/download".into(), (Vec::new(), fixture_directory_attrs())),
+                        (
+                            "/download/nested".into(),
+                            (Vec::new(), fixture_directory_attrs()),
+                        ),
+                        (
+                            "/download/nested/empty".into(),
+                            (Vec::new(), fixture_directory_attrs()),
+                        ),
+                        (
+                            "/download/nested/.hidden".into(),
+                            (FIXTURE_TEXT.as_bytes().to_vec(), fixture_file_attrs()),
+                        ),
                         (FIXTURE_FOLLOW_PATH.to_owned(), (log, log_attributes)),
                         (
                             FIXTURE_LARGE_PATH.to_owned(),
@@ -3149,12 +3248,23 @@ mod tests {
                 ];
                 let files = self.files.lock().unwrap();
                 entries.extend(files.iter().filter_map(|(path, (_, attrs))| {
+                    let name = path.strip_prefix("/fixture/")?;
                     attrs
                         .file_type()
                         .is_symlink()
-                        .then(|| SftpFile::new(path.rsplit('/').next().unwrap(), attrs.clone()))
+                        .then(|| SftpFile::new(name, attrs.clone()))
                 }));
                 entries
+            } else if handle.starts_with("/download") {
+                let prefix = format!("{handle}/");
+                let files = self.files.lock().unwrap();
+                files
+                    .iter()
+                    .filter_map(|(path, (_, attrs))| {
+                        let name = path.strip_prefix(&prefix)?;
+                        (!name.contains('/')).then(|| SftpFile::new(name, attrs.clone()))
+                    })
+                    .collect()
             } else {
                 vec![SftpFile::new("nested.txt", fixture_file_attrs())]
             };
