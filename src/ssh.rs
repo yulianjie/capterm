@@ -2726,6 +2726,17 @@ mod tests {
             .expect_err("fixture rejected exec");
         assert!(error.to_string().contains("rejected the bot command"));
 
+        let (_cancel, cancellation) = oneshot::channel();
+        let exit = connection
+            .run_task("fixture-bot-lost-exit", b"work", cancellation, |_| {
+                std::future::ready(())
+            })
+            .await?;
+        assert!(matches!(
+            exit,
+            TaskExit::ChannelClosed | TaskExit::OutcomeUnknown(_)
+        ));
+
         // Exercise the coordinator over the same authenticated connection and
         // configured jump route, without starting a real provider account.
         use crate::bot::{BotCli, CoordinatorChoice, local_agent};
@@ -2745,6 +2756,7 @@ mod tests {
             &[],
             "Earlier chat in this folder",
             0,
+            None,
             |_| {},
             cancellation,
         )
@@ -3071,6 +3083,10 @@ mod tests {
                 return Ok(());
             }
             session.channel_success(channel)?;
+            if command == b"fixture-bot-lost-exit" {
+                session.close(channel)?;
+                return Ok(());
+            }
             if command == b"fixture-bot-echo" {
                 assert!(
                     has_team,

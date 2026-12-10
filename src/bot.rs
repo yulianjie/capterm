@@ -1095,10 +1095,20 @@ impl BotStore {
                 room.legacy_members_missing = false;
             }
             room.migrate_tasks();
+            let preserved_tasks: std::collections::HashSet<_> = room
+                .tasks
+                .iter()
+                .filter(|task| !task.coordinator_retries.is_empty())
+                .map(|task| task.id.clone())
+                .collect();
             let mut task_activity: HashMap<String, Vec<BotActivity>> = HashMap::new();
             for run in &mut room.runs {
                 let run = Arc::make_mut(run);
-                if let Some(id) = &run.task_id {
+                if let Some(id) = run
+                    .task_id
+                    .as_ref()
+                    .filter(|id| !preserved_tasks.contains(*id))
+                {
                     let events = task_activity.entry(id.clone()).or_default();
                     events.extend(
                         run.activity
@@ -1164,6 +1174,7 @@ impl BotStore {
         }
         for task in room.tasks.iter_mut().filter(|task| task.status.is_active()) {
             let task = Arc::make_mut(task);
+            task.supersede_coordinator_retry("interrupted_before_start");
             task.status = board::TaskStatus::Interrupted;
             task.detail = Some(detail.to_owned());
             changed = true;
@@ -1566,11 +1577,14 @@ impl BotStore {
             conversation_id,
             RunRequest {
                 bot_id: &task.bot_id,
-                prompt: task
-                    .continuation
-                    .as_deref()
-                    .map(Arc::from)
-                    .unwrap_or_else(|| Arc::clone(&task.request)),
+                prompt: if task.pending_coordinator_retry().is_some() {
+                    Arc::clone(&task.request)
+                } else {
+                    task.continuation
+                        .as_deref()
+                        .map(Arc::from)
+                        .unwrap_or_else(|| Arc::clone(&task.request))
+                },
                 profile,
                 turn_id: Some(&task.turn_id),
                 task_id: Some(task_id),
@@ -1631,9 +1645,15 @@ impl BotStore {
             "该任务的原生会话正在运行。"
         );
 
+        let coordinator_retry_pending = task_id
+            .and_then(|id| conversation.task(id))
+            .is_some_and(|task| task.pending_coordinator_retry().is_some());
+        let preserve_task_runs = task_id
+            .and_then(|id| conversation.task(id))
+            .is_some_and(|task| !task.coordinator_retries.is_empty());
         let continuation_run = task_id
             .and_then(|id| conversation.task(id))
-            .filter(|task| task.continuation.is_some())
+            .filter(|task| task.continuation.is_some() && !task.fresh_retry)
             .and_then(|task| task.run_id.as_deref());
         let fresh_retry = task_id
             .and_then(|id| conversation.task(id))
@@ -1661,7 +1681,7 @@ impl BotStore {
                 Some((index, id))
             });
         ensure!(
-            continuation_run.is_none() || resume.is_some(),
+            continuation_run.is_none() || resume.is_some() || coordinator_retry_pending,
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
         );
         let run_id = Uuid::new_v4().to_string();
@@ -1693,6 +1713,16 @@ impl BotStore {
         } else {
             None
         };
+        if coordinator_retry_pending
+            && let Some(retry) = task_id
+                .and_then(|id| conversation.task(id))
+                .and_then(|task| task.pending_coordinator_retry())
+        {
+            input.extend_from_slice(
+                b"\nCoordinator recovery instructions for this retry of the same task:\n",
+            );
+            input.extend_from_slice(retry.instructions.as_bytes());
+        }
         let invocation = bot.cli.invocation(
             bot.effective_executable(),
             resume.as_ref().map(|(_, id)| id.as_str()),
@@ -1724,9 +1754,16 @@ impl BotStore {
             task.continuation = None;
             task.fresh_retry = false;
             task.model = model.map(str::to_owned);
+            task.reported_status = None;
+            task.progress = None;
+            task.detail = None;
+            task.finished_at = None;
+            if coordinator_retry_pending {
+                task.start_coordinator_retry(&run_id);
+            }
         }
         let mut activity = Vec::new();
-        if let Some(task_id) = task_id {
+        if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
             for prior in conversation
                 .runs
                 .iter_mut()
@@ -1794,6 +1831,32 @@ impl BotStore {
         status: BotRunStatus,
         detail: Option<String>,
     ) -> bool {
+        let reported_failure = (status == BotRunStatus::Succeeded)
+            .then(|| {
+                let conversation = self
+                    .conversations
+                    .iter()
+                    .find(|room| room.id == conversation_id)?;
+                let task = conversation.task_for_run(run_id)?;
+                if task.status != board::TaskStatus::Running
+                    || task
+                        .question
+                        .as_ref()
+                        .is_some_and(|q| q.answer.is_none() && (!q.system || q.limit_approval))
+                {
+                    return None;
+                }
+                let label = match task.reported_status? {
+                    board::ReportedStatus::Blocked => "助手报告受阻",
+                    board::ReportedStatus::Failed => "助手报告失败",
+                    _ => return None,
+                };
+                Some(format!(
+                    "{label}：{}",
+                    task.progress.as_deref().unwrap_or("未提供原因")
+                ))
+            })
+            .flatten();
         let Some(run) = self.run_mut(conversation_id, run_id) else {
             return false;
         };
@@ -1816,7 +1879,7 @@ impl BotStore {
                 .iter_mut()
                 .find(|room| room.id == conversation_id)
             {
-                if status != BotRunStatus::Succeeded {
+                if status != BotRunStatus::Succeeded || reported_failure.is_some() {
                     conversation
                         .pending_delegations
                         .retain(|pending| pending.run_id != run_id);
@@ -1837,6 +1900,7 @@ impl BotStore {
                         )
                     });
                     if status == BotRunStatus::Succeeded
+                        && reported_failure.is_none()
                         && task.question.as_ref().is_some_and(|q| q.answer.is_none())
                     {
                         task.status = board::TaskStatus::WaitingUser;
@@ -1845,7 +1909,14 @@ impl BotStore {
                         if task.question.as_ref().is_some_and(|q| q.limit_approval) {
                             task.clear_question();
                         }
-                        task.finish(status.into(), detail);
+                        task.finish(
+                            if reported_failure.is_some() {
+                                board::TaskStatus::Failed
+                            } else {
+                                status.into()
+                            },
+                            reported_failure.or(detail),
+                        );
                     }
                     if let Some((turn_id, message)) = event
                         && let Some(turn) = conversation.turn_mut(&turn_id)
@@ -1896,6 +1967,9 @@ fn excerpt_head(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     if text.len() <= limit {
         return text.into();
     }
+    if limit < '…'.len_utf8() {
+        return text[..text.floor_char_boundary(limit)].into();
+    }
     let end = text.floor_char_boundary(limit - '…'.len_utf8());
     format!("{}…", &text[..end]).into()
 }
@@ -1904,9 +1978,14 @@ fn excerpt_tail(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     if text.len() <= limit {
         return text.into();
     }
+    if limit < '…'.len_utf8() {
+        return text[text.ceil_char_boundary(text.len() - limit)..].into();
+    }
     let start = text.ceil_char_boundary(text.len() - limit + '…'.len_utf8());
     format!("…{}", &text[start..]).into()
 }
 
+#[cfg(test)]
+mod failure_review_tests;
 #[cfg(test)]
 mod tests;

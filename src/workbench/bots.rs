@@ -461,7 +461,17 @@ impl Workbench {
             .iter()
             .find(|turn| turn.id == task.turn_id)
             .map_or_else(String::new, |turn| turn.prompt.clone());
-        if let Some(continuation) = &task.continuation {
+        if task.pending_coordinator_retry().is_some() {
+            // Only user messages on the original task can authorize an image.
+            for answer in task
+                .answered_questions
+                .iter()
+                .filter_map(|q| q.answer.as_deref())
+            {
+                attachment_source.push('\n');
+                attachment_source.push_str(answer);
+            }
+        } else if let Some(continuation) = &task.continuation {
             attachment_source.push('\n');
             attachment_source.push_str(continuation);
         }
@@ -1056,7 +1066,7 @@ impl Workbench {
                     TaskOutput::Stderr(bytes) => task.parser.stderr(run, &bytes),
                 }
                 let actions = task.parser.take_actions();
-                if !actions.is_empty() {
+                if task.cancel.is_some() && !actions.is_empty() {
                     update_notices = true;
                     let key = task.key.clone();
                     self.apply_worker_controls(&key, &id, actions, cx);
@@ -1083,7 +1093,10 @@ impl Workbench {
                     return;
                 };
                 task.parser.finish(run);
-                self.apply_worker_controls(&task.key, &id, task.parser.take_actions(), cx);
+                let stop_requested = task.cancel.is_none();
+                if !stop_requested {
+                    self.apply_worker_controls(&task.key, &id, task.parser.take_actions(), cx);
+                }
                 let (status, detail) = match result {
                     Ok(TaskExit::Exited(0)) => match task.parser.failure() {
                         Some(reason) => (BotRunStatus::Failed, Some(reason.to_owned())),
@@ -1104,65 +1117,21 @@ impl Workbench {
                         BotRunStatus::Interrupted,
                         Some("SSH 通道已关闭，远端进程的退出状态未知。".into()),
                     ),
+                    Ok(TaskExit::OutcomeUnknown(reason)) => (
+                        BotRunStatus::Interrupted,
+                        Some(format!("无法确认执行进程已退出：{reason}")),
+                    ),
                     Err(error) => (BotRunStatus::Failed, Some(format!("{error:#}"))),
                 };
+                // The exit and the user's Stop can cross in the event queue.
+                // Keep an unconfirmed exit visible, and honor Stop for known exits.
+                let status = if stop_requested && status != BotRunStatus::Interrupted {
+                    BotRunStatus::Cancelled
+                } else {
+                    status
+                };
                 self.bot_store
-                    .finish_run(&task.key.room, &id, status, detail.clone());
-                if status == BotRunStatus::Failed
-                    && let Some(thread) = self
-                        .bot_store
-                        .conversations
-                        .iter()
-                        .find(|r| r.id == task.key.room)
-                    && let Some(row) = thread.task_for_run(&id)
-                    && let Some(issue) = thread
-                        .runs
-                        .iter()
-                        .find(|r| r.id == id)
-                        .and_then(|r| r.cli_issue())
-                {
-                    let task_id = row.id.clone();
-                    let question = format!("{} · {}", row.bot_name, issue);
-                    if let Err(error) = self.bot_store.system_question(
-                        &task.key.room,
-                        &task_id,
-                        &question,
-                        vec!["重试".into()],
-                    ) {
-                        self.bot_problem = Some(format!("无法记录待处理事项：{error:#}"));
-                    }
-                }
-                if status == BotRunStatus::Succeeded {
-                    let blocked = self
-                        .bot_store
-                        .conversations
-                        .iter()
-                        .find(|room| room.id == task.key.room)
-                        .and_then(|room| room.task_for_run(&id))
-                        .filter(|row| {
-                            row.status == crate::bot::board::TaskStatus::Succeeded
-                                && row.reported_status
-                                    == Some(crate::bot::board::ReportedStatus::Blocked)
-                        })
-                        .map(|row| {
-                            (
-                                row.id.clone(),
-                                row.progress
-                                    .clone()
-                                    .unwrap_or_else(|| "助手报告受阻，请查看日志后重试。".into()),
-                            )
-                        });
-                    if let Some((task_id, reason)) = blocked {
-                        if let Err(error) = self.bot_store.system_question(
-                            &task.key.room,
-                            &task_id,
-                            &reason,
-                            vec!["重试".into()],
-                        ) {
-                            self.bot_problem = Some(format!("无法记录待处理事项：{error:#}"));
-                        }
-                    }
-                }
+                    .finish_run(&task.key.room, &id, status, detail);
                 self.bot_checkpoint.take();
                 if let Err(error) = self.bot_store.save() {
                     self.bot_unsaved = true;

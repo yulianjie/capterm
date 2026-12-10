@@ -198,7 +198,9 @@ fn room_preview(
     } else {
         None
     };
-    let text = if let Some(task) = failed.filter(|_| !running) {
+    let text = if let Some(task) =
+        failed.filter(|_| !running && turn.is_none_or(|turn| turn.reply.trim().is_empty()))
+    {
         let detail = task.detail.as_deref().unwrap_or(&task.title);
         format!("{}：{}", task.bot_name, snippet(detail))
     } else if let Some(run) = current_room_runs(room)

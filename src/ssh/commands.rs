@@ -19,6 +19,7 @@ pub(crate) enum TaskExit {
     Cancelled,
     CancellationUnconfirmed,
     ChannelClosed,
+    OutcomeUnknown(String),
 }
 
 impl Connection {
@@ -94,6 +95,7 @@ impl Connection {
         };
 
         let mut exit = None;
+        let mut input_failed = false;
         let result = {
             let output = read_output(&mut read, accepted, &mut exit, on_output);
             tokio::pin!(output);
@@ -101,7 +103,10 @@ impl Connection {
                 biased;
                 _ = &mut cancel => None,
                 input = send_input => match input {
-                    Err(error) => Some(Err(error)),
+                    Err(error) => {
+                        input_failed = true;
+                        Some(Err(error))
+                    }
                     Ok(()) => tokio::select! {
                         biased;
                         _ = &mut cancel => None,
@@ -113,6 +118,12 @@ impl Connection {
         };
 
         let result = match (result, exit, request_sent) {
+            // Losing the acknowledgement or stdin after exec was sent leaves the
+            // remote process unaccounted for. An explicit exec rejection comes
+            // from read_output and remains a confirmed dispatch failure.
+            (Some(Err(error)), None, true) if input_failed => {
+                Ok(TaskExit::OutcomeUnknown(format!("{error:#}")))
+            }
             (Some(result), _, _) => result,
             (None, Some(exit), _) => Ok(exit),
             (None, None, false) => Ok(TaskExit::Cancelled),

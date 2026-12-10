@@ -274,7 +274,10 @@ where
         }
         result = &mut process => {
             job.active = result.is_err() && !stop(&job.scratch).await;
-            result
+            match result {
+                Err(error) if job.active => Ok(TaskExit::OutcomeUnknown(format!("{error:#}"))),
+                result => result,
+            }
         }
     }
 }

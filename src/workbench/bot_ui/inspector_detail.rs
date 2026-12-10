@@ -758,6 +758,15 @@ fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntr
                 }
             }
         }
+        for (index, retry) in task.coordinator_retries.iter().enumerate() {
+            let attempt = index + 1;
+            let mut text = format!("主助手决定第 {attempt} 次重试");
+            if let Some(cause) = &retry.cause {
+                text.push_str(&format!("\n上次失败原因：{cause}"));
+            }
+            text.push_str(&format!("\n{}", retry.instructions));
+            entries.push(TimelineEntry::new(Some(retry.at), IconName::RotateCcw, text));
+        }
         if !observed
             .clone()
             .any(|event| activity_kind(event.kind, &event.text) == ActivityKind::Report)

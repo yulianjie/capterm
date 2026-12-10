@@ -1278,6 +1278,484 @@ fn retry_without_a_native_session_starts_fresh() -> Result<()> {
 }
 
 #[test]
+fn coordinator_retry_budgets_persist_and_manual_retry_remains_available() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let mut ids = Vec::new();
+    for name in ["First", "Second", "Third"] {
+        let id = store.enqueue_task(&room, &turn, &bot, name, None, TaskCaller::User)?;
+        let run = store.begin_task(&room, &id, None)?;
+        assert!(store.finish_run(
+            &room,
+            &run.run_id,
+            BotRunStatus::Failed,
+            Some("transient failure".into())
+        ));
+        ids.push(id);
+    }
+    for id in &ids[..2] {
+        for _ in 0..2 {
+            store.retry_task_by_coordinator(&room, &turn, id, "Inspect the failure and retry")?;
+            assert!(
+                store
+                    .retry_task_by_coordinator(&room, &turn, id, "Duplicate retry")
+                    .is_err()
+            );
+            let run = store.begin_task(&room, id, None)?;
+            store.finish_run(
+                &room,
+                &run.run_id,
+                BotRunStatus::Failed,
+                Some("still failing".into()),
+            );
+            store = serde_json::from_value(serde_json::to_value(&store)?)?;
+        }
+        assert_eq!(
+            store.conversations[0]
+                .task(id)
+                .unwrap()
+                .coordinator_retries
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .retry_task_by_coordinator(&room, &turn, id, "One more")
+                .is_err()
+        );
+    }
+    assert!(
+        store
+            .retry_task_by_coordinator(&room, &turn, &ids[2], "Over turn budget")
+            .is_err()
+    );
+    assert_eq!(store.conversations[0].tasks.len(), 3);
+    assert_eq!(store.conversations[0].turns[0].events.len(), 4);
+    assert!(
+        store.conversations[0].turns[0]
+            .events
+            .iter()
+            .all(|event| event.task_id.is_some())
+    );
+    store.retry_task(&room, &ids[0])?;
+    assert_eq!(
+        store.conversations[0].task(&ids[0]).unwrap().status,
+        TaskStatus::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn coordinator_retry_rejects_unsafe_statuses_other_turns_and_ended_turns() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let other = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    for status in [
+        BotRunStatus::Interrupted,
+        BotRunStatus::Cancelled,
+        BotRunStatus::Succeeded,
+    ] {
+        let id = store.enqueue_task(&room, &turn, &bot, "Do work", None, TaskCaller::User)?;
+        assert!(
+            store
+                .retry_task_by_coordinator(&room, &turn, &id, "Not queued")
+                .is_err()
+        );
+        let run = store.begin_task(&room, &id, None)?;
+        assert!(
+            store
+                .retry_task_by_coordinator(&room, &turn, &id, "Not running")
+                .is_err()
+        );
+        store.finish_run(&room, &run.run_id, status, None);
+        assert!(
+            store
+                .retry_task_by_coordinator(&room, &turn, &id, "Not safe")
+                .is_err()
+        );
+    }
+    let id = store.enqueue_task(&room, &turn, &bot, "Failed work", None, TaskCaller::User)?;
+    let run = store.begin_task(&room, &id, None)?;
+    store.finish_run(&room, &run.run_id, BotRunStatus::Failed, None);
+    for invalid_binding in 0..7 {
+        let mut invalid: BotStore = serde_json::from_value(serde_json::to_value(&store)?)?;
+        if invalid_binding == 0 {
+            invalid.conversations[0].runs.clear();
+        } else {
+            let bound = invalid.run_mut(&room, &run.run_id).unwrap();
+            match invalid_binding {
+                1 => bound.task_id = None,
+                2 => bound.turn_id = Some(other.clone()),
+                3 => bound.bot_id = "another assistant".into(),
+                4 => bound.status = BotRunStatus::Cancelled,
+                5 => bound.status = BotRunStatus::Running,
+                _ => bound.status = BotRunStatus::Interrupted,
+            }
+        }
+        assert!(
+            invalid
+                .retry_task_by_coordinator(&room, &turn, &id, "Unknown execution")
+                .is_err()
+        );
+        let review = invalid.conversations[0].failure_review(&turn).unwrap();
+        let header: serde_json::Value = serde_json::from_str(review.lines().next().unwrap())?;
+        let row = header["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["task_id"] == id)
+            .unwrap();
+        assert_eq!(row["eligible"], false);
+    }
+    assert!(
+        store
+            .retry_task_by_coordinator(&room, &other, &id, "Wrong turn")
+            .is_err()
+    );
+    store.conversations[0].turn_mut(&turn).unwrap().status = BotRunStatus::Succeeded;
+    assert!(
+        store
+            .retry_task_by_coordinator(&room, &turn, &id, "Ended turn")
+            .is_err()
+    );
+    assert!(
+        store.conversations[0]
+            .task(&id)
+            .unwrap()
+            .coordinator_retries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn coordinator_retry_resumes_exact_session_preserves_dag_runs_and_recovery_history() -> Result<()> {
+    const SESSION: &str = "019220a0-1111-7222-8333-123456789abc";
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let dependency = store.enqueue_task(&room, &turn, &bot, "Prepare", None, TaskCaller::User)?;
+    let run = store.begin_task(&room, &dependency, None)?;
+    store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None);
+    let id = store.enqueue_task(
+        &room,
+        &turn,
+        &bot,
+        "Build the artifact",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    store.set_task_dependencies(&room, &id, vec![dependency.clone()])?;
+    let first = store.begin_task(&room, &id, None)?;
+    let run = store.run_mut(&room, &first.run_id).unwrap();
+    run.session_id = Some(SESSION.into());
+    run.output = "partial artifact".into();
+    run.diagnostics = "connection refused".into();
+    run.activity.push(BotActivity::observed(
+        ActivityKind::Command,
+        "build --check".into(),
+    ));
+    store.finish_run(
+        &room,
+        &first.run_id,
+        BotRunStatus::Failed,
+        Some("temporary endpoint failure".into()),
+    );
+    let original = serde_json::to_value(store.run_mut(&room, &first.run_id).unwrap())?;
+    store.retry_task_by_coordinator(&room, &turn, &id, "Check the endpoint before retrying")?;
+    let retry = store.begin_task(&room, &id, None)?;
+    assert!(retry.native.args.iter().any(|arg| arg == SESSION));
+    let input = String::from_utf8(retry.native.input)?;
+    assert!(input.contains("Build the artifact"));
+    assert!(input.contains("Check the endpoint before retrying"));
+    assert_eq!(
+        serde_json::to_value(store.run_mut(&room, &first.run_id).unwrap())?,
+        original
+    );
+    let task = store.conversations[0].task(&id).unwrap();
+    assert_eq!(task.depends_on, [dependency]);
+    assert_eq!(task.seq, 2);
+    assert_eq!(
+        task.coordinator_retries[0].run_id.as_deref(),
+        Some(retry.run_id.as_str())
+    );
+    store.finish_run(
+        &room,
+        &retry.run_id,
+        BotRunStatus::Failed,
+        Some("endpoint remains unavailable".into()),
+    );
+    let review = store.conversations[0].failure_review(&turn).unwrap();
+    assert!(review.contains("partial artifact"));
+    assert!(review.contains("Check the endpoint before retrying"));
+    assert!(review.contains(&first.run_id));
+    assert!(
+        store.conversations[0]
+            .coordinator_context(Some(&turn))
+            .contains("Check the endpoint before retrying")
+    );
+    let persisted = tempfile::tempdir()?;
+    let path = persisted.path().join(STATE_FILE);
+    serde_json::to_writer(File::create(&path)?, &store)?;
+    let reloaded = BotStore::load_from(&path, false)?;
+    let prior = reloaded.conversations[0]
+        .runs
+        .iter()
+        .find(|run| run.id == first.run_id)
+        .unwrap();
+    assert_eq!(serde_json::to_value(prior)?, original);
+    Ok(())
+}
+
+#[test]
+fn coordinator_retry_delivers_instructions_on_fresh_start_with_a_maximum_request() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let request = "x".repeat(MAX_PROMPT_BYTES);
+    let id = store.enqueue_task(&room, &turn, &bot, &request, None, TaskCaller::User)?;
+    let first = store.begin_task(&room, &id, None)?;
+    store.finish_run(&room, &first.run_id, BotRunStatus::Failed, None);
+    store.retry_task_by_coordinator(&room, &turn, &id, "Use the repaired configuration")?;
+    let retry = store.begin_task(&room, &id, None)?;
+    assert!(!retry.native.args.iter().any(|arg| arg == "resume"));
+    let input = String::from_utf8(retry.native.input)?;
+    assert!(input.contains(&request));
+    assert!(input.contains("Use the repaired configuration"));
+    assert_eq!(
+        store.run_mut(&room, &retry.run_id).unwrap().prompt.as_ref(),
+        request
+    );
+    Ok(())
+}
+
+#[test]
+fn worker_reported_failure_is_authoritative_unless_a_user_question_is_pending() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    for (reported, ask) in [
+        (ReportedStatus::Blocked, false),
+        (ReportedStatus::Failed, false),
+        (ReportedStatus::Blocked, true),
+    ] {
+        let id = store.enqueue_task(&room, &turn, &bot, "Perform work", None, TaskCaller::User)?;
+        let run = store.begin_task(&room, &id, None)?;
+        store.apply_worker_action(
+            &room,
+            &run.run_id,
+            &WorkerAction::Progress {
+                task_id: id.clone(),
+                status: reported,
+                message: "Need the correct endpoint".into(),
+            },
+        )?;
+        if ask {
+            store.apply_worker_action(
+                &room,
+                &run.run_id,
+                &WorkerAction::Ask {
+                    task_id: id.clone(),
+                    topic: None,
+                    context: None,
+                    recommended: None,
+                    question: "Which endpoint should I use?".into(),
+                    options: Vec::new(),
+                    allow_text: true,
+                },
+            )?;
+        }
+        store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None);
+        let task = store.conversations[0].task(&id).unwrap();
+        assert_eq!(
+            task.status,
+            if ask {
+                TaskStatus::WaitingUser
+            } else {
+                TaskStatus::Failed
+            }
+        );
+        if !ask {
+            assert!(
+                task.detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("Need the correct endpoint")
+            );
+            assert_eq!(
+                store.run_mut(&room, &run.run_id).unwrap().status,
+                BotRunStatus::Succeeded
+            );
+            store.retry_task_by_coordinator(&room, &turn, &id, "Inspect the endpoint")?;
+            let retry = store.begin_task(&room, &id, None)?;
+            store.finish_run(&room, &retry.run_id, BotRunStatus::Succeeded, None);
+            assert_eq!(
+                store.conversations[0].task(&id).unwrap().status,
+                TaskStatus::Succeeded
+            );
+        } else {
+            assert!(
+                store
+                    .retry_task_by_coordinator(&room, &turn, &id, "Cannot skip the user")
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failure_review_is_bounded_scoped_and_prioritizes_retryable_evidence() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let old = main_turn(&mut store, &room)?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let old_task =
+        store.enqueue_task(&room, &old, &bot, "Old failed work", None, TaskCaller::User)?;
+    let run = store.begin_task(&room, &old_task, None)?;
+    store.finish_run(
+        &room,
+        &run.run_id,
+        BotRunStatus::Failed,
+        Some("old turn failure".into()),
+    );
+    let mut failed_ids = Vec::new();
+    for index in 0..board::MAX_TASKS_PER_TURN {
+        let id = store.enqueue_task(
+            &room,
+            &turn,
+            &bot,
+            &format!("Current request {index}"),
+            None,
+            TaskCaller::User,
+        )?;
+        let run = store.begin_task(&room, &id, None)?;
+        let output = store.run_mut(&room, &run.run_id).unwrap();
+        output.output = "多字节部分结果：\"\n".repeat(5000);
+        output.diagnostics = "authentication required\n".repeat(1000);
+        let status = if index == board::MAX_TASKS_PER_TURN - 1 {
+            BotRunStatus::Failed
+        } else {
+            BotRunStatus::Interrupted
+        };
+        store.finish_run(
+            &room,
+            &run.run_id,
+            status,
+            Some("请登录；authentication required".repeat(100)),
+        );
+        failed_ids.push(id);
+    }
+    let review = store.conversations[0].failure_review(&turn).unwrap();
+    assert!(review.len() <= 24 * 1024);
+    assert!(!review.contains(&old_task));
+    let lines = review
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(
+        lines[0]["tasks"].as_array().unwrap().len(),
+        board::MAX_TASKS_PER_TURN
+    );
+    assert_eq!(lines[0]["tasks"][0]["task_id"], *failed_ids.last().unwrap());
+    assert_eq!(lines[0]["tasks"][0]["eligible"], true);
+    assert_eq!(lines[1]["task_id"], *failed_ids.last().unwrap());
+    assert_eq!(lines[1]["cli_issue"], "CLI 未登录");
+    assert!(
+        lines[1]["request"]
+            .as_str()
+            .unwrap()
+            .starts_with("Current request")
+    );
+    assert!(!lines[1]["partial_output"].as_str().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn unlaunched_retry_outcomes_do_not_reappear_in_manual_work_or_current_evidence() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    for reassign in [false, true] {
+        let id = store.enqueue_task(
+            &room,
+            &turn,
+            &alpha,
+            "Original work",
+            None,
+            TaskCaller::User,
+        )?;
+        let run = store.begin_task(&room, &id, None)?;
+        store.run_mut(&room, &run.run_id).unwrap().output = "stale partial output".into();
+        store.finish_run(
+            &room,
+            &run.run_id,
+            BotRunStatus::Failed,
+            Some("first failure".into()),
+        );
+        store.retry_task_by_coordinator(&room, &turn, &id, "Obsolete recovery instruction")?;
+        assert!(
+            store.conversations[0]
+                .task(&id)
+                .unwrap()
+                .pending_coordinator_retry()
+                .is_some()
+        );
+        if reassign {
+            store.reassign_task(&room, &id, &beta)?;
+        } else {
+            store.conversations[0].task_mut(&id).unwrap().finish(
+                TaskStatus::Failed,
+                Some("Could not dispatch this retry".into()),
+            );
+            let review = store.conversations[0].failure_review(&turn).unwrap();
+            let records = review
+                .lines()
+                .map(serde_json::from_str::<serde_json::Value>)
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let evidence = records
+                .iter()
+                .find(|record| record["kind"] == "failure_evidence" && record["task_id"] == id)
+                .unwrap();
+            assert!(evidence["run_id"].is_null());
+            assert!(evidence["partial_output"].is_null());
+            assert_eq!(evidence["cause"], "Could not dispatch this retry");
+            assert_eq!(
+                evidence["previous_attempts"][0]["partial_output"],
+                "stale partial output"
+            );
+            store.retry_task(&room, &id)?;
+        }
+        let task = store.conversations[0].task(&id).unwrap();
+        assert!(task.pending_coordinator_retry().is_none());
+        assert!(task.coordinator_retries[0].run_id.is_none());
+        let retry = store.begin_task(&room, &id, None)?;
+        let input = String::from_utf8(retry.native.input)?;
+        assert!(!input.contains("Obsolete recovery instruction"));
+        assert!(
+            store.conversations[0]
+                .task(&id)
+                .unwrap()
+                .coordinator_retries[0]
+                .run_id
+                .is_none()
+        );
+        store.finish_run(&room, &retry.run_id, BotRunStatus::Succeeded, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn reassign_and_cancel_preserve_task_history_and_dependencies() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("")?;

@@ -76,6 +76,10 @@ pub(super) enum ChatEvent {
         key: TurnKey,
         ticket: u64,
     },
+    RetryReady {
+        key: TurnKey,
+        ticket: u64,
+    },
 }
 
 pub(super) struct LiveTurn {
@@ -86,6 +90,7 @@ pub(super) struct LiveTurn {
     peers: HashMap<String, String>,
     pending: VecDeque<BoundTask>,
     connecting: HashMap<u64, WaitingAssignment>,
+    retrying: HashMap<u64, BoundTask>,
     active: HashSet<String>,
     stopping: bool,
     phase: Phase,
@@ -95,6 +100,14 @@ impl LiveTurn {
     fn is_planning(&self, attempt: u64) -> bool {
         !self.stopping
             && matches!(self.phase, Phase::Planning { attempt: active, .. } if active == attempt)
+    }
+
+    fn take_retry(&mut self, ticket: u64) -> Option<BoundTask> {
+        if self.stopping {
+            None
+        } else {
+            self.retrying.remove(&ticket)
+        }
     }
 }
 
@@ -116,6 +129,7 @@ enum Phase {
         _cancel: oneshot::Sender<()>,
         bindings: HashMap<String, String>,
         reply: String,
+        failure_review: bool,
     },
 }
 
@@ -250,6 +264,7 @@ impl Workbench {
                 peers,
                 pending: VecDeque::new(),
                 connecting: HashMap::new(),
+                retrying: HashMap::new(),
                 active: HashSet::new(),
                 stopping: false,
                 phase: Phase::Ready,
@@ -350,6 +365,7 @@ impl Workbench {
                 .map(str::to_owned)
             });
         let remaining_task_slots = thread.remaining_task_slots(&key.turn);
+        let failure_review = thread.failure_review(&key.turn);
         let (cancel, cancelled) = oneshot::channel();
         let attempt = self.new_id();
         let ssh = !crate::bot::on_device(&profile);
@@ -359,11 +375,14 @@ impl Workbench {
             _cancel: cancel,
             bindings,
             reply: String::new(),
+            failure_review: failure_review.is_some(),
         };
         self.set_chat_progress(
             key,
             if waiting {
                 "正在连接项目的 SSH 主机…"
+            } else if failure_review.is_some() {
+                "主助手正在复盘失败任务…"
             } else {
                 "主助手正在分析…"
             }
@@ -412,6 +431,7 @@ impl Workbench {
                     &bots,
                     &context,
                     remaining_task_slots,
+                    failure_review.as_deref(),
                     move |text| {
                         preview.send_replace(text);
                     },
@@ -486,15 +506,58 @@ impl Workbench {
                 else {
                     return;
                 };
-                let Phase::Planning { bindings, .. } =
-                    std::mem::replace(&mut live.phase, Phase::Ready)
+                let Phase::Planning {
+                    bindings,
+                    failure_review,
+                    ..
+                } = std::mem::replace(&mut live.phase, Phase::Ready)
                 else {
                     return;
                 };
+                let result = result.and_then(|(cli, decision)| {
+                    ensure!(
+                        !failure_review
+                            || !matches!(
+                                decision,
+                                CoordinatorDecision::Assign { .. }
+                                    | CoordinatorDecision::Plan { .. }
+                            ),
+                        "失败复盘只能重试已有任务或结束本轮。"
+                    );
+                    Ok((cli, decision))
+                });
                 match result {
                     Ok((cli, CoordinatorDecision::Reply { text })) => {
-                        let detail = format!("{} · 已完成", cli.label());
-                        self.finish_main_turn(&key, BotRunStatus::Succeeded, detail, text, cx);
+                        let (status, detail) =
+                            coordinator_reply_outcome(&cli.label(), failure_review);
+                        self.finish_main_turn(&key, status, detail, text, cx);
+                    }
+                    Ok((_, CoordinatorDecision::Retry { task_id, text })) => {
+                        let result = if failure_review {
+                            self.queue_coordinator_retry(&key, &task_id, &text, cx)
+                        } else {
+                            Err(anyhow::anyhow!("当前并非失败复盘，不能自动重试。"))
+                        };
+                        if let Err(error) = result {
+                            self.finish_main_turn(
+                                &key,
+                                BotRunStatus::Failed,
+                                "自动重试未执行。".into(),
+                                format!("无法按主助手的决定重试该任务。{error:#}"),
+                                cx,
+                            );
+                        } else {
+                            self.settle_bot_round(&key, window, cx);
+                        }
+                    }
+                    Ok((_, CoordinatorDecision::Stop { text })) => {
+                        self.finish_main_turn(
+                            &key,
+                            BotRunStatus::Failed,
+                            "主助手复盘后结束本轮，任务未全部完成。".into(),
+                            text,
+                            cx,
+                        );
                     }
                     Ok((
                         _,
@@ -543,6 +606,13 @@ impl Workbench {
                             self.settle_bot_round(&key, window, cx);
                         }
                     }
+                    Err(error) if failure_review => self.finish_main_turn(
+                        &key,
+                        BotRunStatus::Failed,
+                        "主助手无法完成失败复核。".into(),
+                        format!("本轮已停止。主助手复核失败任务时遇到错误：{error:#}。可在任务详情查看原始失败记录。"),
+                        cx,
+                    ),
                     Err(error) => self.finish_main_turn(
                         &key,
                         BotRunStatus::Failed,
@@ -566,6 +636,50 @@ impl Workbench {
                     );
                     self.settle_bot_round(&key, window, cx);
                 }
+            }
+            ChatEvent::RetryReady { key, ticket } => {
+                let Some(task) = self
+                    .main_turns
+                    .get_mut(&key)
+                    .and_then(|live| live.take_retry(ticket))
+                else {
+                    return;
+                };
+                let row = self
+                    .bot_store
+                    .conversations
+                    .iter()
+                    .find(|room| room.id == key.room)
+                    .and_then(|room| room.task(&task.id));
+                let queued = row
+                    .is_some_and(|row| row.turn_id == key.turn && row.status == TaskStatus::Queued);
+                let taken_over = self.bot_handoffs.contains_key(&task.id)
+                    || row
+                        .and_then(|row| row.run_id.as_ref())
+                        .is_some_and(|id| self.bot_takeovers.contains_key(id));
+                if queued && taken_over {
+                    if let Err(error) = self.change_bot_store(
+                        |store| {
+                            store.finish_task(
+                                &key.room,
+                                &task.id,
+                                TaskStatus::Cancelled,
+                                Some("任务已接管，已取消自动重试。".into()),
+                            );
+                            Ok(())
+                        },
+                        cx,
+                    ) {
+                        self.bot_problem = Some(format!("{error:#}"));
+                    }
+                } else if queued {
+                    self.main_turns
+                        .get_mut(&key)
+                        .unwrap()
+                        .pending
+                        .push_back(task);
+                }
+                self.settle_bot_round(&key, window, cx);
             }
         }
         self.sync_bot_notices(window, cx);
@@ -753,6 +867,78 @@ impl Workbench {
             .unwrap()
             .pending
             .push_back(BoundTask { id, binding });
+        Ok(())
+    }
+
+    fn queue_coordinator_retry(
+        &mut self,
+        key: &TurnKey,
+        task_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let live = self.main_turns.get(key).context("主对话已结束。")?;
+        let thread = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room)
+            .context("会话已不存在。")?;
+        let task = thread.task(task_id).context("任务已不存在。")?;
+        let bot = self
+            .bot_store
+            .bots
+            .iter()
+            .find(|bot| bot.id == task.bot_id)
+            .context("助手已不存在。")?;
+        let binding = self.assistant_binding(bot)?;
+        let taken_over = self.bot_handoffs.contains_key(task_id)
+            || task
+                .run_id
+                .as_ref()
+                .is_some_and(|id| self.bot_takeovers.contains_key(id));
+        let bound = validate_coordinator_retry(thread, live, key, task_id, &binding, taken_over)?;
+        let delay = if task.coordinator_retries.is_empty() {
+            2
+        } else {
+            5
+        };
+        if let Some(run) = task
+            .run_id
+            .as_deref()
+            .and_then(|id| thread.runs.iter().find(|run| run.id == id))
+        {
+            let profile = if crate::bot::on_device(&bot.profile_id) {
+                None
+            } else {
+                let mut profile = self
+                    .bot_profile(&bot.profile_id)
+                    .context("助手的 SSH 配置已不存在。")?
+                    .clone();
+                self.settings.resolve_jump_references(&mut profile);
+                Some(profile)
+            };
+            ensure!(
+                run.matches_binding(bot, profile.as_ref())? && run.model == task.model,
+                "助手的执行位置、CLI、目录、模型或权限已变化，不能自动重试。"
+            );
+        }
+        self.change_bot_store(
+            |store| store.retry_task_by_coordinator(&key.room, &key.turn, task_id, text),
+            cx,
+        )?;
+        let ticket = self.new_id();
+        let live = self.main_turns.get_mut(key).unwrap();
+        live.retrying.insert(ticket, bound);
+        self.set_chat_progress(key, format!("主助手决定重试，{delay} 秒后重新执行…"), cx);
+        let events = self.events.clone();
+        let key = key.clone();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let _ = events
+                .send(Event::MainChat(ChatEvent::RetryReady { key, ticket }))
+                .await;
+        });
         Ok(())
     }
 
@@ -974,12 +1160,13 @@ impl Workbench {
             .and_then(|id| self.bot_profile(id).map(|host| (id, host.name.clone())));
         let result = self.change_bot_store(
             |store| {
-                store.finish_task(room, task, TaskStatus::Failed, Some(reason.to_owned()));
-                if let Some((id, host)) = reconnect {
-                    store.connection_question(room, task, reason, id, &host)
-                } else {
-                    store.system_question(room, task, reason, vec!["重试".into()])
-                }
+                record_dispatch_failure(
+                    store,
+                    room,
+                    task,
+                    reason,
+                    reconnect.as_ref().map(|(id, host)| (*id, host.as_str())),
+                )
             },
             cx,
         );
@@ -1123,69 +1310,40 @@ impl Workbench {
         let Some(live) = self.main_turns.get(key) else {
             return;
         };
-        if live.stopping
-            || !live.active.is_empty()
-            || !live.connecting.is_empty()
-            || matches!(live.phase, Phase::Planning { .. })
-        {
-            return;
-        }
         let Some(thread) = self.bot_store.conversations.iter().find(|r| r.id == room) else {
             return;
         };
-        let waiting = thread
-            .tasks
-            .iter()
-            .any(|task| task.turn_id == key.turn && task.status == TaskStatus::WaitingUser);
-        let failure = thread
-            .tasks
-            .iter()
-            .find(|task| {
-                task.turn_id == key.turn
-                    && matches!(task.status, TaskStatus::Failed | TaskStatus::Interrupted)
-            })
-            .map(|task| {
-                task.detail
-                    .clone()
-                    .unwrap_or_else(|| format!("@{} · {}", task.bot_name, task.status.label()))
-            });
-        let cancelled = thread
-            .tasks
-            .iter()
-            .any(|task| task.turn_id == key.turn && task.status == TaskStatus::Cancelled);
-        if waiting {
-            self.set_chat_progress(key, "等待你回答助手的问题。".into(), cx);
-        } else if !live.pending.is_empty() {
-            self.finish_main_turn(
+        match settled_round(thread, live, &key.turn) {
+            SettledRound::Busy => {}
+            SettledRound::Waiting => {
+                self.set_chat_progress(key, "等待你回答助手的问题。".into(), cx);
+            }
+            SettledRound::Review | SettledRound::Coordinate => {
+                self.ask_coordinator(key, window, cx);
+            }
+            SettledRound::Blocked => self.finish_main_turn(
                 key,
                 BotRunStatus::Failed,
                 "依赖任务未成功，无法继续派工。".into(),
                 String::new(),
                 cx,
-            );
-        } else if let Some(reason) = failure {
-            self.finish_main_turn(key, BotRunStatus::Failed, reason, String::new(), cx);
-        } else if cancelled {
-            self.finish_main_turn(
+            ),
+            SettledRound::Cancelled => self.finish_main_turn(
                 key,
                 BotRunStatus::Cancelled,
                 "任务已停止或接管。".into(),
                 String::new(),
                 cx,
-            );
-        } else if live.mentions.len() == 1 || live.broadcast {
-            self.finish_main_turn(
+            ),
+            SettledRound::Complete => self.finish_main_turn(
                 key,
                 BotRunStatus::Succeeded,
                 "助手任务已完成".into(),
                 String::new(),
                 cx,
-            );
-        } else {
-            self.ask_coordinator(key, window, cx);
+            ),
         }
     }
-
     // Restore the in-memory scheduler after a restart or a completed round.
     fn activate_task_round<T>(
         &mut self,
@@ -1267,6 +1425,7 @@ impl Workbench {
                 peers,
                 pending: VecDeque::new(),
                 connecting: HashMap::new(),
+                retrying: HashMap::new(),
                 active: HashSet::new(),
                 stopping: false,
                 phase: Phase::Ready,
@@ -1595,6 +1754,7 @@ impl Workbench {
         live.pending.retain(|task| task.id != task_id);
         live.connecting
             .retain(|_, waiting| waiting.task.id != task_id);
+        live.retrying.retain(|_, task| task.id != task_id);
         live.peers.insert(bot_id.to_owned(), binding.clone());
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),
@@ -1630,6 +1790,8 @@ impl Workbench {
             live.pending.retain(|task| task.id != task_id);
             live.connecting
                 .retain(|_, waiting| waiting.task.id != task_id);
+            live.retrying.retain(|_, task| task.id != task_id);
+            live.phase = Phase::Ready;
             self.settle_bot_round(&key, window, cx);
         }
         self.sync_bot_notices(window, cx);
@@ -1723,12 +1885,7 @@ impl Workbench {
                 })
                 .unwrap_or_default();
             for id in waiting {
-                self.bot_store.finish_task(
-                    room,
-                    &id,
-                    TaskStatus::Cancelled,
-                    Some("已停止本轮对话。".into()),
-                );
+                let _ = self.bot_store.cancel_waiting_task(room, &id);
             }
         }
         if let Some(turn) = self
@@ -1749,6 +1906,149 @@ impl Workbench {
         }
         cx.notify();
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SettledRound {
+    Busy,
+    Waiting,
+    Review,
+    Blocked,
+    Cancelled,
+    Complete,
+    Coordinate,
+}
+
+fn settled_round(
+    thread: &crate::bot::BotConversation,
+    live: &LiveTurn,
+    turn: &str,
+) -> SettledRound {
+    if live.stopping
+        || !live.active.is_empty()
+        || !live.connecting.is_empty()
+        || !live.retrying.is_empty()
+        || matches!(live.phase, Phase::Planning { .. })
+    {
+        return SettledRound::Busy;
+    }
+    if thread
+        .tasks
+        .iter()
+        .any(|task| task.turn_id == turn && task.status == TaskStatus::WaitingUser)
+    {
+        return SettledRound::Waiting;
+    }
+    if thread.tasks.iter().any(|task| {
+        task.turn_id == turn && matches!(task.status, TaskStatus::Failed | TaskStatus::Interrupted)
+    }) {
+        return SettledRound::Review;
+    }
+    if thread
+        .tasks
+        .iter()
+        .any(|task| task.turn_id == turn && task.status == TaskStatus::Cancelled)
+    {
+        return SettledRound::Cancelled;
+    }
+    if !live.pending.is_empty() {
+        return SettledRound::Blocked;
+    }
+    if live.mentions.len() == 1 || live.broadcast {
+        SettledRound::Complete
+    } else {
+        SettledRound::Coordinate
+    }
+}
+
+fn coordinator_reply_outcome(label: &str, failure_review: bool) -> (BotRunStatus, String) {
+    if failure_review {
+        (
+            BotRunStatus::Failed,
+            "主助手复盘后结束本轮，任务未全部完成。".into(),
+        )
+    } else {
+        (BotRunStatus::Succeeded, format!("{label} · 已完成"))
+    }
+}
+
+fn record_dispatch_failure(
+    store: &mut BotStore,
+    room: &str,
+    task: &str,
+    reason: &str,
+    reconnect: Option<(&str, &str)>,
+) -> Result<()> {
+    ensure!(
+        store.finish_task(room, task, TaskStatus::Failed, Some(reason.to_owned())),
+        "待执行任务已变化。"
+    );
+    if let Some((id, host)) = reconnect {
+        store.connection_question(room, task, reason, id, host)?;
+    }
+    Ok(())
+}
+
+fn validate_coordinator_retry(
+    thread: &crate::bot::BotConversation,
+    live: &LiveTurn,
+    key: &TurnKey,
+    task_id: &str,
+    binding: &str,
+    taken_over: bool,
+) -> Result<BoundTask> {
+    ensure!(thread.id == key.room && !thread.archived, "会话已变化。");
+    ensure!(
+        thread
+            .turns
+            .iter()
+            .any(|turn| turn.id == key.turn && turn.status.is_running()),
+        "本轮已结束，不能自动重试。"
+    );
+    ensure!(
+        settled_round(thread, live, &key.turn) == SettledRound::Review,
+        "本轮状态已变化，不能自动重试。"
+    );
+    let task = thread.task(task_id).context("重试任务已不存在。")?;
+    ensure!(
+        task.turn_id == key.turn && task.status == TaskStatus::Failed,
+        "只能自动重试本轮已确认失败的任务。"
+    );
+    ensure!(!taken_over, "此任务正在等待接管或已在接管终端中。");
+    ensure!(
+        !live.pending.iter().any(|task| task.id == task_id)
+            && !live
+                .connecting
+                .values()
+                .any(|waiting| waiting.task.id == task_id)
+            && !live.retrying.values().any(|task| task.id == task_id),
+        "此任务已排队，不能重复重试。"
+    );
+    ensure!(
+        live.peers
+            .get(&task.bot_id)
+            .is_some_and(|original| original == binding),
+        "助手的原执行配置已变化，不能自动重试。"
+    );
+    if let Some(run_id) = task.run_id.as_deref() {
+        let run = thread
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .context("任务的执行结果未知，不能自动重试。")?;
+        ensure!(
+            run.task_id.as_deref() == Some(task_id)
+                && run.turn_id.as_deref() == Some(key.turn.as_str())
+                && run.bot_id == task.bot_id
+                && matches!(run.status, BotRunStatus::Failed | BotRunStatus::Succeeded)
+                && !live.active.contains(run_id),
+            "任务的执行结果未知或尚未退出，不能自动重试。"
+        );
+    }
+    Ok(BoundTask {
+        id: task_id.to_owned(),
+        binding: binding.to_owned(),
+    })
 }
 
 fn enqueue_plan_tasks(
@@ -1820,6 +2120,274 @@ mod scheduling_tests {
             })
             .collect()
     }
+
+    fn round_fixture(
+        tasks: Vec<serde_json::Value>,
+    ) -> (crate::bot::BotConversation, LiveTurn, TurnKey) {
+        let room = serde_json::from_value(json!({
+            "id":"room", "title":"fixture", "tasks":tasks,
+            "turns":[{"id":"round", "prompt":"work", "status":"running", "started_at":1}]
+        }))
+        .unwrap();
+        let live = LiveTurn {
+            text: "work".into(),
+            model: None,
+            mentions: vec!["one".into()],
+            broadcast: false,
+            peers: HashMap::from([
+                ("one".into(), "original".into()),
+                ("two".into(), "peer".into()),
+            ]),
+            pending: VecDeque::new(),
+            connecting: HashMap::new(),
+            retrying: HashMap::new(),
+            active: HashSet::new(),
+            stopping: false,
+            phase: Phase::Ready,
+        };
+        (room, live, TurnKey::new("room", "round"))
+    }
+
+    #[test]
+    fn ordinary_dispatch_failure_goes_to_review_but_ssh_reconnect_waits_for_user() -> Result<()> {
+        let (room, mut live, key) = round_fixture(vec![
+            task("a", "one", "queued", &[]),
+            task("dependent", "two", "queued", &["a"]),
+        ]);
+        live.pending = pending(&["dependent"]);
+        let mut store = BotStore::default();
+        store.conversations.push(room);
+        record_dispatch_failure(&mut store, &key.room, "a", "CLI executable missing", None)?;
+        let room = &store.conversations[0];
+        assert_eq!(room.task("a").unwrap().status, TaskStatus::Failed);
+        assert!(room.task("a").unwrap().question.is_none());
+        assert_eq!(settled_round(room, &live, &key.turn), SettledRound::Review);
+
+        let (room, live, key) = round_fixture(vec![task("a", "one", "queued", &[])]);
+        store.conversations = vec![room];
+        record_dispatch_failure(
+            &mut store,
+            &key.room,
+            "a",
+            "SSH password required",
+            Some(("ssh-host", "Host")),
+        )?;
+        let room = &store.conversations[0];
+        assert_eq!(room.task("a").unwrap().status, TaskStatus::WaitingUser);
+        assert_eq!(
+            room.task("a")
+                .unwrap()
+                .question
+                .as_ref()
+                .unwrap()
+                .connect_profile
+                .as_deref(),
+            Some("ssh-host")
+        );
+        assert_eq!(settled_round(room, &live, &key.turn), SettledRound::Waiting);
+        Ok(())
+    }
+
+    #[test]
+    fn failure_review_waits_for_workers_and_questions_and_precedes_direct_completion() {
+        let (mut room, mut live, key) = round_fixture(vec![
+            task("a", "one", "failed", &[]),
+            task("peer", "two", "running", &[]),
+        ]);
+        live.active.insert("peer-run".into());
+        assert_eq!(settled_round(&room, &live, &key.turn), SettledRound::Busy);
+        live.active.clear();
+        std::sync::Arc::make_mut(&mut room.tasks[1]).status = TaskStatus::WaitingUser;
+        assert_eq!(
+            settled_round(&room, &live, &key.turn),
+            SettledRound::Waiting
+        );
+        std::sync::Arc::make_mut(&mut room.tasks[1]).status = TaskStatus::Cancelled;
+        assert_eq!(settled_round(&room, &live, &key.turn), SettledRound::Review);
+        live.broadcast = true;
+        assert_eq!(settled_round(&room, &live, &key.turn), SettledRound::Review);
+        std::sync::Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Succeeded;
+        assert_eq!(
+            settled_round(&room, &live, &key.turn),
+            SettledRound::Cancelled
+        );
+        std::sync::Arc::make_mut(&mut room.tasks[1]).status = TaskStatus::Succeeded;
+        assert_eq!(
+            settled_round(&room, &live, &key.turn),
+            SettledRound::Complete
+        );
+        live.mentions.clear();
+        live.broadcast = false;
+        assert_eq!(
+            settled_round(&room, &live, &key.turn),
+            SettledRound::Coordinate
+        );
+    }
+
+    #[test]
+    fn automatic_retry_admission_rejects_changed_bindings_duplicates_takeover_and_uncertain_runs() {
+        let (mut room, mut live, key) = round_fixture(vec![task("a", "one", "failed", &[])]);
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_ok());
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "changed", false).is_err());
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", true).is_err());
+        let other = TurnKey::new("room", "another-turn");
+        assert!(validate_coordinator_retry(&room, &live, &other, "a", "original", false).is_err());
+        live.pending = pending(&["a"]);
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_err());
+        live.pending.clear();
+        std::sync::Arc::make_mut(&mut room.tasks[0]).run_id = Some("unknown".into());
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_err());
+        room.runs.push(std::sync::Arc::new(
+            serde_json::from_value(json!({
+                "id":"unknown", "bot_id":"one", "bot_name":"One", "prompt":"work",
+                "status":"interrupted", "started_at":1, "task_id":"a", "turn_id":"round"
+            }))
+            .unwrap(),
+        ));
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_err());
+        std::sync::Arc::make_mut(&mut room.runs[0]).status = BotRunStatus::Failed;
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_ok());
+        // A confirmed clean exit can still leave a failed task when the worker
+        // reported a blocker or a later continuation failed before launch.
+        std::sync::Arc::make_mut(&mut room.runs[0]).status = BotRunStatus::Succeeded;
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_ok());
+        std::sync::Arc::make_mut(&mut room.runs[0]).status = BotRunStatus::Cancelled;
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_err());
+        std::sync::Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Interrupted;
+        assert!(validate_coordinator_retry(&room, &live, &key, "a", "original", false).is_err());
+    }
+
+    #[test]
+    fn delayed_retry_does_not_block_independent_work_and_ignores_stale_tickets() {
+        let (room, mut live, key) = round_fixture(vec![
+            task("a", "one", "queued", &[]),
+            task("dependent", "two", "queued", &["a"]),
+            task("independent", "two", "queued", &[]),
+        ]);
+        live.pending = pending(&["dependent", "independent"]);
+        live.retrying.insert(
+            42,
+            BoundTask {
+                id: "a".into(),
+                binding: "original".into(),
+            },
+        );
+        assert_eq!(next_runnable(&room, &live.pending, 0), Some(1));
+        assert_eq!(settled_round(&room, &live, &key.turn), SettledRound::Busy);
+        assert!(live.take_retry(41).is_none());
+        live.stopping = true;
+        assert!(live.take_retry(42).is_none());
+        live.stopping = false;
+        let retry = live.take_retry(42).unwrap();
+        assert!(live.take_retry(42).is_none());
+        live.pending.push_back(retry);
+        live.pending.remove(1);
+        assert_eq!(next_runnable(&room, &live.pending, 0), Some(1));
+    }
+
+    #[test]
+    fn stale_planning_results_are_ignored_and_failure_review_reply_cannot_succeed() {
+        let (_, mut live, _) = round_fixture(Vec::new());
+        let (cancel, _cancelled) = oneshot::channel();
+        live.phase = Phase::Planning {
+            attempt: 7,
+            _cancel: cancel,
+            bindings: HashMap::new(),
+            reply: String::new(),
+            failure_review: true,
+        };
+        assert!(!live.is_planning(6));
+        assert!(live.is_planning(7));
+        live.stopping = true;
+        assert!(!live.is_planning(7));
+        live.stopping = false;
+        live.phase = Phase::Ready;
+        assert!(!live.is_planning(7));
+        assert_eq!(
+            coordinator_reply_outcome("CLI", true).0,
+            BotRunStatus::Failed
+        );
+        assert_eq!(
+            coordinator_reply_outcome("CLI", false).0,
+            BotRunStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn admitted_retry_reuses_task_then_unblocks_original_dependency() -> Result<()> {
+        let mut store = BotStore::default();
+        let bot: BotDefinition = serde_json::from_value(json!({
+            "id":"", "name":"Worker", "profile_id":LOCAL_PROFILE, "working_dir":"~"
+        }))?;
+        let bot_id = store.save_definition(bot)?;
+        let room_id = store.create_conversation("fixture")?;
+        let (fixture, mut live, _) = round_fixture(Vec::new());
+        store.conversations[0].turns = fixture.turns;
+        store.conversations[0].members = vec![bot_id.clone()];
+        live.peers = HashMap::from([(bot_id.clone(), "original".into())]);
+        let key = TurnKey::new(&room_id, "round");
+        let assignments = vec![
+            PlannedAssignment {
+                bot_id: bot_id.clone(),
+                task: "first".into(),
+                model: None,
+                depends_on: vec![],
+            },
+            PlannedAssignment {
+                bot_id,
+                task: "then".into(),
+                model: None,
+                depends_on: vec![0],
+            },
+        ];
+        let ids = enqueue_plan_tasks(&mut store, &key, &assignments)?;
+        live.pending = pending(&[&ids[1]]);
+        record_dispatch_failure(
+            &mut store,
+            &room_id,
+            &ids[0],
+            "temporary local launch error",
+            None,
+        )?;
+        let bound = validate_coordinator_retry(
+            &store.conversations[0],
+            &live,
+            &key,
+            &ids[0],
+            "original",
+            false,
+        )?;
+        store.retry_task_by_coordinator(
+            &room_id,
+            &key.turn,
+            &ids[0],
+            "Verify partial work, then retry the local launch",
+        )?;
+        assert_eq!(store.conversations[0].tasks.len(), 2);
+        assert_eq!(
+            store.conversations[0]
+                .task(&ids[0])
+                .unwrap()
+                .coordinator_retries
+                .len(),
+            1
+        );
+        live.pending.push_back(bound);
+        assert_eq!(
+            next_runnable(&store.conversations[0], &live.pending, 0),
+            Some(1)
+        );
+        live.pending.remove(1);
+        let invocation = store.begin_task(&room_id, &ids[0], None)?;
+        assert!(store.finish_run(&room_id, &invocation.run_id, BotRunStatus::Succeeded, None));
+        assert_eq!(
+            next_runnable(&store.conversations[0], &live.pending, 0),
+            Some(0)
+        );
+        assert!(store.conversations[0].failure_review(&key.turn).is_none());
+        Ok(())
+    }
+
     #[test]
     fn restored_peer_work_keeps_addressed_models_away_from_coordinator() {
         let bot: BotDefinition = serde_json::from_value(

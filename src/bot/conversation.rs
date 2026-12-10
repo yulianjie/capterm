@@ -321,7 +321,18 @@ impl BotConversation {
                 .rev()
                 .filter(|run| run.turn_id.as_deref() == Some(&turn.id))
             {
-                if !push(coordinator_run_line(run, &turn.id, is_current, run_budget)) {
+                let retry = run
+                    .task_id
+                    .as_deref()
+                    .and_then(|id| self.task(id))
+                    .and_then(|task| {
+                        task.coordinator_retries
+                            .iter()
+                            .find(|retry| retry.run_id.as_deref() == Some(&run.id))
+                    });
+                if !push(coordinator_run_line(
+                    run, &turn.id, is_current, run_budget, retry,
+                )) {
                     break 'history;
                 }
             }
@@ -355,7 +366,13 @@ impl BotConversation {
     }
 }
 
-fn coordinator_run_line(run: &BotRun, turn: &str, current: bool, budget: usize) -> String {
+fn coordinator_run_line(
+    run: &BotRun,
+    turn: &str,
+    current: bool,
+    budget: usize,
+    retry: Option<&super::board::CoordinatorRetry>,
+) -> String {
     const ELLIPSIS_BYTES: usize = '…'.len_utf8();
     let assistant = excerpt_head(&run.bot_name, 96);
     let mut task_limit = 1600.min(budget / 4);
@@ -381,6 +398,11 @@ fn coordinator_run_line(run: &BotRun, turn: &str, current: bool, budget: usize) 
             "status": run.status.label(),
             "result": result,
             "current_turn": current,
+            "coordinator_retry": retry.map(|retry| serde_json::json!({
+                "previous_run_id": retry.previous_run_id,
+                "cause": retry.cause.as_deref().map(|text| excerpt_head(text, task_limit / 4)),
+                "instructions": excerpt_head(&retry.instructions, task_limit / 2),
+            })),
         })
         .to_string();
         if line.len() < budget || (task_limit < ELLIPSIS_BYTES && result_limit < ELLIPSIS_BYTES) {
