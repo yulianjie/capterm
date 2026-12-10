@@ -39,7 +39,8 @@ export const boards = [
   { file: '24-startup-mode-dark', page: 'startup.html', query: 'theme=dark', size: [1024, 640] },
   { file: '25-bot-project-dark', page: 'bot.html', query: 'scene=group&theme=dark&dialog=project&environment=ssh', size: [1024, 720] },
   { file: '26-bot-archive-light', page: 'bot.html', query: 'scene=done&theme=light&archive=1&projects=expanded', size: [1024, 720] },
-  { file: '27-bot-project-folders-light', page: 'bot.html', query: 'scene=done&theme=light&projects=expanded', size: [1280, 820] }
+  { file: '27-bot-project-folders-light', page: 'bot.html', query: 'scene=done&theme=light&projects=expanded', size: [1280, 820] },
+  { file: '28-bot-image-attachments-light', page: 'bot.html', query: 'scene=done&theme=light&project=capterm&attachment=1', size: [1280, 820] }
 ];
 
 const candidates = [

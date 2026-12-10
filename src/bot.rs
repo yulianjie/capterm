@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::config::{self, ConnectionProfile, Protocol};
 
+pub(crate) mod attachments;
 pub(crate) mod avatar_image;
 pub(crate) mod board;
 mod cli;
@@ -818,9 +819,7 @@ fn is_default_project(id: &str) -> bool {
 pub(crate) struct BotInvocation {
     pub(crate) run_id: String,
     pub(crate) cli: BotCli,
-    pub(crate) command: String,
-    pub(crate) input: Vec<u8>,
-    pub(crate) native: Option<NativeInvocation>,
+    pub(crate) native: NativeInvocation,
 }
 
 struct RunRequest<'a> {
@@ -1692,18 +1691,10 @@ impl BotStore {
             bot.bypass_permissions,
             input,
         )?;
-        let (command, input, native) = if profile.is_some() {
-            (
-                invocation.remote_command(&bot.working_dir),
-                invocation.input,
-                None,
-            )
-        } else {
-            (String::new(), Vec::new(), Some(invocation))
-        };
 
         if conversation.runs.is_empty() && conversation.title == DEFAULT_TITLE {
-            let title = prompt
+            let label = attachments::message_label(&prompt);
+            let title = label
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
@@ -1769,9 +1760,7 @@ impl BotStore {
         Ok(BotInvocation {
             run_id,
             cli: bot.cli,
-            command,
-            input,
-            native,
+            native: invocation,
         })
     }
 

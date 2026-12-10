@@ -1269,7 +1269,7 @@ impl BotStore {
 }
 
 fn task_title(request: &str) -> String {
-    request
+    super::attachments::message_label(request)
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())

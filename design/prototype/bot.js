@@ -156,6 +156,7 @@
     search: '',
     room: convs.find((c) => c.project === defaultProject && c.archived === P.has('archive'))?.id,
     drafts: new Map(),
+    draftImages: new Map(),
     nsec: { wait: true, projects: true, bots: true, hidden: false },
     tgroup: {},
     graph: null,                       // null = 按高度档默认
@@ -662,9 +663,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     }
     else if (conv.created) {
       const transcript = conv.transcript || [];
-      const messages = (conv.messages || []).map((body) => ({ author: 'me', body, time: '刚刚' }));
-      th.innerHTML = [...transcript, ...messages].map(({ author, body, time }, i) =>
-        msg(`prototype-message-${i}`, author, { to: author === 'me' ? toCoord() : '', body: esc(body), time })
+      const messages = (conv.messages || []).map(({ body, images }) => ({ author: 'me', body, images, time: '刚刚' }));
+      th.innerHTML = [...transcript, ...messages].map(({ author, body, time, images }, i) =>
+        msg(`prototype-message-${i}`, author, { to: author === 'me' ? toCoord() : '', body: imageAttachments(images) + esc(body), time })
       ).join('') || `<p class="new-room-empty">${conv.preview === '暂无消息' ? '与主助手开始对话' : esc(conv.preview)}</p>`;
     }
     else th.innerHTML = SCENE === 'done' ? threadDone() : threadLive();
@@ -728,6 +729,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     $('#cmp-to').innerHTML = cmpTo(text);
     $('#cmp-context-slot').innerHTML = cmpContext(text);
   }
+  function imageAttachments(images = [], draft = false) {
+    if (!images.length) return '';
+    return `<div class="image-attachments${draft ? ' cmp-images' : ''}">${images.map((src, i) => `
+      <div class="image-attachment">
+        <button class="image-open" data-act="image-open" data-image="${esc(src)}" aria-label="查看图片 ${i + 1}">
+          <img src="${esc(src)}" alt="图片 ${i + 1}">
+        </button>
+        ${draft ? `<button class="image-remove" data-act="image-remove" data-index="${i}" aria-label="移除图片 ${i + 1}">${ic('x', 'sm')}</button>` : ''}
+      </div>`).join('')}</div>`;
+  }
   function renderComposer() {
     const el = $('#composer');
     const old = $('#cmp-input');
@@ -743,7 +754,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     el.innerHTML = `<div class="cmp-grip" data-split="cmp" role="separator" aria-orientation="horizontal" aria-label="调整输入框高度" tabindex="0" title="拖动调整输入框高度，双击恢复自动"></div>
       <div class="cmp">
         <div class="cmp-to" id="cmp-to">${cmpTo(val)}</div>
-        <div class="cmp-box"><textarea id="cmp-input" rows="1" placeholder="${SCENE === 'dm' ? '给 ops-dev 派活…' : '输入消息，@ 指定负责人…'}" aria-label="消息">${esc(val)}</textarea><button class="icon-btn sm expand" data-act="cmp-big" title="${S.cmpBig ? '收起编辑器' : '展开编辑器'}">${ic(S.cmpBig ? 'minimize-2' : 'maximize-2', 'sm')}</button>
+        <div class="cmp-box">${imageAttachments(S.draftImages.get(S.room), true)}<textarea id="cmp-input" rows="1" placeholder="${SCENE === 'dm' ? '给 ops-dev 派活…' : '输入消息，@ 指定负责人…'}" aria-label="消息">${esc(val)}</textarea><button class="icon-btn sm expand" data-act="cmp-big" title="${S.cmpBig ? '收起编辑器' : '展开编辑器'}">${ic(S.cmpBig ? 'minimize-2' : 'maximize-2', 'sm')}</button>
         <div class="cmp-tools">
           ${xs ? `<button class="icon-btn" data-act="plus-menu" title="@ 成员、模型、附件">${ic('plus')}</button>`
             : `<button class="btn ghost" data-act="at-menu">${ic('at-sign', 'sm')}成员</button><button class="btn ghost">${ic('sparkles', 'sm')}模型：默认${ic('chevron-down', 'xs')}</button><button class="btn ghost">${ic('paperclip', 'sm')}附件</button>`}
@@ -755,14 +766,19 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         </div></div>
       </div>`;
     sizeTextarea();
-    if (focused) $('#cmp-input').focus();
+    if (focused) {
+      const next = $('#cmp-input');
+      next.focus();
+      next.setSelectionRange(old.selectionStart, old.selectionEnd);
+    }
   }
   function sizeTextarea() {
     const ta = $('#cmp-input');
     if (!ta) return;
     const flowH = $('#flow').clientHeight;
-    if (S.cmpBig) { ta.style.maxHeight = 'none'; ta.style.height = Math.max(80, Math.round(flowH * 0.7 - 84)) + 'px'; return; }
-    if (S.cmpH) { ta.style.maxHeight = 'none'; ta.style.height = clamp(S.cmpH, 40, Math.round(flowH * 0.5 - 84)) + 'px'; return; }
+    const attachments = $('.cmp-images')?.offsetHeight || 0;
+    if (S.cmpBig) { ta.style.maxHeight = 'none'; ta.style.height = Math.max(80, Math.round(flowH * 0.7 - 84 - attachments)) + 'px'; return; }
+    if (S.cmpH) { ta.style.maxHeight = 'none'; ta.style.height = clamp(S.cmpH, 40, Math.round(flowH * 0.5 - 84 - attachments)) + 'px'; return; }
     const lines = { tall: 8, mid: 6, short: 4 }[S.htier];
     const max = lines * 20 + 12;
     ta.style.maxHeight = max + 'px';
@@ -1544,17 +1560,34 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       closeForm();
       renderAll();
     },
-    'dlg-close': closeForm
+    'dlg-close': closeForm,
+    'image-remove': (a) => {
+      const images = S.draftImages.get(S.room);
+      const [removed] = images.splice(Number(a.dataset.index), 1);
+      if (removed.startsWith('blob:')) URL.revokeObjectURL(removed);
+      renderComposer();
+      $('#cmp-input').focus();
+    },
+    'image-open': (a) => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'image-preview';
+      dialog.setAttribute('aria-label', '查看图片');
+      dialog.innerHTML = `<form method="dialog"><button class="btn" autofocus>关闭</button></form><img src="${esc(a.dataset.image)}" alt="图片预览">`;
+      dialog.addEventListener('close', () => dialog.remove(), { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+    }
   };
   function send() {
     const ta = $('#cmp-input');
     if (!ta) return;
-    if (!ta.value.trim()) { ta.focus(); return; }
+    const images = S.draftImages.get(S.room) || [];
+    if (!ta.value.trim() && !images.length) { ta.focus(); return; }
     const current = room();
     if (SCENE !== 'dm' && current.messages) {
       const message = ta.value.trim();
-      current.messages.push(message);
-      current.preview = message;
+      current.messages.push({ body: message, images });
+      current.preview = message || '图片';
       renderNav();
       renderThread();
       jumpLatest();
@@ -1562,9 +1595,18 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       toast('原型不发送消息。发送对象：' + $('.cmp-destination').textContent.trim());
     }
     ta.value = '';
-    updateComposerRouting('');
-    sizeTextarea();
+    S.draftImages.delete(S.room);
+    renderComposer();
+    $('#cmp-input').focus();
   }
+  document.addEventListener('paste', (e) => {
+    if (e.target.id !== 'cmp-input') return;
+    const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    S.draftImages.set(S.room, [...(S.draftImages.get(S.room) || []), ...files.map((f) => URL.createObjectURL(f))]);
+    renderComposer();
+  });
   document.addEventListener('click', (e) => {
     const menuHit = S.menu && S.menu.contains(e.target) ? S.menu : null;
     if (S.menu && !menuHit && !e.target.closest('[data-act$="menu"]')) closeMenu();
@@ -1627,7 +1669,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (e.ctrlKey && e.shiftKey && k === 'l') { e.preventDefault(); toggleTheme(); }
     else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); ACT.new(); }
     else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input')?.focus(); }
-    else if (e.key === 'Escape') closeTop();
+    else if (e.key === 'Escape' && !$('.image-preview[open]')) closeTop();
     else if (e.target.id === 'cmp-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
     else if (e.target.matches && e.target.matches('[data-split]')) splitKey(e);
     else if (k === '0' && !/INPUT|TEXTAREA/.test(e.target.tagName) && $('.gbody')) { S.zoom = null; S.pan = { x: 0, y: 0 }; $$('.gbody').forEach(fitGraph); }
@@ -1795,6 +1837,12 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   });
 
   function init() {
+    if (P.has('attachment') && room().created) {
+      room().messages.push({ body: '这是桌面窄窗的截图。请检查会话导航。', images: ['../exports/16-bot-compact-light.png'] });
+      S.draftImages.set(S.room, ['../exports/13-bot-task-dark.png']);
+      S.drafts.set(S.room, '请也检查深色主题下的任务详情。');
+    }
+
     S.tier = stepTier(TIERS, TMIN, null, innerWidth);
     S.htier = stepTier(HTS, HMIN, null, innerHeight);
     if (FL === 'open' && (S.tier === 's' || S.tier === 'xs')) S.navOverlay = true;

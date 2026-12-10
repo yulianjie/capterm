@@ -202,8 +202,7 @@ impl Workbench {
                 );
                 if thread.turns.is_empty() && thread.runs.is_empty() && thread.title == "新会话"
                 {
-                    thread.title = addressed
-                        .text
+                    thread.title = crate::bot::attachments::message_label(&addressed.text)
                         .lines()
                         .next()
                         .unwrap_or_default()
@@ -2018,7 +2017,7 @@ process.stdin.on('end', async () => {
         for bot in &bots {
             let id = store.enqueue_task(&room, &turn, bot, "fixture", None, TaskCaller::User)?;
             let mut invocation = store.begin_task(&room, &id, None)?;
-            invocation.native.as_mut().unwrap().input = id.as_bytes().to_vec();
+            invocation.native.input = id.as_bytes().to_vec();
             task_ids.push(id);
             invocations.push(invocation);
         }
@@ -2032,7 +2031,7 @@ process.stdin.on('end', async () => {
             let result = crate::bot::worker::run_local(
                 BotCli::Codex,
                 cwd,
-                invocation.native.unwrap(),
+                invocation.native,
                 cancelled,
                 move |event| {
                     let capture = capture.clone();
@@ -2073,8 +2072,6 @@ process.stdin.on('end', async () => {
         assert!(
             resumed
                 .native
-                .as_ref()
-                .unwrap()
                 .args
                 .windows(2)
                 .any(|pair| pair == ["resume", &task_ids[0]])

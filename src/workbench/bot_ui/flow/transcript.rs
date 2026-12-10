@@ -547,7 +547,7 @@ impl Workbench {
                         .child(flow_chevron(false, p))
                         .child(heading(format!("第 {number} 轮")).flex_shrink_0())
                         .child(
-                            muted(format!("你：{}", preview(&turn.prompt, 120)), p)
+                            muted(format!("你：{}", preview(&crate::bot::attachments::message_label(&turn.prompt), 120)), p)
                                 .flex_1()
                                 .min_w_0()
                                 .truncate(),
@@ -954,6 +954,8 @@ impl Workbench {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let images = crate::bot::attachments::message_images(text);
+        let text = crate::bot::attachments::message_text(text);
         row()
             .items_start()
             .gap(px(10.))
@@ -987,7 +989,9 @@ impl Workbench {
                             ),
                     )
                     .child(
-                        div()
+                        col()
+                            .min_w_0()
+                            .gap(px(5.))
                             .rounded(px(8.))
                             .bg(p
                                 .accent
@@ -995,7 +999,17 @@ impl Workbench {
                             .px(px(12.))
                             .pt(px(7.))
                             .pb(px(8.))
-                            .child(self.flow_markdown(id, text, false, p, cx)),
+                            .children(self.bot_image_attachments(
+                                &id,
+                                &images,
+                                false,
+                                avatar_size < 28.,
+                                p,
+                                cx,
+                            ))
+                            .when(!text.trim().is_empty(), |bubble| {
+                                bubble.child(self.flow_markdown(id, text.trim_end(), false, p, cx))
+                            }),
                     ),
             )
     }

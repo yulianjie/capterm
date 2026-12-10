@@ -417,14 +417,14 @@ fn quotes_remote_paths_and_sends_user_input_only_to_stdin() -> Result<()> {
     let prompt = "--resume\n$(printf 'prompt is data')";
     let invocation = store.begin_run_on_profile(&room, &id, prompt, &profile())?;
 
-    assert_eq!(invocation.input, prompt.as_bytes());
+    let run = &store.conversations[0].runs[0];
+    assert_eq!(invocation.native.input, prompt.as_bytes());
     assert_eq!(
-        invocation.command,
+        invocation.native.remote_command(&run.working_dir),
         "CDPATH= cd \"${HOME:?}\"/'dev box'\\''s $HOME' && PATH='/opt/CLI'\\''s':\"${PATH:-/usr/bin:/bin}\" && export PATH && exec '/opt/CLI'\\''s/$(printf fake)' 'exec' '--json' '--color' 'never' '--skip-git-repo-check' '-'"
     );
     assert_eq!(shell_path("-", true), "'./-'");
     assert_eq!(store.conversations[0].title, "--resume");
-    let run = &store.conversations[0].runs[0];
     assert_eq!(run.target, "user@dev.example.test:22");
     assert_eq!(run.working_dir, "~/dev box's $HOME");
     Ok(())
@@ -462,8 +462,13 @@ fn keeps_separate_native_sessions_and_passes_history_between_bots() -> Result<()
     assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
 
     let second = store.begin_run_on_profile(&room, &claude, "Second task", &profile)?;
-    assert!(!second.command.contains("--resume"));
-    let input = String::from_utf8(second.input)?;
+    assert!(
+        !second
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("--resume")
+    );
+    let input = String::from_utf8(second.native.input)?;
     assert!(input.contains("First task") && input.contains("First reply"));
     assert!(input.ends_with("Second task"));
 
@@ -488,10 +493,11 @@ fn keeps_separate_native_sessions_and_passes_history_between_bots() -> Result<()
     let codex_followup = store.begin_run_on_profile(&room, &codex, "Codex follow-up", &profile)?;
     assert!(
         codex_followup
-            .command
+            .native
+            .remote_command("~/dev box's $HOME")
             .ends_with(&format!("'resume' '{CODEX_SESSION}' '-'"))
     );
-    let input = String::from_utf8(codex_followup.input)?;
+    let input = String::from_utf8(codex_followup.native.input)?;
     assert!(input.contains("Second reply") && !input.contains("First reply"));
 
     // Another bot can work concurrently in the same room, with its own session.
@@ -499,7 +505,8 @@ fn keeps_separate_native_sessions_and_passes_history_between_bots() -> Result<()
         store.begin_run_on_profile(&room, &claude, "Claude follow-up", &profile)?;
     assert!(
         claude_followup
-            .command
+            .native
+            .remote_command("~/dev box's $HOME")
             .ends_with(&format!("'--resume' '{CLAUDE_SESSION}'"))
     );
 
@@ -512,8 +519,13 @@ fn keeps_separate_native_sessions_and_passes_history_between_bots() -> Result<()
     let mut changed = profile;
     changed.host = "other.example.test".into();
     let reopened = store.begin_run_on_profile(&room, &codex, "Changed machine", &changed)?;
-    assert!(!reopened.command.contains("resume"));
-    assert!(String::from_utf8(reopened.input)?.contains("Second reply"));
+    assert!(
+        !reopened
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("resume")
+    );
+    assert!(String::from_utf8(reopened.native.input)?.contains("Second reply"));
     Ok(())
 }
 
@@ -562,8 +574,13 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
     );
 
     let next = loaded.begin_run_on_profile(&room, &id, "continue", &profile())?;
-    assert!(!next.command.contains("resume"));
-    assert!(String::from_utf8(next.input)?.contains("partial answer"));
+    assert!(
+        !next
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("resume")
+    );
+    assert!(String::from_utf8(next.native.input)?.contains("partial answer"));
     Ok(())
 }
 
@@ -687,7 +704,8 @@ fn custom_agent_streams_split_utf8_and_keeps_bounded_history() -> Result<()> {
     let first = store.begin_run_on_profile(&room, &id, "Explain", &profile())?;
     assert!(
         first
-            .command
+            .native
+            .remote_command("~/dev box's $HOME")
             .ends_with("exec \"${HOME:?}\"/'tools/custom script'")
     );
     let run = store.run_mut(&room, &first.run_id).unwrap();
@@ -708,10 +726,13 @@ fn custom_agent_streams_split_utf8_and_keeps_bounded_history() -> Result<()> {
     assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
 
     let second = store.begin_run_on_profile(&room, &id, "Clarify", &profile())?;
-    let input = String::from_utf8(second.input)?;
+    let input = std::str::from_utf8(&second.native.input)?;
     assert!(input.contains(" result") && input.ends_with("Clarify"));
     assert!(input.len() <= MAX_CONTEXT_BYTES + 200);
-    assert_eq!(first.command, second.command);
+    assert_eq!(
+        first.native.remote_command("~/dev box's $HOME"),
+        second.native.remote_command("~/dev box's $HOME")
+    );
     Ok(())
 }
 
@@ -759,8 +780,13 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
     let run = store.run_mut(&room, &first.run_id).unwrap();
     assert_eq!(run.model.as_deref(), Some("provider/model-a"));
     assert_eq!(run.turn_id.as_deref(), Some("t1"));
-    assert!(String::from_utf8(first.input)?.contains("Review patches"));
-    assert!(first.command.contains("'--model' 'provider/model-a'"));
+    assert!(std::str::from_utf8(&first.native.input)?.contains("Review patches"));
+    assert!(
+        first
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("'--model' 'provider/model-a'")
+    );
     let mut parser = BotOutputParser::new(first.cli);
     parser.stdout(
         run,
@@ -819,9 +845,19 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
     )?;
     let run = store.run_mut(&room, &second.run_id).unwrap();
     assert_eq!(run.model.as_deref(), Some("provider/model-b"));
-    assert!(second.command.contains("'--model' 'provider/model-b'"));
-    assert!(!second.command.contains("ses_alpha"));
-    let input = String::from_utf8(second.input)?;
+    assert!(
+        second
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("'--model' 'provider/model-b'")
+    );
+    assert!(
+        !second
+            .native
+            .remote_command("~/dev box's $HOME")
+            .contains("ses_alpha")
+    );
+    let input = String::from_utf8(second.native.input)?;
     assert!(input.contains("First result"));
     assert!(
         input.contains("Earlier local-only question")
@@ -832,8 +868,12 @@ fn assistant_settings_and_model_overrides_preserve_native_context() -> Result<()
     assert!(store.finish_run(&room, &second.run_id, BotRunStatus::Succeeded, None));
 
     let back = store.begin_run_for_turn(&room, &id, "Third", &profile, Some("t3"), None)?;
-    assert!(back.command.contains("'--session' 'ses_alpha'"));
-    let input = String::from_utf8(back.input)?;
+    assert!(
+        back.native
+            .remote_command("~/dev box's $HOME")
+            .contains("'--session' 'ses_alpha'")
+    );
+    let input = String::from_utf8(back.native.input)?;
     assert!(input.contains("Second result") && !input.contains("First result"));
     assert!(
         input.find("Earlier local-only answer").unwrap() < input.find("Second result").unwrap()
@@ -1214,7 +1254,7 @@ fn answer_resumes_the_exact_task_session() -> Result<()> {
     let row = store.conversations[0].task(&id).unwrap();
     assert_eq!(row.answered_questions.len(), 1);
     assert_eq!(row.answered_questions[0].answer.as_deref(), Some("Yes"));
-    let resumed = next.native.unwrap();
+    let resumed = next.native;
     assert!(resumed.args.iter().any(|arg| arg == SESSION));
     assert!(String::from_utf8(resumed.input)?.contains("Yes"));
     assert_eq!(store.conversations[0].task(&id).unwrap().seq, 1);
@@ -1231,7 +1271,7 @@ fn retry_without_a_native_session_starts_fresh() -> Result<()> {
     let first = store.begin_task(&room, &id, None)?;
     store.finish_run(&room, &first.run_id, BotRunStatus::Interrupted, None);
     store.retry_task(&room, &id)?;
-    let resumed = store.begin_task(&room, &id, None)?.native.unwrap();
+    let resumed = store.begin_task(&room, &id, None)?.native;
     assert!(!resumed.args.iter().any(|arg| arg == "resume"));
     assert!(String::from_utf8(resumed.input)?.contains("Build"));
     Ok(())
@@ -1371,7 +1411,7 @@ fn board_tasks_share_an_assistant_without_sharing_a_live_or_completed_cli_sessio
     );
     assert!(store.finish_run(&room, &b.run_id, BotRunStatus::Succeeded, None));
     let c = store.begin_task(&room, &third, None)?;
-    assert!(!c.native.unwrap().args.iter().any(|arg| arg == session));
+    assert!(!c.native.args.iter().any(|arg| arg == session));
     assert_eq!(
         store.conversations[0].task(&first).unwrap().status,
         TaskStatus::Running
@@ -1543,7 +1583,7 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
     )?;
     assert_ne!(Uuid::parse_str(&root)?, Uuid::parse_str(&other_task)?);
     let alpha_invocation = store.begin_task(&room, &root, None)?;
-    let native = alpha_invocation.native.unwrap();
+    let native = alpha_invocation.native;
     let snapshot = String::from_utf8(native.input)?;
     assert!(snapshot.contains(&root) && snapshot.contains(&alpha_invocation.run_id));
     assert!(snapshot.contains("@Beta Bot"));
@@ -1642,7 +1682,7 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
     );
 
     let beta_invocation = store.begin_task(&room, &child, None)?;
-    let snapshot = String::from_utf8(beta_invocation.native.unwrap().input)?;
+    let snapshot = String::from_utf8(beta_invocation.native.input)?;
     assert!(
         snapshot.contains(&root)
             && snapshot.contains(&child)
@@ -1712,7 +1752,7 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
     );
     assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
     let next = store.begin_task(&room, &child, None)?;
-    let next_input = String::from_utf8(next.native.unwrap().input)?;
+    let next_input = String::from_utf8(next.native.input)?;
     assert!(next_input.contains(&root) && next_input.contains(&child));
     assert!(next_input.contains("Continue after reading"));
     let WorkerActionEffect::Refresh(second_refresh) = store.apply_worker_action(
@@ -1896,7 +1936,7 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
         TaskCaller::User,
     )?;
     let invocation = store.begin_task(&room, &task, None)?;
-    let input = String::from_utf8(invocation.native.unwrap().input)?;
+    let input = String::from_utf8(invocation.native.input)?;
     assert!(
         input.contains("original user request")
             && input.contains("Use alternate-model for a separate second check.")

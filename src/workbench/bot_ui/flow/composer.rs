@@ -31,6 +31,7 @@ impl Workbench {
                 .child(muted("恢复会话后可继续发送消息", p).text_size(ui_text(12.)));
         }
         let input = self.bot_ui.composer.read(cx);
+        let paste_owner = cx.weak_entity();
         let value = input.value();
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
         let replying = self.bot_ui.flow.reply.as_ref();
@@ -145,13 +146,20 @@ impl Workbench {
         };
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
+        let compact_images = minimal || height < 600.;
+        let images = &self.bot_ui.images;
+        let image_band = if images.is_empty() {
+            0.
+        } else {
+            f32::from(super::attachments::attachment_height(compact_images)) + 8.
+        };
         let composer_h = if expanded {
-            Some(((height - 40.) * 0.7 - 76.).max(40.))
+            Some(((height - 40.) * 0.7 - 76. - image_band).max(40.))
         } else {
             self.settings
                 .bot_layout
                 .composer_height
-                .map(|h| h.clamp(40., ((height - 40.) * 0.5 - 76.).max(40.)))
+                .map(|h| h.clamp(40., ((height - 40.) * 0.5 - 76. - image_band).max(40.)))
         };
         let mention_h = (height * 0.42)
             .min(330.)
@@ -267,9 +275,50 @@ impl Workbench {
                                     .relative()
                                     .w_full()
                                     .min_w_0()
+                                    .children(self.bot_image_attachments(
+                                        "bot-composer",
+                                        images,
+                                        true,
+                                        compact_images,
+                                        p,
+                                        cx,
+                                    ))
                                     .child(
                                         Textarea::new(&self.bot_ui.composer)
                                             .aria_label("Bot 会话输入栏")
+                                            .on_paste(move |clipboard, _, cx| {
+                                                let Some(image) = clipboard
+                                                    .entries
+                                                    .iter()
+                                                    .find_map(|entry| match entry {
+                                                        ClipboardEntry::Image(image)
+                                                            if !image.bytes.is_empty() =>
+                                                        {
+                                                            Some(image)
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                else {
+                                                    return false;
+                                                };
+                                                paste_owner
+                                                    .update(cx, |view, cx| {
+                                                        match crate::bot::attachments::save_image(
+                                                            image,
+                                                        ) {
+                                                            Ok(image) => {
+                                                                view.bot_ui.images.push(image);
+                                                                view.bot_ui.error = None;
+                                                                cx.notify();
+                                                            }
+                                                            Err(error) => view.show_bot_ui_error(
+                                                                format!("粘贴图片失败 · {error:#}"),
+                                                                cx,
+                                                            ),
+                                                        }
+                                                    })
+                                                    .is_ok()
+                                            })
                                             .appearance(false)
                                             .bordered(false)
                                             .w_full()

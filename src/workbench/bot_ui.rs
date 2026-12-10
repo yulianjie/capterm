@@ -23,11 +23,13 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Theme, WindowExt};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::bot::attachments::{ImageAttachment, image_message};
 use crate::bot::conversation::{MainTurn, mention, parse_message};
 use crate::bot::{
     ActivityKind, BotActivity, BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus,
@@ -68,6 +70,7 @@ fn visible_run_activity(
 pub(super) struct BotWorkspaceUi {
     active: Option<String>,
     composer: Entity<TextareaState>,
+    images: Vec<ImageAttachment>,
     model: Entity<InputState>,
     show_model: bool,
     drafts: HashMap<String, BotDraft>,
@@ -88,6 +91,7 @@ pub(super) struct BotWorkspaceUi {
 #[derive(Default)]
 struct BotDraft {
     message: String,
+    images: Vec<ImageAttachment>,
     model: String,
     reply: Option<(String, String, String)>,
 }
@@ -140,6 +144,7 @@ impl BotWorkspaceUi {
             search,
             _search_events: search_events,
             composer,
+            images: Vec::new(),
             model,
             show_model: false,
             drafts: HashMap::new(),
@@ -324,10 +329,15 @@ impl Workbench {
             let draft = BotDraft {
                 reply: ui.flow.reply.take(),
                 message: ui.composer.read(cx).value().to_string(),
+                images: std::mem::take(&mut ui.images),
                 model: ui.model.read(cx).value().to_string(),
             };
             let previous_key = previous.unwrap_or_else(|| format!("project:{previous_project}"));
-            if draft.message.is_empty() && draft.model.is_empty() && draft.reply.is_none() {
+            if draft.message.is_empty()
+                && draft.images.is_empty()
+                && draft.model.is_empty()
+                && draft.reply.is_none()
+            {
                 ui.drafts.remove(&previous_key);
             } else {
                 ui.drafts.insert(previous_key, draft);
@@ -337,6 +347,7 @@ impl Workbench {
                 .clone()
                 .unwrap_or_else(|| format!("project:{next_project}"));
             let draft = ui.drafts.remove(&next_key).unwrap_or_default();
+            ui.images = draft.images;
             ui.show_model = !draft.model.is_empty();
             ui.composer
                 .update(cx, |input, cx| input.set_value(draft.message, window, cx));
@@ -402,7 +413,8 @@ impl Workbench {
         {
             return;
         }
-        let prompt = self.bot_ui.composer.read(cx).value();
+        let value = self.bot_ui.composer.read(cx).value();
+        let prompt = image_message(&value, &self.bot_ui.images);
         if prompt.trim().is_empty() {
             self.focus_bot_composer(window, cx);
             return;
@@ -424,6 +436,7 @@ impl Workbench {
                 Ok(()) => {
                     self.bot_ui.flow.reply = None;
                     self.bot_ui.error = None;
+                    self.bot_ui.images.clear();
                     self.bot_ui
                         .composer
                         .update(cx, |input, cx| input.clean(window, cx));
@@ -459,6 +472,7 @@ impl Workbench {
         ) {
             Ok(()) => {
                 self.bot_ui.error = None;
+                self.bot_ui.images.clear();
                 self.bot_ui
                     .composer
                     .update(cx, |input, cx| input.clean(window, cx));

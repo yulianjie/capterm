@@ -255,6 +255,7 @@ Grok Bot 把 AI 助手当作「队友」：每个 Bot 有自己的角色和计�
 - **新消息的历史余量**：向主助手、私聊助手或 @ 助手发新消息时，圆环表示 CapTerm 选取近期历史的字节预算。新会话显示空圈，输入框草稿有自己的请求空间。
 - **任务回复的模型上下文**：回复任务时，圆环使用该任务原生 CLI 会话的 token 用量和窗口大小。换回复对象时同步切换，退出回复后回到新消息的历史余量。
 - **输入框**：按高度档自动增高，最多 8 / 6 / 4 行；拖动输入栏上沿可以手动设定高度（输入框最小 40px，整个输入栏最高为协作流的 50%），双击上沿恢复自动；右上角「展开编辑器」把输入栏拉到协作流高度的 70%，适合写长提示词。
+- **图片附件**：在输入框粘贴图片后，圆角框内先出现一排真实缩略图，文字输入区紧随其下。缩略图为 112 × 88 px，窄窗或矮窗为 88 × 68 px，按原比例完整显示；多图横向排列，超出宽度可以左右滚动。每张图右上角有独立的「移除图片」按钮，点击图片可放大查看。图片随当前会话草稿保存，可以和文字一起发，也可以只发图片。发送后，原图缩略图出现在同一条用户消息的文字之前。
 - **工具**：和输入框在同一个圆角框里，位于文字下方一行：@ 成员、模型（默认 / 指定）、附件（本机文件插入路径）；右侧「发送」，本轮运行中时旁边多一个「停止本轮」。最小档工具收进「＋」菜单，「停止本轮」和「发送」只留图标。
 - **@ 菜单**：输入 @ 或点「@ 成员」时弹出，分「成员」「其他助手（发送后邀请）」两组，最后是 `@全体`（每个成员各自回应）；每项显示头像、名字、角色和状态，上下键选择，选中后替换刚输入的 @。
 
@@ -489,6 +490,7 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@验�
 | 25 | 添加项目 · 深色 | 1024 × 720 | `scene=group&theme=dark&dialog=project&environment=ssh` | 选用已保存的 SSH 连接并指定目录 |
 | 26 | 已归档会话 · 浅色 | 1024 × 720 | `scene=done&theme=light&archive=1&projects=expanded` | 项目范围内的归档列表、查看历史与恢复 |
 | 27 | 项目文件夹 · 浅色 | 1280 × 820 | `scene=done&theme=light&projects=expanded` | 多个项目同时展开，子行会话与每个项目的操作 |
+| 28 | Bot 图片附件 · 浅色 | 1280 × 820 | `scene=done&theme=light&project=capterm&attachment=1` | 草稿和已发送消息中的实际图片、移除与放大入口 |
 
 ![12 协作会话](exports/12-bot-group-light.png)
 ![13 任务详情](exports/13-bot-task-dark.png)
@@ -505,6 +507,7 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@验�
 ![25 添加项目](exports/25-bot-project-dark.png)
 ![26 已归档会话](exports/26-bot-archive-light.png)
 ![27 项目文件夹](exports/27-bot-project-folders-light.png)
+![28 Bot 图片附件](exports/28-bot-image-attachments-light.png)
 
 ## 15. 待确认
 

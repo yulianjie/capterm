@@ -2,6 +2,7 @@ use super::*;
 use crate::bot::board::{BoardTask, TaskCaller, TaskStatus};
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 
+mod attachments;
 mod cards;
 mod composer;
 mod progress;

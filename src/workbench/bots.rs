@@ -449,13 +449,22 @@ impl Workbench {
         task_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<String> {
-        let task = self
+        let room = self
             .bot_store
             .conversations
             .iter()
             .find(|r| r.id == thread)
-            .and_then(|r| r.task(task_id))
-            .context("任务已不存在。")?;
+            .context("会话已不存在。")?;
+        let task = room.task(task_id).context("任务已不存在。")?;
+        let mut attachment_source = room
+            .turns
+            .iter()
+            .find(|turn| turn.id == task.turn_id)
+            .map_or_else(String::new, |turn| turn.prompt.clone());
+        if let Some(continuation) = &task.continuation {
+            attachment_source.push('\n');
+            attachment_source.push_str(continuation);
+        }
         let key = TurnKey::new(thread, &task.turn_id);
         let bot = &task.bot_id;
         let definition = self
@@ -495,23 +504,39 @@ impl Workbench {
         let run_id = id.clone();
         self.runtime.spawn(async move {
             let output = |bytes| relay_bot_output(&id, &events, bytes);
-            let result = match (connection, invocation.native) {
-                (Some(connection), None) => {
-                    connection
-                        .run_agent_task(&invocation.command, &invocation.input, cancelled, output)
-                        .await
+            let result = async {
+                let mut native = invocation.native;
+                let input = std::str::from_utf8(&native.input)?;
+                let (input, images) = crate::bot::attachments::PreparedImages::prepare(
+                    input,
+                    &attachment_source,
+                    distribution.as_deref(),
+                    connection.as_deref(),
+                )
+                .await?;
+                if let std::borrow::Cow::Owned(input) = input {
+                    native.input = input.into_bytes();
                 }
-                (None, Some(native)) if distribution.is_some() => {
+                native.args.extend(images.args(invocation.cli));
+                let result = if let Some(connection) = &connection {
+                    connection
+                        .run_agent_task(
+                            &native.remote_command(&directory),
+                            &native.input,
+                            cancelled,
+                            output,
+                        )
+                        .await
+                } else if let Some(distribution) = &distribution {
                     crate::bot::wsl::run(
-                        distribution.as_deref().unwrap(),
+                        distribution,
                         &native.remote_command(&directory),
                         &native.input,
                         cancelled,
                         output,
                     )
                     .await
-                }
-                (None, Some(native)) => {
+                } else {
                     crate::bot::worker::run_local(
                         invocation.cli,
                         &directory,
@@ -520,9 +545,11 @@ impl Workbench {
                         output,
                     )
                     .await
-                }
-                _ => Err(anyhow::anyhow!("助手的执行位置与任务不一致。")),
-            };
+                };
+                images.cleanup(connection.as_deref()).await;
+                result
+            }
+            .await;
             let _ = events
                 .send(Event::Bot(RunEvent::Finished(id, result)))
                 .await;

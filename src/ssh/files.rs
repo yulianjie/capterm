@@ -113,6 +113,16 @@ pub(super) async fn read_directory(
 }
 
 impl Connection {
+    pub(crate) async fn remove_clipboard_image(&self, path: &str) {
+        if let Some(name) = path.strip_prefix("/tmp/capterm/")
+            && name.starts_with("paste-")
+            && valid_remote_name(name)
+            && let Ok(sftp) = self.sftp().await
+        {
+            let _ = sftp.remove_file(path).await;
+        }
+    }
+
     pub(crate) async fn prepare_clipboard_directory(&self, directory: &str) -> Result<()> {
         ensure!(directory == "/tmp/capterm", "剪贴板上传目录无效");
         let output = self

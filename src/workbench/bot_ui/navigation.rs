@@ -220,7 +220,7 @@ fn room_preview(
         )
     } else if let Some(turn) = turn {
         if turn.reply.trim().is_empty() {
-            format!("你：{}", snippet(&turn.prompt))
+            format!("你：{}", snippet(&crate::bot::attachments::message_label(&turn.prompt)))
         } else {
             format!("主助手：{}", snippet(&turn.reply))
         }

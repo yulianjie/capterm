@@ -519,7 +519,10 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         if let Some(answer) = &question.answer {
+            let images = crate::bot::attachments::message_images(answer);
+            let text = crate::bot::attachments::message_label(answer);
             return row()
+                .when(!images.is_empty(), |row| row.items_start())
                 .gap(px(8.))
                 .min_h(px(30.))
                 .py(px(5.))
@@ -530,11 +533,20 @@ impl Workbench {
                 .border_color(p.line_strong)
                 .child(icon(IconName::CircleCheck, 14., p.green))
                 .child(
-                    div()
+                    col()
                         .flex_1()
                         .min_w_0()
+                        .gap(px(5.))
                         .text_size(ui_text(12.))
-                        .child(format!("你选择了：{answer}")),
+                        .children(self.bot_image_attachments(
+                            &format!("answer-{}", task.id),
+                            &images,
+                            false,
+                            minimal,
+                            p,
+                            cx,
+                        ))
+                        .child(format!("你选择了：{}", text.trim())),
                 )
                 .children(
                     question

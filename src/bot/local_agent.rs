@@ -183,6 +183,7 @@ pub(crate) async fn coordinate(
         choice,
         connection,
         &prompt,
+        user_request,
         COORDINATOR_SCHEMA,
         working_dir,
         model,
@@ -235,6 +236,7 @@ pub(crate) async fn summarize_agent(
         choice,
         None,
         &prompt,
+        "",
         SUMMARY_SCHEMA,
         "",
         None,
@@ -518,6 +520,7 @@ async fn infer(
     choice: &CoordinatorChoice,
     connection: Option<&Connection>,
     prompt: &str,
+    attachment_source: &str,
     schema: &str,
     working_dir: &str,
     model: Option<&str>,
@@ -613,6 +616,13 @@ async fn infer(
     } else {
         None
     };
+    let (prompt, images) = super::attachments::PreparedImages::prepare(
+        prompt,
+        attachment_source,
+        choice.distribution.as_deref(),
+        connection,
+    )
+    .await?;
     let input = if cli == BotCli::OpenCode {
         &[]
     } else {
@@ -634,77 +644,83 @@ async fn infer(
             reply_stream.push(bytes, callback);
         }
     };
-    let (output, output_file) = loop {
-        let mut command = match launch.as_ref() {
-            None => Command::new(if choice.executable.is_empty() {
-                cli.executable()
-            } else {
-                &choice.executable
-            }),
-            Some(launch) => launch.on_path(&directories)?,
-        };
-        let (output_file, retry_account_default) = configure_command(
-            cli,
-            opencode_version,
-            codex_settings
-                .as_ref()
-                .map(|settings| (settings, engine.used_account_default)),
-            &mut command,
-            &environment,
-            prompt,
-            schema,
-            model,
-            choice.bypass_permissions,
-        )
-        .await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let result = if let Some(connection) = connection {
-            remote::run_plan(
-                connection,
+    let result = async {
+        loop {
+            let mut command = match launch.as_ref() {
+                None => Command::new(if choice.executable.is_empty() {
+                    cli.executable()
+                } else {
+                    &choice.executable
+                }),
+                Some(launch) => launch.on_path(&directories)?,
+            };
+            let (output_file, retry_account_default) = configure_command(
+                cli,
+                opencode_version,
+                codex_settings
+                    .as_ref()
+                    .map(|settings| (settings, engine.used_account_default)),
+                &mut command,
                 &environment,
-                &command,
-                input,
-                working_dir,
-                output_file.as_deref(),
-                &mut cancel,
-                remaining,
-                &mut on_stdout,
+                &prompt,
+                schema,
+                model,
+                choice.bypass_permissions,
+                &images,
             )
-            .await
-        } else if let Some(guest) = &guest {
-            environment::run_wsl_plan_stream(
-                guest,
-                &command,
-                input,
-                working_dir,
-                &mut cancel,
-                remaining,
-                &mut on_stdout,
-            )
-            .await
-        } else {
-            command.current_dir(if working_dir.is_empty() {
-                workspace
+            .await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let result = if let Some(connection) = connection {
+                remote::run_plan(
+                    connection,
+                    &environment,
+                    &command,
+                    input,
+                    working_dir,
+                    output_file.as_deref(),
+                    &mut cancel,
+                    remaining,
+                    &mut on_stdout,
+                )
+                .await
+            } else if let Some(guest) = &guest {
+                environment::run_wsl_plan_stream(
+                    guest,
+                    &command,
+                    input,
+                    working_dir,
+                    &mut cancel,
+                    remaining,
+                    &mut on_stdout,
+                )
+                .await
             } else {
-                Path::new(working_dir)
-            });
-            run_process_stream(command, input, &mut cancel, remaining, &mut on_stdout).await
-        };
-        match result {
-            Ok(output) => break (output, output_file),
-            Err(error)
-                if retry_account_default
-                    && error
-                        .downcast_ref::<ProcessExitFailure>()
-                        .is_some_and(|failure| failure.model_rejected) =>
-            {
-                engine.used_account_default = true;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("运行 {}", engine.label()));
+                command.current_dir(if working_dir.is_empty() {
+                    workspace
+                } else {
+                    Path::new(working_dir)
+                });
+                run_process_stream(command, input, &mut cancel, remaining, &mut on_stdout).await
+            };
+            match result {
+                Ok(output) => break Ok((output, output_file)),
+                Err(error)
+                    if retry_account_default
+                        && error
+                            .downcast_ref::<ProcessExitFailure>()
+                            .is_some_and(|failure| failure.model_rejected) =>
+                {
+                    engine.used_account_default = true;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("运行 {}", engine.label()));
+                }
             }
         }
-    };
+    }
+    .await;
+    images.cleanup(connection).await;
+    let (output, output_file) = result?;
     let response = if let Some(path) = output_file {
         let bytes = if connection.is_some() {
             output.stdout
@@ -738,6 +754,7 @@ async fn configure_command(
     schema: &str,
     model: Option<&str>,
     bypass: bool,
+    images: &super::attachments::PreparedImages,
 ) -> Result<(Option<PathBuf>, bool)> {
     let workspace = environment.workspace;
     match cli {
@@ -800,7 +817,8 @@ async fn configure_command(
             command
                 .arg("--output-last-message")
                 .arg(&output_path)
-                .arg("-");
+                .arg("-")
+                .args(images.args(cli));
             Ok((
                 Some(output_path),
                 model_settings.retry_account_default && model.is_none(),
@@ -820,7 +838,9 @@ async fn configure_command(
             Ok((None, false))
         }
         BotCli::OpenCode => {
-            command.args(cli.invocation("", None, model, bypass, vec![])?.args);
+            command
+                .args(cli.invocation("", None, model, bypass, vec![])?.args)
+                .args(images.args(cli));
             let version = opencode_version.context("找不到 OpenCode CLI 版本")?;
             opencode_config::apply(version, command, workspace, environment, prompt, model).await?;
             Ok((None, false))
@@ -837,7 +857,8 @@ async fn configure_command(
                     "--no-context-files",
                     "--no-themes",
                     "--no-approve",
-                ]);
+                ])
+                .args(images.args(cli));
             Ok((None, false))
         }
         BotCli::Dsh => {
