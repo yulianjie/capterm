@@ -47,7 +47,7 @@ fn main() {
         result(&decision, false, false);
         return;
     }
-    assert_eq!(env::current_dir().unwrap(), root);
+    assert_eq!(fs::canonicalize(env::current_dir().unwrap()).unwrap(), fs::canonicalize(root).unwrap());
     let retried = root.join("first-attempt").exists();
     let attempt = if retried { "retry" } else { "initial" };
     fs::write(root.join(format!("{attempt}-prompt")), &input).unwrap();
