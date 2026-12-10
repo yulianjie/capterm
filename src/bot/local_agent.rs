@@ -167,7 +167,7 @@ pub(crate) async fn coordinate(
     model: Option<&str>,
     assistants: &[CoordinatorBot],
     context: &str,
-    allow_assignment: bool,
+    remaining_task_slots: usize,
     on_reply: impl FnMut(String) + Send,
     cancel: oneshot::Receiver<()>,
 ) -> Result<(LocalEngine, CoordinatorDecision)> {
@@ -176,7 +176,7 @@ pub(crate) async fn coordinate(
         instructions,
         assistants,
         context,
-        allow_assignment,
+        remaining_task_slots,
     );
     let mut on_reply = on_reply;
     let (cli, response) = infer(
@@ -190,7 +190,7 @@ pub(crate) async fn coordinate(
         cancel,
     )
     .await?;
-    let decision = parse_decision(&response, user_request, assistants, allow_assignment)
+    let decision = parse_decision(&response, user_request, assistants, remaining_task_slots)
         .with_context(|| match model {
             Some(model) => format!("{} · {model} 返回了无效的调度结果", cli.label()),
             None => format!("{} 返回了无效的调度结果", cli.label()),
@@ -203,16 +203,17 @@ fn coordinator_prompt(
     instructions: &str,
     assistants: &[CoordinatorBot],
     context: &str,
-    allow_assignment: bool,
+    remaining_task_slots: usize,
 ) -> String {
     let data = serde_json::json!({
         "current_user_request": user_request,
-        "assignments_allowed": allow_assignment,
+        "assignments_allowed": remaining_task_slots > 0 && !assistants.is_empty(),
+        "remaining_task_slots": remaining_task_slots,
         "assistants": assistants,
         "conversation_and_assignment_history": excerpt_tail(context, MAX_CONTEXT_BYTES),
     });
     format!(
-        "{COORDINATOR_INSTRUCTIONS}\nFor a reply, output action before text.\n\nConversation instructions:\n{instructions}\n\n{data}"
+        "{COORDINATOR_INSTRUCTIONS}\nFor one plan, include all tasks you can specify now, up to remaining_task_slots. CapTerm schedules large plans in batches and keeps dependencies across the entire plan. For a reply, output action before text.\n\nConversation instructions:\n{instructions}\n\n{data}"
     )
 }
 
@@ -250,7 +251,7 @@ fn parse_decision(
     response: &str,
     user_request: &str,
     assistants: &[CoordinatorBot],
-    allow_assignment: bool,
+    remaining_task_slots: usize,
 ) -> Result<CoordinatorDecision> {
     let mut json = serde_json::Deserializer::from_str(json_response(response));
     let output: DecisionResponse =
@@ -283,7 +284,7 @@ fn parse_decision(
             Ok(CoordinatorDecision::Reply { text })
         }
         Action::Assign => {
-            check_dispatch_allowed("assign", assistants, allow_assignment)?;
+            check_dispatch_allowed("assign", assistants, remaining_task_slots)?;
             check_unused_fields("assign", [("assignments", output.assignments.is_some())])?;
             let bot_id = output.bot_id.context("缺少必填字段「assign.bot_id」")?;
             check_assistant(&bot_id, assistants, "assign.bot_id")?;
@@ -300,7 +301,7 @@ fn parse_decision(
             })
         }
         Action::Plan => {
-            check_dispatch_allowed("plan", assistants, allow_assignment)?;
+            check_dispatch_allowed("plan", assistants, remaining_task_slots)?;
             check_unused_fields(
                 "plan",
                 [
@@ -313,8 +314,8 @@ fn parse_decision(
                 .assignments
                 .context("缺少必填字段「plan.assignments」")?;
             ensure!(
-                !assignments.is_empty() && assignments.len() <= 16,
-                "字段「plan.assignments」必须包含 1 到 16 项任务，实际为 {} 项",
+                !assignments.is_empty() && assignments.len() <= remaining_task_slots,
+                "字段「plan.assignments」必须包含 1 到 {remaining_task_slots} 项任务，实际为 {} 项",
                 assignments.len()
             );
             for (index, item) in assignments.iter_mut().enumerate() {
@@ -350,13 +351,16 @@ fn parse_decision(
 fn check_dispatch_allowed(
     action: &str,
     assistants: &[CoordinatorBot],
-    allowed: bool,
+    remaining_task_slots: usize,
 ) -> Result<()> {
     ensure!(
         !assistants.is_empty(),
         "无法执行动作「{action}」，当前没有可派工的助手"
     );
-    ensure!(allowed, "无法执行动作「{action}」，本轮已达到任务委派上限");
+    ensure!(
+        remaining_task_slots > 0,
+        "无法执行动作「{action}」，本轮已达到任务委派上限"
+    );
     Ok(())
 }
 
@@ -1070,7 +1074,7 @@ mod tests {
             None,
             &[],
             "",
-            false,
+            0,
             |_| {},
             cancel,
         )
@@ -1091,7 +1095,7 @@ mod tests {
             "line one\nline two",
             &[],
             "prior history",
-            false,
+            0,
         );
         assert!(prompt.contains("Conversation instructions:\nline one\nline two"));
         assert!(prompt.contains("Current question"));
@@ -1251,10 +1255,10 @@ mod tests {
         let assistants = [bot];
         let assign =
             r#"{"action":"assign","bot_id":"worker-1","task":"Run tests","model":"gpt-5.5"}"#;
-        assert!(parse_decision(assign, "run tests", &assistants, false).is_err());
-        assert!(parse_decision(assign, "run tests", &[], true).is_err());
+        assert!(parse_decision(assign, "run tests", &assistants, 0).is_err());
+        assert!(parse_decision(assign, "run tests", &[], 1).is_err());
         assert_eq!(
-            parse_decision(assign, "Test with `gpt-5.5`", &assistants, true)?,
+            parse_decision(assign, "Test with `gpt-5.5`", &assistants, 1)?,
             CoordinatorDecision::Assign {
                 bot_id: "worker-1".into(),
                 task: "Run tests".into(),
@@ -1263,7 +1267,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            parse_decision(assign, "Test the project", &assistants, true)?,
+            parse_decision(assign, "Test the project", &assistants, 1)?,
             CoordinatorDecision::Assign { model: None, .. }
         ));
         assert!(
@@ -1271,7 +1275,7 @@ mod tests {
                 r#"{"action":"reply","text":"ready","command":"whoami"}"#,
                 "",
                 &[],
-                false
+                0
             )
             .is_err()
         );
@@ -1301,7 +1305,7 @@ mod tests {
                 "text": supplied,
             });
             assert_eq!(
-                parse_decision(&response.to_string(), "", &assistants, true)?,
+                parse_decision(&response.to_string(), "", &assistants, 1)?,
                 CoordinatorDecision::Assign {
                     bot_id: "worker-1".into(),
                     task: "检查构建结果".into(),
@@ -1352,7 +1356,7 @@ mod tests {
                 "invalid type",
             ),
         ] {
-            let error = parse_decision(response, "", &assistants, true).unwrap_err();
+            let error = parse_decision(response, "", &assistants, 1).unwrap_err();
             let diagnostic = format!("{error:#}");
             assert!(
                 diagnostic.contains(field) && diagnostic.contains(reason),
@@ -1365,7 +1369,7 @@ mod tests {
             "task": "Check",
             "text": "x".repeat(MAX_DISPATCH_NOTE_BYTES + 1),
         });
-        let error = parse_decision(&oversized.to_string(), "", &assistants, true).unwrap_err();
+        let error = parse_decision(&oversized.to_string(), "", &assistants, 1).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1382,14 +1386,42 @@ mod tests {
         }];
         let plan = r#"{"action":"plan","text":null,"bot_id":null,"task":null,"model":null,"assignments":[{"bot_id":"a","task":"Build","model":null,"depends_on":[]},{"bot_id":"a","task":"Test","model":null,"depends_on":[0]}]}"#;
         assert!(
-            matches!(parse_decision(plan, "Build and test", &assistants, true)?, CoordinatorDecision::Plan { assignments,.. } if assignments.len() == 2 && assignments[1].depends_on == [0])
+            matches!(parse_decision(plan, "Build and test", &assistants, 2)?, CoordinatorDecision::Plan { assignments,.. } if assignments.len() == 2 && assignments[1].depends_on == [0])
         );
         let cyclic = plan.replace("\"depends_on\":[0]", "\"depends_on\":[1]");
-        let reason = parse_decision(&cyclic, "Build and test", &assistants, true)
+        let reason = parse_decision(&cyclic, "Build and test", &assistants, 2)
             .unwrap_err()
             .to_string();
         assert!(reason.contains("plan.assignments[1].depends_on") && reason.contains("无效索引 1"));
-        assert!(parse_decision(plan, "Build and test", &[], true).is_err());
+        assert!(parse_decision(plan, "Build and test", &[], 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_thirty_assignments_with_dependencies_and_checks_remaining_slots() -> Result<()> {
+        let assistants = [CoordinatorBot {
+            id: "a".into(),
+            name: "A".into(),
+            profile: String::new(),
+        }];
+        let assignments: Vec<_> = (0..30)
+            .map(|index| {
+                serde_json::json!({
+                    "bot_id": "a",
+                    "task": format!("Task {index}"),
+                    "depends_on": if index == 16 { vec![0, 15] } else { Vec::new() },
+                })
+            })
+            .collect();
+        let response =
+            serde_json::json!({"action": "plan", "assignments": assignments}).to_string();
+        assert!(matches!(
+            parse_decision(&response, "Review", &assistants, 30)?,
+            CoordinatorDecision::Plan { assignments, .. }
+                if assignments.len() == 30 && assignments[16].depends_on == [0, 15]
+        ));
+        let error = parse_decision(&response, "Review", &assistants, 29).unwrap_err();
+        assert!(error.to_string().contains("1 到 29 项任务，实际为 30 项"));
         Ok(())
     }
 }

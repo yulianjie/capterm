@@ -2659,7 +2659,7 @@ mod tests {
             None,
             &[],
             "Earlier chat in this folder",
-            false,
+            0,
             |_| {},
             cancellation,
         )

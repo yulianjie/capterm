@@ -11,12 +11,14 @@ use uuid::Uuid;
 use super::{Event, Workbench, bot_discovery::Target};
 use crate::bot::{
     BotDefinition, BotRunStatus, BotStore, DEFAULT_PROJECT_ID, LOCAL_PROFILE,
-    board::{TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
+    board::{MAX_TASKS_PER_TURN, TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
     conversation::{MainTurn, TurnEvent, TurnEventKind, parse_message},
-    local_agent::{CoordinatorBot, CoordinatorDecision, LocalEngine, coordinate},
+    local_agent::{
+        CoordinatorBot, CoordinatorDecision, LocalEngine, PlannedAssignment, coordinate,
+    },
 };
 
-const MAX_ASSIGNMENTS: usize = 16;
+const MAX_IN_FLIGHT_ASSIGNMENTS: usize = 16;
 
 fn coordinator_turn_model<'a>(
     prompt: &str,
@@ -81,7 +83,6 @@ pub(super) struct LiveTurn {
     model: Option<String>,
     mentions: Vec<String>,
     broadcast: bool,
-    assignments: usize,
     peers: HashMap<String, String>,
     pending: VecDeque<BoundTask>,
     connecting: HashMap<u64, WaitingAssignment>,
@@ -170,8 +171,8 @@ impl Workbench {
             }
         }
         ensure!(
-            addressed.assistants.len() <= MAX_ASSIGNMENTS,
-            "每轮最多向 {MAX_ASSIGNMENTS} 位助手派工，请用 @ 指定本轮需要的助手。"
+            addressed.assistants.len() <= MAX_TASKS_PER_TURN,
+            "每轮最多向 {MAX_TASKS_PER_TURN} 位助手派工，请用 @ 指定本轮需要的助手。"
         );
         let mut turn = MainTurn {
             id: Uuid::new_v4().to_string(),
@@ -247,7 +248,6 @@ impl Workbench {
                 model: addressed.model,
                 broadcast: addressed.assistants.len() > 1 || addressed.everyone,
                 mentions: addressed.assistants,
-                assignments: 0,
                 peers,
                 pending: VecDeque::new(),
                 connecting: HashMap::new(),
@@ -350,12 +350,7 @@ impl Workbench {
                 )
                 .map(str::to_owned)
             });
-        let limit = thread
-            .task_limits
-            .get(&key.turn)
-            .copied()
-            .unwrap_or(MAX_ASSIGNMENTS);
-        let allow = live.assignments < limit && !bots.is_empty();
+        let remaining_task_slots = thread.remaining_task_slots(&key.turn);
         let (cancel, cancelled) = oneshot::channel();
         let attempt = self.new_id();
         let ssh = !crate::bot::on_device(&profile);
@@ -417,7 +412,7 @@ impl Workbench {
                     model.as_deref(),
                     &bots,
                     &context,
-                    allow,
+                    remaining_task_slots,
                     move |text| {
                         preview.send_replace(text);
                     },
@@ -585,10 +580,7 @@ impl Workbench {
         let model = live.model.clone();
         let bots = live.mentions.clone();
         let bindings = live.peers.clone();
-        ensure!(
-            !bots.is_empty() && bots.len() <= MAX_ASSIGNMENTS,
-            "指定的助手数量无效。"
-        );
+        ensure!(!bots.is_empty(), "指定的助手数量无效。");
         for id in &bots {
             ensure!(bindings.contains_key(id), "助手的执行配置不可用。");
         }
@@ -622,25 +614,14 @@ impl Workbench {
     fn queue_plan(
         &mut self,
         key: &TurnKey,
-        assignments: Vec<crate::bot::local_agent::PlannedAssignment>,
+        assignments: Vec<PlannedAssignment>,
         text: Option<String>,
         bindings: &HashMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let room = key.room.as_str();
         let live = self.main_turns.get(key).context("主对话已结束。")?;
-        let limit = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.task_limits.get(&key.turn).copied())
-            .unwrap_or(MAX_ASSIGNMENTS);
-        ensure!(
-            !assignments.is_empty() && live.assignments + assignments.len() <= limit,
-            "计划超过本轮派工上限。"
-        );
-        let turn = key.turn.clone();
+        ensure!(!assignments.is_empty(), "派工计划不能为空。");
         for assignment in &assignments {
             ensure!(
                 live.mentions.is_empty() || live.mentions.contains(&assignment.bot_id),
@@ -662,34 +643,13 @@ impl Workbench {
         }
         let ids = self.change_bot_store(
             |store| {
-                let mut ids: Vec<String> = Vec::new();
-                for item in &assignments {
-                    ensure!(
-                        item.depends_on.iter().all(|index| *index < ids.len()),
-                        "计划依赖无效。"
-                    );
-                    let id = store.enqueue_task(
-                        room,
-                        &turn,
-                        &item.bot_id,
-                        &item.task,
-                        item.model.as_deref(),
-                        TaskCaller::Coordinator,
-                    )?;
-                    let dependencies = item
-                        .depends_on
-                        .iter()
-                        .map(|index| ids[*index].clone())
-                        .collect();
-                    store.set_task_dependencies(room, &id, dependencies)?;
-                    ids.push(id);
-                }
+                let ids = enqueue_plan_tasks(store, key, &assignments)?;
                 let room = store
                     .conversations
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("会话已不存在。")?;
-                let turn = room.turn_mut(&turn).context("对话轮次已不存在。")?;
+                let turn = room.turn_mut(&key.turn).context("对话轮次已不存在。")?;
                 turn.events.push(TurnEvent {
                     kind: TurnEventKind::Plan,
                     at: crate::config::sync_time(),
@@ -737,14 +697,6 @@ impl Workbench {
     ) -> Result<()> {
         let room = key.room.as_str();
         let live = self.main_turns.get(key).context("主对话已结束。")?;
-        let limit = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.task_limits.get(&key.turn).copied())
-            .unwrap_or(MAX_ASSIGNMENTS);
-        ensure!(live.assignments < limit, "已达到本轮派工上限。");
         ensure!(
             live.mentions.is_empty() || live.mentions.contains(&assignment.bot_id),
             "本轮仅能分配给点名的助手。"
@@ -823,7 +775,8 @@ impl Workbench {
                 .iter()
                 .find(|r| r.id == room)
                 .context("会话已不存在。")?;
-            let Some(index) = next_runnable(thread, &live.pending) else {
+            let in_flight = live.active.len() + live.connecting.len();
+            let Some(index) = next_runnable(thread, &live.pending, in_flight) else {
                 return Ok(());
             };
             let task = self
@@ -931,10 +884,8 @@ impl Workbench {
             "等待执行期间助手的执行配置已更改，请重新发送。"
         );
         let detail = format!("@{} 正在执行任务…", bot.name);
-        let is_new_task = row.run_id.is_none();
         let run = self.start_addressed_task(room, &task.id, cx)?;
         let live = self.main_turns.get_mut(key).unwrap();
-        live.assignments += usize::from(is_new_task);
         live.active.insert(run);
         self.set_chat_progress(key, detail, cx);
         Ok(())
@@ -1314,7 +1265,6 @@ impl Workbench {
                 model,
                 mentions,
                 broadcast: false,
-                assignments: 0,
                 peers,
                 pending: VecDeque::new(),
                 connecting: HashMap::new(),
@@ -1802,6 +1752,32 @@ impl Workbench {
     }
 }
 
+fn enqueue_plan_tasks(
+    store: &mut BotStore,
+    key: &TurnKey,
+    assignments: &[PlannedAssignment],
+) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = Vec::with_capacity(assignments.len());
+    for item in assignments {
+        let dependencies = item
+            .depends_on
+            .iter()
+            .map(|&index| ids.get(index).cloned().context("计划依赖无效。"))
+            .collect::<Result<Vec<_>>>()?;
+        let id = store.enqueue_task(
+            &key.room,
+            &key.turn,
+            &item.bot_id,
+            &item.task,
+            item.model.as_deref(),
+            TaskCaller::Coordinator,
+        )?;
+        store.set_task_dependencies(&key.room, &id, dependencies)?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 fn is_runnable(thread: &crate::bot::BotConversation, bound: &BoundTask) -> bool {
     thread.task(&bound.id).is_some_and(|task| {
         task.status == TaskStatus::Queued
@@ -1820,7 +1796,11 @@ fn is_runnable(thread: &crate::bot::BotConversation, bound: &BoundTask) -> bool 
 fn next_runnable(
     thread: &crate::bot::BotConversation,
     pending: &VecDeque<BoundTask>,
+    in_flight: usize,
 ) -> Option<usize> {
+    if in_flight >= MAX_IN_FLIGHT_ASSIGNMENTS {
+        return None;
+    }
     pending.iter().position(|bound| is_runnable(thread, bound))
 }
 
@@ -1873,13 +1853,80 @@ mod scheduling_tests {
                      task("c","one","queued",&[]),task("d","three","queued",&[])]}))
             .unwrap();
         let mut queue = pending(&["b", "c", "d"]);
-        assert_eq!(next_runnable(&room, &queue), Some(1));
+        assert_eq!(next_runnable(&room, &queue, 1), Some(1));
         queue.remove(1);
-        assert_eq!(next_runnable(&room, &queue), Some(1));
+        assert_eq!(next_runnable(&room, &queue, 1), Some(1));
         std::sync::Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Succeeded;
-        assert_eq!(next_runnable(&room, &queue), Some(0));
+        assert_eq!(next_runnable(&room, &queue, 0), Some(0));
         std::sync::Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Failed;
-        assert_eq!(next_runnable(&room, &queue), Some(1));
+        assert_eq!(next_runnable(&room, &queue, 0), Some(1));
+    }
+
+    #[test]
+    fn queues_thirty_tasks_and_dispatches_in_batches_with_cross_batch_dependencies() -> Result<()> {
+        use std::sync::Arc;
+
+        let mut store = BotStore::default();
+        let bot: BotDefinition = serde_json::from_value(json!({
+            "id": "", "name": "Worker", "profile_id": LOCAL_PROFILE, "working_dir": "~"
+        }))?;
+        let bot_id = store.save_definition(bot)?;
+        let room_id = store.create_conversation("Fixture")?;
+        let key = TurnKey::new(&room_id, "round");
+        store.conversations[0].members = vec![bot_id.clone()];
+        store.conversations[0].turns.push(Arc::new(MainTurn {
+            id: key.turn.clone(),
+            prompt: "Review".into(),
+            model: None,
+            status: BotRunStatus::Running,
+            detail: String::new(),
+            reply: String::new(),
+            events: Vec::new(),
+            finished_at: None,
+            started_at: 1,
+        }));
+        let assignments: Vec<_> = (0..30)
+            .map(|index| PlannedAssignment {
+                bot_id: bot_id.clone(),
+                task: format!("Review item {index}"),
+                model: None,
+                depends_on: if index == 16 { vec![0, 15] } else { Vec::new() },
+            })
+            .collect();
+        let ids = enqueue_plan_tasks(&mut store, &key, &assignments)?;
+        let room = &mut store.conversations[0];
+        assert_eq!(ids.len(), 30);
+        assert_eq!(
+            room.remaining_task_slots(&key.turn),
+            MAX_TASKS_PER_TURN - 30
+        );
+        assert_eq!(room.task_limits[&key.turn], 30);
+        assert_eq!(
+            room.task(&ids[16]).unwrap().depends_on,
+            [ids[0].clone(), ids[15].clone()]
+        );
+
+        let mut queue = pending(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        for (running, id) in ids[..16].iter().enumerate() {
+            let index = next_runnable(room, &queue, running).unwrap();
+            assert_eq!(&queue.remove(index).unwrap().id, id);
+            Arc::make_mut(&mut room.tasks[running]).status = TaskStatus::Running;
+        }
+        assert_eq!(next_runnable(room, &queue, 16), None);
+        Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Succeeded;
+        assert_eq!(next_runnable(room, &queue, 15), Some(1));
+        Arc::make_mut(&mut room.tasks[15]).status = TaskStatus::Succeeded;
+        assert_eq!(next_runnable(room, &queue, 14), Some(0));
+        for task in &mut room.tasks[1..13] {
+            Arc::make_mut(task).status = TaskStatus::Succeeded;
+        }
+        for (running, id) in ids[16..].iter().enumerate() {
+            let index = next_runnable(room, &queue, running + 2).unwrap();
+            assert_eq!(&queue.remove(index).unwrap().id, id);
+            Arc::make_mut(&mut room.tasks[16 + running]).status = TaskStatus::Running;
+        }
+        assert!(queue.is_empty());
+        Ok(())
     }
     #[cfg(windows)]
     #[tokio::test]

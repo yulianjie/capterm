@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BotConversation, BotDefinition, BotRunStatus, HistoryUsage, excerpt_head, excerpt_tail,
+    BotConversation, BotDefinition, BotRun, BotRunStatus, HistoryUsage, excerpt_head, excerpt_tail,
 };
 
 const COORDINATOR_HISTORY_BYTES: usize = 40 * 1024;
@@ -288,8 +288,16 @@ impl BotConversation {
         let mut context = self.board_snapshot(current, None);
         let mut records = Vec::new();
         let mut bytes = context.len();
-        let mut push = |record: serde_json::Value| {
-            let line = record.to_string();
+        let current_runs = current.map_or(0, |turn| {
+            self.runs
+                .iter()
+                .filter(|run| run.turn_id.as_deref() == Some(turn))
+                .count()
+        });
+        // Share the budget among this turn's results before adding older history.
+        let current_run_budget =
+            COORDINATOR_HISTORY_BYTES.saturating_sub(bytes + 1024) / current_runs.max(1);
+        let mut push = |line: String| {
             if bytes + line.len() + 1 > COORDINATOR_HISTORY_BYTES {
                 return false;
             }
@@ -301,22 +309,25 @@ impl BotConversation {
             .and_then(|id| self.turns.iter().rposition(|turn| turn.id == id))
             .map_or(self.turns.len(), |index| index + 1);
         'history: for turn in self.turns[..end].iter().rev().take(20) {
+            let is_current = Some(turn.id.as_str()) == current;
+            let run_budget = if is_current {
+                current_run_budget
+            } else {
+                COORDINATOR_HISTORY_BYTES
+            };
             for run in self
                 .runs
                 .iter()
                 .rev()
                 .filter(|run| run.turn_id.as_deref() == Some(&turn.id))
             {
-                if !push(
-                    serde_json::json!({"kind":"assistant_task","turn_id":turn.id,"task_id":run.task_id,"run_id":run.id,"assistant":run.bot_name,"task":excerpt_head(&run.prompt, 1600),
-                    "status":run.status.label(),"result":excerpt_tail(&run.output, 4600),"current_turn":Some(turn.id.as_str()) == current}),
-                ) {
+                if !push(coordinator_run_line(run, &turn.id, is_current, run_budget)) {
                     break 'history;
                 }
             }
             if !push(
                 serde_json::json!({"kind":"conversation","turn_id":turn.id,"status":turn.status.label(),"user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
-                "current_turn":Some(turn.id.as_str()) == current}),
+                "current_turn":is_current}).to_string(),
             ) {
                 break;
             }
@@ -330,7 +341,7 @@ impl BotConversation {
         {
             if !push(
                 serde_json::json!({"kind":"previous_task","assistant":run.bot_name,"request":excerpt_head(&run.prompt, 1200),
-                "result":excerpt_tail(&run.output, 2400)}),
+                "result":excerpt_tail(&run.output, 2400)}).to_string(),
             ) {
                 break;
             }
@@ -341,6 +352,42 @@ impl BotConversation {
             context.push_str(&record);
         }
         context
+    }
+}
+
+fn coordinator_run_line(run: &BotRun, turn: &str, current: bool, budget: usize) -> String {
+    const ELLIPSIS_BYTES: usize = '…'.len_utf8();
+    let assistant = excerpt_head(&run.bot_name, 96);
+    let mut task_limit = 1600.min(budget / 4);
+    let mut result_limit = 4600.min(budget * 3 / 4);
+    loop {
+        let task = if task_limit >= ELLIPSIS_BYTES {
+            excerpt_head(&run.prompt, task_limit)
+        } else {
+            "".into()
+        };
+        let result = if result_limit >= ELLIPSIS_BYTES {
+            excerpt_tail(&run.output, result_limit)
+        } else {
+            "".into()
+        };
+        let line = serde_json::json!({
+            "kind": "assistant_task",
+            "turn_id": turn,
+            "task_id": run.task_id,
+            "run_id": run.id,
+            "assistant": assistant,
+            "task": task,
+            "status": run.status.label(),
+            "result": result,
+            "current_turn": current,
+        })
+        .to_string();
+        if line.len() < budget || (task_limit < ELLIPSIS_BYTES && result_limit < ELLIPSIS_BYTES) {
+            return line;
+        }
+        task_limit /= 2;
+        result_limit /= 2;
     }
 }
 
@@ -383,6 +430,55 @@ mod tests {
                 .any(|record| { record["result"] == "finished" && record["turn_id"] == "1" })
         );
         assert!(records.iter().all(|record| record["user"] != "request 2"));
+        Ok(())
+    }
+
+    #[test]
+    fn large_round_keeps_a_result_from_every_task_in_coordinator_context() -> Result<()> {
+        use crate::bot::board::MAX_TASKS_PER_TURN;
+
+        let turn = uuid::Uuid::new_v4().to_string();
+        let mut tasks = Vec::new();
+        let mut runs = Vec::new();
+        let request = "Review the \"workspace\"\n".repeat(100);
+        let output = "工作结果：\"详情\"\n".repeat(600);
+        for index in 0..MAX_TASKS_PER_TURN {
+            let task = uuid::Uuid::new_v4().to_string();
+            let run = uuid::Uuid::new_v4().to_string();
+            tasks.push(serde_json::json!({
+                "id": task, "run_id": run, "seq": index + 1, "turn_id": turn, "bot_id": "worker",
+                "bot_name": "Worker", "request": request, "caller": {"kind": "coordinator"},
+                "status": "succeeded", "created_at": 1
+            }));
+            runs.push(serde_json::json!({
+                "id": run, "task_id": task, "turn_id": turn, "bot_id": "worker", "bot_name": "Worker",
+                "prompt": request, "output": format!("{output}Result {index}"),
+                "status": "succeeded", "started_at": 1,
+            }));
+        }
+        let room: BotConversation = serde_json::from_value(serde_json::json!({
+            "id": "room", "title": "Fixture",
+            "turns": [{"id": turn, "prompt": "Review", "status": "running", "started_at": 1}],
+            "tasks": tasks, "runs": runs,
+        }))?;
+        let context = room.coordinator_context(Some(&turn));
+        assert!(context.len() <= COORDINATOR_HISTORY_BYTES);
+        let results = context
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let results = results
+            .iter()
+            .filter(|record| record["kind"] == "assistant_task");
+        assert_eq!(results.clone().count(), MAX_TASKS_PER_TURN);
+        for (index, record) in results.enumerate() {
+            assert!(
+                record["result"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("Result {index}"))
+            );
+        }
         Ok(())
     }
 

@@ -11,7 +11,8 @@ const MAX_ACTION_BYTES: usize = 16 * 1024;
 const MAX_PEER_REQUEST_BYTES: usize = 4 * 1024;
 const MAX_PROGRESS_BYTES: usize = 1024;
 const MAX_SNAPSHOT_BYTES: usize = 12 * 1024;
-const MAX_TASKS_PER_TURN: usize = 16;
+const DEFAULT_TASK_LIMIT: usize = 16;
+pub(crate) const MAX_TASKS_PER_TURN: usize = 64;
 const MAX_DIRECT_CHILDREN: usize = 3;
 const MAX_DELEGATION_DEPTH: usize = 4;
 const MAX_REFRESHES_PER_TURN: usize = 2;
@@ -349,6 +350,24 @@ impl BotConversation {
         Ok(())
     }
 
+    fn task_count(&self, turn: &str) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.turn_id == turn)
+            .count()
+    }
+
+    fn task_limit(&self, turn: &str) -> usize {
+        self.task_limits
+            .get(turn)
+            .copied()
+            .unwrap_or(DEFAULT_TASK_LIMIT)
+    }
+
+    pub(crate) fn remaining_task_slots(&self, turn: &str) -> usize {
+        MAX_TASKS_PER_TURN.saturating_sub(self.task_count(turn))
+    }
+
     fn enqueue(
         &mut self,
         turn: &str,
@@ -359,18 +378,15 @@ impl BotConversation {
     ) -> Result<String> {
         self.ensure_live_turn(turn)?;
         super::validate_prompt(request)?;
-        ensure!(
-            self.tasks
-                .iter()
-                .filter(|task| task.turn_id == turn)
-                .count()
-                < self
-                    .task_limits
-                    .get(turn)
-                    .copied()
-                    .unwrap_or(MAX_TASKS_PER_TURN),
-            "本轮任务总数已达到上限"
-        );
+        let top_level = !matches!(caller, TaskCaller::Assistant { .. });
+        let task_count = self.task_count(turn);
+        let task_limit = self.task_limit(turn);
+        let limit = if top_level {
+            MAX_TASKS_PER_TURN
+        } else {
+            task_limit.min(MAX_TASKS_PER_TURN)
+        };
+        ensure!(task_count < limit, "本轮任务总数已达到上限");
         if let Some(model) = model {
             bot.cli.validate_model(model)?;
         }
@@ -378,6 +394,10 @@ impl BotConversation {
         let seq = self.next_task_seq;
         ensure!(seq != 0, "任务编号尚未初始化");
         self.next_task_seq = seq.checked_add(1).context("任务编号已用尽")?;
+        // Direct assignments can fill the board without granting extra child tasks.
+        if top_level && task_count >= task_limit {
+            self.task_limits.insert(turn.to_owned(), task_count + 1);
+        }
         self.tasks.push(Arc::new(BoardTask {
             avatar: None,
             id: id.clone(),
@@ -682,8 +702,8 @@ impl BotStore {
         let limit = conversation
             .task_limits
             .entry(turn.clone())
-            .or_insert(MAX_TASKS_PER_TURN);
-        *limit = limit.saturating_add(4).min(64);
+            .or_insert(DEFAULT_TASK_LIMIT);
+        *limit = limit.saturating_add(4).min(MAX_TASKS_PER_TURN);
         if let Some(round) = conversation.turn_mut(&turn) {
             round.status = BotRunStatus::Running;
         }
@@ -1195,25 +1215,9 @@ impl BotStore {
                 ensure!(ancestors.iter().all(|parent| parent.bot_id != bot.id || parent.request.as_ref() != request), "同一任务链不能重复派发相同任务");
                 let turn = task.turn_id.clone();
                 let parent_id = task.id.clone();
-                if room
-                    .tasks
-                    .iter()
-                    .filter(|entry| entry.turn_id == turn)
-                    .count()
-                    >= room
-                        .task_limits
-                        .get(&turn)
-                        .copied()
-                        .unwrap_or(MAX_TASKS_PER_TURN)
-                {
-                    ensure!(
-                        room.task_limits
-                            .get(&turn)
-                            .copied()
-                            .unwrap_or(MAX_TASKS_PER_TURN)
-                            < 64,
-                        "本轮任务已达到最大上限"
-                    );
+                let task_count = room.task_count(&turn);
+                ensure!(task_count < MAX_TASKS_PER_TURN, "本轮任务已达到最大上限");
+                if task_count >= room.task_limit(&turn) {
                     ensure!(room.pending_delegations.len() < 16, "等待批准的派工过多");
                     ensure!(
                         task.question.as_ref().is_none_or(|q| q.answer.is_some()),

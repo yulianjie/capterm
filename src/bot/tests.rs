@@ -1791,7 +1791,7 @@ fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
     let alpha = local_bot(&mut store, "Alpha")?;
     let beta = local_bot(&mut store, "Beta")?;
     let long_request = "older task ".repeat(1024);
-    for _ in 0..16 {
+    for _ in 0..board::MAX_TASKS_PER_TURN {
         store.enqueue_task(&room, &old, &alpha, &long_request, None, TaskCaller::User)?;
     }
     assert!(
