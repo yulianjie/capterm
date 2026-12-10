@@ -15,6 +15,7 @@ impl Workbench {
         minimal: bool,
         height: f32,
         p: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         if thread.is_some_and(|room| room.archived) {
@@ -135,7 +136,13 @@ impl Workbench {
                 ContextIndicator::History(usage)
             }
         });
-        let suggestions = self.composer_mentions(thread, cx);
+        // Startup can focus the composer before the first focus event arrives.
+        let focused = self.bot_ui.composer.focus_handle(cx).is_focused(window);
+        let suggestions = if focused {
+            self.composer_mentions(thread, cx)
+        } else {
+            Vec::new()
+        };
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
         let composer_h = if expanded {
@@ -149,7 +156,6 @@ impl Workbench {
         let mention_h = (height * 0.42)
             .min(330.)
             .min((height - composer_h.unwrap_or(100.) - 124.).max(74.));
-        let focused = self.bot_ui.flow.composer_focused;
         let grip = resize_handle("bot-composer-resize", Axis::Vertical)
             .inside(HandleEdge::Leading)
             .tab_stop(true)
@@ -584,9 +590,7 @@ impl Workbench {
     fn composer_mentions(&self, room: Option<&BotConversation>, cx: &App) -> Vec<MentionOption> {
         let input = self.bot_ui.composer.read(cx);
         let value = input.value();
-        if !self.bot_ui.flow.composer_focused
-            || self.bot_ui.flow.mention_dismissed.as_ref() == Some(&value)
-        {
+        if self.bot_ui.flow.mention_dismissed.as_ref() == Some(&value) {
             return Vec::new();
         }
         let selection = input.selected_range();

@@ -552,7 +552,7 @@ impl Workbench {
         if let Some(graph) = self.bot_expanded_graph(flow_size, p, cx) {
             page = page.child(graph);
         } else {
-            page = page.child(self.bot_flow(w, h, nav_mode == 0, docked, p, cx));
+            page = page.child(self.bot_flow(nav_mode == 0, docked, p, window, cx));
         }
         if docked {
             page = page.child(

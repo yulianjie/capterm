@@ -120,10 +120,7 @@ impl BotWorkspaceUi {
                             .set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     }
-                    InputEvent::Focus | InputEvent::Blur => {
-                        view.bot_ui.flow.composer_focused = matches!(event, InputEvent::Focus);
-                        cx.notify();
-                    }
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                     _ => {}
                 },
             );

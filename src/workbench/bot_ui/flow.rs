@@ -32,7 +32,6 @@ pub(super) struct FlowUi {
     highlight_clear: Option<Task<()>>,
     tick: Option<Task<()>>,
     expanded_editor: bool,
-    pub(super) composer_focused: bool,
     pub(super) mention_index: usize,
     pub(super) mention_dismissed: Option<SharedString>,
     pub(super) mention_scroll: ScrollHandle,
@@ -265,13 +264,15 @@ impl Workbench {
     }
     pub(super) fn bot_flow(
         &self,
-        width: f32,
-        height: f32,
         left_hidden: bool,
         right_docked: bool,
         p: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
         let thread = self.active_bot_conversation();
         let mono = Theme::global(cx).mono_font_family.clone();
         col()
@@ -321,7 +322,7 @@ impl Workbench {
                 )
             })
             .child(self.bot_transcript(thread, width, &mono, p, cx))
-            .child(self.bot_composer(thread, width < 640., height, p, cx))
+            .child(self.bot_composer(thread, width < 640., height, p, window, cx))
     }
 
     fn bot_thread_header(
