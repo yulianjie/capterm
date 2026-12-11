@@ -21,6 +21,7 @@ pub(crate) mod context_usage;
 pub(crate) mod conversation;
 pub(crate) mod local_agent;
 pub(crate) mod models;
+pub(crate) mod native_coordinator;
 mod output;
 pub(crate) mod worker;
 pub(crate) mod wsl;
@@ -295,8 +296,31 @@ pub(crate) struct BotRun {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelContextUsage {
-    pub(crate) used: u64,
-    pub(crate) window: u64,
+    pub(crate) used: Option<u64>,
+    pub(crate) window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remaining: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) estimated: bool,
+}
+
+impl ModelContextUsage {
+    pub(crate) fn reported(used: u64, window: Option<u64>) -> Self {
+        Self {
+            used: Some(used),
+            window,
+            remaining: None,
+            estimated: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CoordinatorUsage {
+    #[serde(default)]
+    pub(crate) binding: String,
+    pub(crate) cli: BotCli,
+    pub(crate) usage: Option<ModelContextUsage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +432,10 @@ impl BotRun {
 #[serde(from = "StoredBotConversation")]
 pub(crate) struct BotConversation {
     pub(crate) project_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_coordinator: Option<native_coordinator::NativeCoordinator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_coordinator_usage: Option<CoordinatorUsage>,
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
     #[serde(default)]
@@ -442,6 +470,10 @@ pub(crate) struct BotConversation {
 
 #[derive(Deserialize)]
 struct StoredBotConversation {
+    #[serde(default)]
+    native_coordinator: Option<native_coordinator::NativeCoordinator>,
+    #[serde(default)]
+    last_coordinator_usage: Option<CoordinatorUsage>,
     #[serde(default = "default_project_id")]
     project_id: String,
     #[serde(default)]
@@ -479,6 +511,8 @@ impl From<StoredBotConversation> for BotConversation {
         let legacy_members_missing = stored.members.is_none();
         Self {
             project_id: stored.project_id,
+            native_coordinator: stored.native_coordinator,
+            last_coordinator_usage: stored.last_coordinator_usage,
             coordinator: stored.coordinator,
             instructions: stored.instructions,
             working_dir: stored.working_dir,
@@ -1060,7 +1094,8 @@ impl BotStore {
             path: owner_file_path,
         };
         let mut store = Self::load_from(&directory.join(STATE_FILE), false)?;
-        let changed = store.recover_dead_owners(directory, recover)?;
+        let mut changed = store.recover_dead_owners(directory, recover)?;
+        changed |= store.reconcile_native_coordinators()?;
         if changed {
             write_store(directory, &serde_json::to_value(&store)?)?;
         }
@@ -1152,8 +1187,9 @@ impl BotStore {
     }
 
     fn recover_interrupted_room(room: &mut BotConversation) -> bool {
-        let detail = "CapTerm 已重新启动，远端任务状态未知。";
-        let mut changed = false;
+        let detail = "CapTerm 已重新启动，上次执行的最终状态未知。";
+        let interrupted_coordinator = room.interrupt_native_coordinator();
+        let mut changed = interrupted_coordinator.is_some();
         for run in &mut room.runs {
             let run = Arc::make_mut(run);
             if run.status.is_running() {
@@ -1169,7 +1205,11 @@ impl BotStore {
         {
             let turn = Arc::make_mut(turn);
             turn.status = BotRunStatus::Interrupted;
-            turn.detail = detail.to_owned();
+            turn.detail = if interrupted_coordinator.as_deref() == Some(turn.id.as_str()) {
+                "主助手上次请求的送达状态未知，已中断。".into()
+            } else {
+                "CapTerm 已重新启动，执行状态未知。".into()
+            };
             changed = true;
         }
         for task in room.tasks.iter_mut().filter(|task| task.status.is_active()) {
@@ -1226,7 +1266,8 @@ impl BotStore {
             }
         }
         let mut remote = Self::load_from(&persistence.directory.join(STATE_FILE), false)?;
-        let recovered = remote.recover_dead_owners(&persistence.directory, false)?;
+        let mut recovered = remote.recover_dead_owners(&persistence.directory, false)?;
+        recovered |= remote.reconcile_native_coordinators()?;
         if recovered {
             write_store(&persistence.directory, &serde_json::to_value(&remote)?)?;
         }
@@ -1275,6 +1316,7 @@ impl BotStore {
         let merged = merge_store_value(Some(&baseline), Some(&local), Some(&remote))?
             .context("Bot 工作台数据已被删除")?;
         let mut next: Self = serde_json::from_value(merged)?;
+        next.reconcile_native_coordinators()?;
         if is_default_project(&self.active_project_id)
             || next.project(&self.active_project_id).is_some()
         {
@@ -1304,6 +1346,7 @@ impl BotStore {
             }
         }
         let result = change(&mut next)?;
+        next.reconcile_native_coordinators()?;
         for room in &next.conversations {
             if Self::room_is_running(room) {
                 next.runtime_owners
@@ -1495,6 +1538,8 @@ impl BotStore {
 
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
+            last_coordinator_usage: None,
+            native_coordinator: None,
             project_id: project_id.to_owned(),
             coordinator,
             instructions: String::new(),

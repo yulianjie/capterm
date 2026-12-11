@@ -1,4 +1,8 @@
-use std::{collections::HashSet, env, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    env,
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
@@ -20,6 +24,99 @@ pub(super) struct ModelSettings {
 }
 
 impl Settings {
+    pub(super) fn native_identity(&self) -> impl serde::Serialize + '_ {
+        (&self.config, &self.profile)
+    }
+
+    pub(super) fn native_profile(&self) -> Option<&str> {
+        self.config.get("profile").and_then(Value::as_str)
+    }
+
+    pub(super) fn guest_account_verifiable(&self) -> bool {
+        let setting = |key| {
+            self.profile
+                .as_ref()
+                .and_then(|profile| profile.get(key))
+                .or_else(|| self.config.get(key))
+                .and_then(Value::as_str)
+        };
+        if setting("cli_auth_credentials_store") == Some("keyring") {
+            return false;
+        }
+        let provider = setting("model_provider").unwrap_or("openai");
+        !std::iter::once(&self.config)
+            .chain(self.profile.iter())
+            .any(|table| {
+                table
+                    .get("model_providers")
+                    .and_then(|providers| providers.get(provider))
+                    .is_some_and(|provider| {
+                        provider.get("auth").is_some() || provider.get("gateway_oauth").is_some()
+                    })
+            })
+    }
+
+    pub(super) fn native_guest_variables(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::from([
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORGANIZATION",
+            "OPENAI_PROJECT_ID",
+            "PATH",
+        ]);
+        for table in std::iter::once(&self.config).chain(self.profile.iter()) {
+            if let Some(providers) = table.get("model_providers").and_then(Value::as_table) {
+                for provider in providers.values() {
+                    if let Some(key) = provider.get("env_key").and_then(Value::as_str) {
+                        names.insert(key);
+                    }
+                    if let Some(headers) =
+                        provider.get("env_http_headers").and_then(Value::as_table)
+                    {
+                        names.extend(headers.values().filter_map(Value::as_str));
+                    }
+                }
+            }
+        }
+        names.retain(|name| {
+            !name.is_empty()
+                && !name.as_bytes()[0].is_ascii_digit()
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        });
+        names
+    }
+
+    pub(super) fn model_identity(&self) -> impl serde::Serialize + '_ {
+        let value = |key: &str| {
+            self.profile
+                .as_ref()
+                .and_then(|p| p.get(key))
+                .or_else(|| self.config.get(key))
+        };
+        let provider = value("model_provider")
+            .and_then(Value::as_str)
+            .unwrap_or("openai");
+        let endpoint = |t: &Table| {
+            t.get("model_providers")?
+                .get(provider)?
+                .get("base_url")
+                .cloned()
+        };
+        (
+            value("model"),
+            provider,
+            value("model_context_window"),
+            value("openai_base_url"),
+            value("chatgpt_base_url"),
+            self.profile
+                .as_ref()
+                .and_then(endpoint)
+                .or_else(|| endpoint(&self.config)),
+        )
+    }
+
     pub(super) fn apply(
         &self,
         command: &mut Command,
@@ -354,6 +451,78 @@ fn validate_url(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn coordinator_applies_codex_permissions_and_schema_to_start_and_resume() -> Result<()> {
+        use super::super::{BotCli, COORDINATOR_SCHEMA, CommandSession, configure_command};
+
+        let workspace = tempfile::tempdir()?;
+        let environment = ConfigEnvironment {
+            guest: None,
+            remote: None,
+            remote_workspace: None,
+            workspace: workspace.path(),
+        };
+        let settings = Settings {
+            config: Table::new(),
+            profile: None,
+            guest_variables: Some(HashSet::new()),
+        };
+        let thread = "019220a0-1111-7222-8333-123456789abc";
+        for resume in [None, Some(thread)] {
+            let mut command = Command::new("codex");
+            configure_command(
+                BotCli::Codex,
+                None,
+                Some((&settings, false)),
+                &mut command,
+                &environment,
+                "",
+                COORDINATOR_SCHEMA,
+                None,
+                false,
+                &Default::default(),
+                CommandSession {
+                    resume_id: resume,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let args = command.as_std().get_args().collect::<Vec<_>>();
+            assert!(args.starts_with(&[
+                "exec".as_ref(),
+                "--sandbox".as_ref(),
+                "read-only".as_ref()
+            ]));
+            assert_eq!(args.iter().any(|arg| *arg == "resume"), resume.is_some());
+            for flag in ["--ignore-user-config", "--ignore-rules", "--json"] {
+                assert!(args.iter().any(|arg| *arg == flag), "{flag}");
+            }
+            for setting in [
+                "approval_policy=\"never\"",
+                "web_search=\"disabled\"",
+                "features.shell_tool=false",
+                "features.unified_exec=false",
+                "features.apps=false",
+                "features.plugins=false",
+                "features.hooks=false",
+                "features.request_permissions_tool=false",
+            ] {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == "-c" && pair[1] == setting),
+                    "{setting}"
+                );
+            }
+            let schema_path = args
+                .windows(2)
+                .find(|pair| pair[0] == "--output-schema")
+                .context("missing --output-schema")?[1];
+            assert_eq!(std::fs::read_to_string(schema_path)?, COORDINATOR_SCHEMA);
+            std::fs::remove_file(schema_path)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn exposes_only_credential_helpers_without_command_line_secrets() -> Result<()> {

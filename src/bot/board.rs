@@ -727,8 +727,13 @@ impl BotConversation {
         Ok(parents)
     }
 
+    #[cfg(test)]
     pub(crate) fn board_snapshot(&self, turn: Option<&str>, focus: Option<&str>) -> String {
-        self.snapshot(turn, focus, None)
+        self.snapshot(turn, focus, None, MAX_SNAPSHOT_BYTES)
+    }
+
+    pub(super) fn coordinator_board(&self, turn: Option<&str>, byte_limit: usize) -> String {
+        self.snapshot(turn, None, None, byte_limit.min(MAX_SNAPSHOT_BYTES))
     }
 
     pub(super) fn launch_snapshot(
@@ -737,7 +742,7 @@ impl BotConversation {
         task_id: &str,
         run_id: &str,
     ) -> String {
-        self.snapshot(turn, Some(task_id), Some(run_id))
+        self.snapshot(turn, Some(task_id), Some(run_id), MAX_SNAPSHOT_BYTES)
     }
 
     fn snapshot(
@@ -745,7 +750,22 @@ impl BotConversation {
         turn: Option<&str>,
         focus: Option<&str>,
         starting_run: Option<&str>,
+        byte_limit: usize,
     ) -> String {
+        let header = |omitted: usize| {
+            serde_json::json!({
+                "kind": "task_board",
+                "room_id": excerpt_head(&self.id, 64),
+                "current_turn": turn.map(|id| excerpt_head(id, 64)),
+                "your_task_id": focus,
+                "omitted_tasks": omitted,
+            })
+            .to_string()
+        };
+        let mut bytes = header(self.tasks.len()).len();
+        if bytes > byte_limit {
+            return String::new();
+        }
         let focus_task = focus.and_then(|id| self.task(id));
         let mut priority = Vec::new();
         if let Some(task) = focus_task {
@@ -757,7 +777,6 @@ impl BotConversation {
 
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
-        let mut bytes = 0;
         let current = self
             .tasks
             .iter()
@@ -777,21 +796,14 @@ impl BotConversation {
             }
             let starting_run = starting_run.filter(|_| Some(task.id.as_str()) == focus);
             let line = self.task_snapshot_line(task, starting_run);
-            if bytes + line.len() + 1 > MAX_SNAPSHOT_BYTES - 256 {
+            if bytes + line.len() + 1 > byte_limit {
                 break;
             }
             bytes += line.len() + 1;
             lines.push(line);
         }
 
-        let mut snapshot = serde_json::json!({
-            "kind": "task_board",
-            "room_id": excerpt_head(&self.id, 64),
-            "current_turn": turn.map(|id| excerpt_head(id, 64)),
-            "your_task_id": focus,
-            "omitted_tasks": self.tasks.len().saturating_sub(lines.len()),
-        })
-        .to_string();
+        let mut snapshot = header(self.tasks.len().saturating_sub(lines.len()));
         for line in lines {
             snapshot.push('\n');
             snapshot.push_str(&line);

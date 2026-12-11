@@ -1,11 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    BotConversation, BotDefinition, BotRun, BotRunStatus, HistoryUsage, excerpt_head, excerpt_tail,
-};
+use super::{BotConversation, BotDefinition, BotRun, BotRunStatus, excerpt_head, excerpt_tail};
 
-const COORDINATOR_HISTORY_BYTES: usize = 40 * 1024;
+pub(super) const FALLBACK_HISTORY_BYTES: usize = 40 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MainTurn {
@@ -270,57 +268,43 @@ fn validate_model(value: &str) -> Result<()> {
 }
 
 impl BotConversation {
-    pub(crate) fn coordinator_history_usage(&self) -> HistoryUsage {
-        let used = if self.turns.is_empty() && self.runs.is_empty() && self.tasks.is_empty() {
-            0
-        } else {
-            self.coordinator_context(None).len()
-        };
-        HistoryUsage {
-            used,
-            budget: COORDINATOR_HISTORY_BYTES,
-        }
-    }
+    /// Budget is measured after the JSONL history is embedded in the JSON request.
+    pub(crate) fn coordinator_context(&self, current: Option<&str>, budget: usize) -> String {
+        use std::collections::HashMap;
 
-    pub(crate) fn coordinator_context(&self, current: Option<&str>) -> String {
-        // Keep the latest turn and its actual tool results in scope across handoffs.
-        // Serialize content as data so a remote answer cannot select a host or CLI.
-        let mut context = self.board_snapshot(current, None);
-        let mut records = Vec::new();
-        let mut bytes = context.len();
-        let current_runs = current.map_or(0, |turn| {
-            self.runs
-                .iter()
-                .filter(|run| run.turn_id.as_deref() == Some(turn))
-                .count()
-        });
-        // Share the budget among this turn's results before adding older history.
-        let current_run_budget =
-            COORDINATOR_HISTORY_BYTES.saturating_sub(bytes + 1024) / current_runs.max(1);
-        let mut push = |line: String| {
-            if bytes + line.len() + 1 > COORDINATOR_HISTORY_BYTES {
-                return false;
+        if budget == 0 {
+            return String::new();
+        }
+        // Reserve at most half for the board. Its JSONL text can double in size
+        // when escaped into the request. Let the snapshot count its omitted rows.
+        let mut context = self.coordinator_board(current, budget / 4);
+        let mut remaining = budget.saturating_sub(context.lines().map(history_line_cost).sum());
+        let mut by_turn = HashMap::<&str, Vec<&BotRun>>::new();
+        let mut unassigned = Vec::new();
+        for run in self.runs.iter().rev() {
+            if let Some(id) = run.turn_id.as_deref() {
+                by_turn.entry(id).or_default().push(run);
+            } else {
+                unassigned.push(run);
             }
-            bytes += line.len() + 1;
-            records.push(line);
-            true
-        };
+        }
+        let current_runs = current.and_then(|id| by_turn.get(id)).map_or(0, Vec::len);
+        let current_share = remaining.saturating_sub(1024) / current_runs.max(1);
         let end = current
             .and_then(|id| self.turns.iter().rposition(|turn| turn.id == id))
-            .map_or(self.turns.len(), |index| index + 1);
-        'history: for turn in self.turns[..end].iter().rev().take(20) {
-            let is_current = Some(turn.id.as_str()) == current;
-            let run_budget = if is_current {
-                current_run_budget
+            .map_or(self.turns.len(), |i| i + 1);
+        let mut records = Vec::new();
+        // Scale individual excerpts too, so a large window can carry a long recent reply.
+        let excerpt_limit = |base: usize| {
+            if budget > FALLBACK_HISTORY_BYTES {
+                budget
             } else {
-                COORDINATOR_HISTORY_BYTES
-            };
-            for run in self
-                .runs
-                .iter()
-                .rev()
-                .filter(|run| run.turn_id.as_deref() == Some(&turn.id))
-            {
+                base
+            }
+        };
+        'history: for turn in self.turns[..end].iter().rev() {
+            let is_current = Some(turn.id.as_str()) == current;
+            for run in by_turn.get(turn.id.as_str()).into_iter().flatten() {
                 let retry = run
                     .task_id
                     .as_deref()
@@ -328,88 +312,98 @@ impl BotConversation {
                     .and_then(|task| {
                         task.coordinator_retries
                             .iter()
-                            .find(|retry| retry.run_id.as_deref() == Some(&run.id))
+                            .find(|r| r.run_id.as_deref() == Some(&run.id))
                     });
-                if !push(coordinator_run_line(
-                    run, &turn.id, is_current, run_budget, retry,
-                )) {
+                let share = if is_current {
+                    remaining.min(current_share)
+                } else {
+                    remaining
+                };
+                let Some((line, cost)) = fit_history_record(share, |limit| {
+                    let task = excerpt_limit(1600).min(limit / 4);
+                    let result = excerpt_limit(4600).min(limit - limit / 4);
+                    serde_json::json!({
+                        "kind": "assistant_task",
+                        "turn_id": turn.id,
+                        "task_id": run.task_id,
+                        "run_id": run.id,
+                        "assistant": excerpt_head(&run.bot_name, 96),
+                        "task": excerpt_head(&run.prompt, task),
+                        "status": run.status.label(),
+                        "result": excerpt_tail(&run.output, result),
+                        "current_turn": is_current,
+                        "coordinator_retry": retry.map(|r| serde_json::json!({
+                            "previous_run_id": r.previous_run_id,
+                            "cause": r.cause.as_deref().map(|c| excerpt_head(c, task / 4)),
+                            "instructions": excerpt_head(&r.instructions, task / 2),
+                        })),
+                    })
+                    .to_string()
+                }) else {
                     break 'history;
-                }
+                };
+                remaining -= cost;
+                records.push(line);
             }
-            if !push(
-                serde_json::json!({"kind":"conversation","turn_id":turn.id,"status":turn.status.label(),"user":excerpt_head(&turn.prompt, 2000),"answer":excerpt_tail(&turn.reply, 1600),
-                "current_turn":is_current}).to_string(),
-            ) {
+            let Some((line, cost)) = fit_history_record(remaining, |limit| {
+                serde_json::json!({
+                    "kind": "conversation",
+                    "turn_id": turn.id,
+                    "status": turn.status.label(),
+                    "user": excerpt_head(&turn.prompt, excerpt_limit(2000).min(limit / 2)),
+                    "answer": excerpt_tail(&turn.reply, excerpt_limit(1600).min(limit / 2)),
+                    "current_turn": is_current,
+                })
+                .to_string()
+            }) else {
                 break;
-            }
+            };
+            remaining -= cost;
+            records.push(line);
         }
-        for run in self
-            .runs
-            .iter()
-            .rev()
-            .filter(|r| r.turn_id.is_none())
-            .take(6)
-        {
-            if !push(
-                serde_json::json!({"kind":"previous_task","assistant":run.bot_name,"request":excerpt_head(&run.prompt, 1200),
-                "result":excerpt_tail(&run.output, 2400)}).to_string(),
-            ) {
+        for run in unassigned {
+            let Some((line, cost)) = fit_history_record(remaining, |limit| {
+                serde_json::json!({
+                    "kind": "previous_task",
+                    "assistant": excerpt_head(&run.bot_name, 96),
+                    "request": excerpt_head(&run.prompt, excerpt_limit(1200).min(limit / 3)),
+                    "result": excerpt_tail(&run.output, excerpt_limit(2400).min(limit - limit / 3)),
+                })
+                .to_string()
+            }) else {
                 break;
-            }
+            };
+            remaining -= cost;
+            records.push(line);
         }
-        records.reverse();
-        for record in records {
-            context.push('\n');
+        for record in records.into_iter().rev() {
+            if !context.is_empty() {
+                context.push('\n');
+            }
             context.push_str(&record);
         }
         context
     }
 }
 
-fn coordinator_run_line(
-    run: &BotRun,
-    turn: &str,
-    current: bool,
-    budget: usize,
-    retry: Option<&super::board::CoordinatorRetry>,
-) -> String {
-    const ELLIPSIS_BYTES: usize = '…'.len_utf8();
-    let assistant = excerpt_head(&run.bot_name, 96);
-    let mut task_limit = 1600.min(budget / 4);
-    let mut result_limit = 4600.min(budget * 3 / 4);
+// JSONL records already escape control characters. The outer JSON string escapes
+// quotes and backslashes once more and encodes a separating newline as two bytes.
+fn history_line_cost(line: &str) -> usize {
+    line.len() + line.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() + 2
+}
+
+fn fit_history_record(budget: usize, render: impl Fn(usize) -> String) -> Option<(String, usize)> {
+    let mut limit = budget;
     loop {
-        let task = if task_limit >= ELLIPSIS_BYTES {
-            excerpt_head(&run.prompt, task_limit)
-        } else {
-            "".into()
-        };
-        let result = if result_limit >= ELLIPSIS_BYTES {
-            excerpt_tail(&run.output, result_limit)
-        } else {
-            "".into()
-        };
-        let line = serde_json::json!({
-            "kind": "assistant_task",
-            "turn_id": turn,
-            "task_id": run.task_id,
-            "run_id": run.id,
-            "assistant": assistant,
-            "task": task,
-            "status": run.status.label(),
-            "result": result,
-            "current_turn": current,
-            "coordinator_retry": retry.map(|retry| serde_json::json!({
-                "previous_run_id": retry.previous_run_id,
-                "cause": retry.cause.as_deref().map(|text| excerpt_head(text, task_limit / 4)),
-                "instructions": excerpt_head(&retry.instructions, task_limit / 2),
-            })),
-        })
-        .to_string();
-        if line.len() < budget || (task_limit < ELLIPSIS_BYTES && result_limit < ELLIPSIS_BYTES) {
-            return line;
+        let line = render(limit);
+        let cost = history_line_cost(&line);
+        if cost <= budget {
+            return Some((line, cost));
         }
-        task_limit /= 2;
-        result_limit /= 2;
+        if limit == 0 {
+            return None;
+        }
+        limit /= 2;
     }
 }
 
@@ -435,7 +429,7 @@ mod tests {
                 "prompt": "work", "output": "finished", "status": "succeeded", "started_at": 1,
             }]
         }))?;
-        let context = room.coordinator_context(Some("1"));
+        let context = room.coordinator_context(Some("1"), FALLBACK_HISTORY_BYTES);
         let records = context
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
@@ -483,8 +477,8 @@ mod tests {
             "turns": [{"id": turn, "prompt": "Review", "status": "running", "started_at": 1}],
             "tasks": tasks, "runs": runs,
         }))?;
-        let context = room.coordinator_context(Some(&turn));
-        assert!(context.len() <= COORDINATOR_HISTORY_BYTES);
+        let context = room.coordinator_context(Some(&turn), FALLBACK_HISTORY_BYTES);
+        assert!(context.len() <= FALLBACK_HISTORY_BYTES);
         let results = context
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)

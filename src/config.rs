@@ -788,6 +788,12 @@ impl Settings {
 }
 
 fn data_dir() -> Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("CAPTERM_TEST_DATA_DIR") {
+        let path = PathBuf::from(path);
+        anyhow::ensure!(path.is_absolute(), "CAPTERM_TEST_DATA_DIR must be absolute");
+        return Ok(path);
+    }
     Ok(dirs::config_dir()
         .context("Find user settings directory")?
         .join("CapTerm"))

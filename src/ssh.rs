@@ -447,6 +447,7 @@ fn read_host_pins(host: &str, port: u16, path: &Path) -> Result<Vec<(usize, Publ
 
 pub struct Connection {
     target: Arc<client::Handle<HostVerifier>>,
+    target_identity: Option<(String, u16, String, String)>,
     forwarding: Forwarding,
     agent_forward: Option<Arc<AgentForwarding>>,
     jumps: Vec<Arc<SharedHop>>,
@@ -734,6 +735,14 @@ impl Connection {
                 report(HopStage::Connected, rtt_ms, Some(authentication), None);
                 return Ok(Self {
                     target: session,
+                    target_identity: persistent_key.get().map(|key| {
+                        (
+                            host,
+                            hop.port,
+                            hop.user.clone(),
+                            key.fingerprint(HashAlg::Sha256).to_string(),
+                        )
+                    }),
                     forwarding,
                     agent_forward,
                     jumps: sessions,
@@ -764,6 +773,13 @@ impl Connection {
 
     pub fn cipher(&self) -> Option<&str> {
         self.cipher.get().map(String::as_str)
+    }
+
+    /// The final authenticated target, available when its host key was saved or already pinned.
+    pub(crate) fn coordinator_host_identity(&self) -> Option<(&str, u16, &str, &str)> {
+        self.target_identity
+            .as_ref()
+            .map(|(host, port, user, key)| (host.as_str(), *port, user.as_str(), key.as_str()))
     }
 
     pub fn forwardings(&self) -> &[PortForward] {
@@ -2746,6 +2762,9 @@ mod tests {
             ..Default::default()
         };
         let (_cancel, cancellation) = oneshot::channel();
+        let room = serde_json::from_value(serde_json::json!({
+            "id":"room", "title":"SSH", "turns":[{"id":"turn","prompt":"Earlier chat in this folder","status":"running","started_at":0}]
+        }))?;
         let (engine, decision) = local_agent::coordinate(
             &choice,
             Some(connection),
@@ -2754,7 +2773,12 @@ mod tests {
             "/fixture/Selected Folder",
             None,
             &[],
-            "Earlier chat in this folder",
+            Some(local_agent::CoordinatorHistory {
+                room: &room,
+                turn: "turn",
+                profile: "ssh",
+                native: local_agent::NativeCoordinatorMode::Independent,
+            }),
             0,
             None,
             |_| {},

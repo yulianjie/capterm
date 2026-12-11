@@ -5,8 +5,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) async fn query(connection: &Connection, script: &str, limit: usize) -> Result<Vec<u8>> {
     let (_keep, mut cancel) = oneshot::channel();
-    let (exit, output) =
-        capture(connection, script, &[], &mut cancel, QUERY_TIMEOUT, limit).await?;
+    query_cancellable(connection, script, limit, &mut cancel).await
+}
+
+pub(super) async fn query_cancellable(
+    connection: &Connection,
+    script: &str,
+    limit: usize,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Vec<u8>> {
+    let (exit, output) = capture(connection, script, &[], cancel, QUERY_TIMEOUT, limit).await?;
     ensure!(
         exit == TaskExit::Exited(0),
         "无法读取 SSH CLI 设置（{exit:?}）"
@@ -72,7 +80,7 @@ pub(super) async fn run_version(
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<ProcessOutput> {
     let (exit, output) = probe_version(connection, choice, cli, working_dir, cancel).await?;
-    check_exit(exit, output)
+    guest_process_output(Ok((exit, output)), "SSH", false, None)
 }
 
 async fn probe_version(
@@ -111,6 +119,8 @@ pub(super) async fn run_plan(
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
     on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+    track_delivery: bool,
+    binding: Option<&native_guest::GuestBinding>,
 ) -> Result<ProcessOutput> {
     let directory = environment
         .remote_workspace
@@ -124,19 +134,20 @@ pub(super) async fn run_plan(
         input,
         working_dir,
         response_path,
+        binding,
     )
     .await?;
-    let (exit, output) = capture_stream(
+    let result = capture_stream(
         connection,
         &bootstrap,
         script.as_bytes(),
         cancel,
         deadline,
-        MAX_STDOUT_BYTES,
+        stdout_budget(input.len()),
         on_stdout,
     )
-    .await?;
-    check_exit(exit, output)
+    .await;
+    guest_process_output(result, "SSH", track_delivery, binding)
 }
 
 fn directory_command(directory: &str) -> String {
@@ -170,6 +181,7 @@ async fn plan_script(
     input: &[u8],
     working_dir: &str,
     response_path: Option<&Path>,
+    binding: Option<&native_guest::GuestBinding>,
 ) -> Result<String> {
     let mapped_path = |path: &Path| -> Result<String> {
         let relative = path.strip_prefix(workspace).context("CLI 临时路径无效")?;
@@ -209,12 +221,16 @@ async fn plan_script(
         "printf '%s' {} > {input_path}\n",
         shell_quote(input)
     ));
-    script.push_str(&directory_command(if working_dir.is_empty() {
-        directory
+    if let Some(binding) = binding {
+        script.push_str(&binding.guard());
     } else {
-        working_dir
-    }));
-    script.push('\n');
+        script.push_str(&directory_command(if working_dir.is_empty() {
+            directory
+        } else {
+            working_dir
+        }));
+        script.push('\n');
+    }
 
     let command = command.as_std();
     for (key, value) in command.get_envs() {
@@ -249,6 +265,12 @@ async fn plan_script(
         script.push_str(&format!(" > {stdout_path}"));
     }
     script.push_str(" & cli=$!\nwait \"$cli\"\nstatus=$?\n");
+    if command
+        .get_envs()
+        .any(|(key, value)| key == "CAPTERM_OPENCODE_WINDOW" && value.is_some())
+    {
+        script.push_str("if test -f \"$CAPTERM_OPENCODE_WINDOW\"; then printf '\\n' >&2; head -c 1024 < \"$CAPTERM_OPENCODE_WINDOW\" >&2; printf '\\n' >&2; fi\n");
+    }
     if let Some(path) = response_path {
         let remote = shell_quote(&mapped_path(path)?);
         script.push_str(&format!(
@@ -258,19 +280,6 @@ async fn plan_script(
     }
     script.push_str("exit \"$status\"\n");
     Ok(script)
-}
-
-fn check_exit(exit: TaskExit, output: ProcessOutput) -> Result<ProcessOutput> {
-    match exit {
-        TaskExit::Exited(0) => Ok(output),
-        TaskExit::Exited(code) => Err(ProcessExitFailure {
-            status: code.to_string(),
-            diagnostic: exit_diagnostic(&output.stdout, &output.stderr),
-            model_rejected: model_rejected(&output.stdout) || model_rejected(&output.stderr),
-        }
-        .into()),
-        other => bail!("SSH 主助手执行中断（{other:?}）"),
-    }
 }
 
 async fn capture(
@@ -384,6 +393,7 @@ printf 'CLI chatter\n'"#,
             input.as_bytes(),
             &project_dir,
             Some(&response),
+            None,
         )
         .await?;
         let command_line = bootstrap(&remote_dir);

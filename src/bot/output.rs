@@ -16,7 +16,7 @@ pub(crate) struct AgentOutput {
     pub(crate) text: String,
     pub(crate) diagnostics: String,
     pub(crate) session_id: Option<String>,
-    context_usage: Option<ModelContextUsage>,
+    pub(crate) context_usage: Option<ModelContextUsage>,
 }
 
 struct Output<'a> {
@@ -53,6 +53,7 @@ impl<'a> From<&'a mut AgentOutput> for Output<'a> {
 
 #[derive(Default)]
 struct Completion {
+    coordinator: bool,
     observed: bool,
     failure: Option<String>,
     pi_reply_error: Option<String>,
@@ -87,6 +88,11 @@ pub(crate) struct BotOutputParser {
 }
 
 impl BotOutputParser {
+    pub(crate) fn coordinator(cli: BotCli) -> Self {
+        let mut parser = Self::new(cli);
+        parser.completion.coordinator = true;
+        parser
+    }
     pub(crate) fn new(cli: BotCli) -> Self {
         Self {
             cli,
@@ -122,10 +128,22 @@ impl BotOutputParser {
         }
         let cli = self.cli;
         let completion = &mut self.completion;
-        if self.stdout.push(bytes, MAX_EVENT_BYTES, |line| {
+        // A coordinator lifecycle event may contain its entire encoded input.
+        let limit = if completion.coordinator {
+            MAX_EVENT_BYTES + 2 * super::local_agent::MAX_COORDINATOR_PROMPT_BYTES
+        } else {
+            MAX_EVENT_BYTES
+        };
+        if self.stdout.push(bytes, limit, |line| {
             parse_event(cli, completion, &mut output, line);
         }) {
-            diagnostic(&mut output, "CLI 输出的一条结构化事件超过 2 MiB，已省略。");
+            diagnostic(
+                &mut output,
+                &format!(
+                    "CLI 输出的一条结构化事件超过 {} MiB，已省略。",
+                    limit / (1024 * 1024)
+                ),
+            );
         }
     }
 
@@ -175,6 +193,10 @@ impl BotOutputParser {
 
     pub(crate) fn failure(&self) -> Option<&str> {
         self.completion.failure.as_deref()
+    }
+
+    pub(super) fn observed_completion(&self) -> bool {
+        self.completion.observed
     }
 
     pub(crate) fn take_actions(&mut self) -> Vec<WorkerAction> {
@@ -487,6 +509,10 @@ fn codex_event(event: &Value, completion: &mut Completion, output: &mut Output<'
             match item["type"].as_str() {
                 Some("agent_message") => {
                     if let Some(text) = item["text"].as_str() {
+                        if completion.coordinator {
+                            // The coordinator consumes the final structured decision only.
+                            output.text.clear();
+                        }
                         reply(output, completion, text);
                     }
                 }
@@ -561,12 +587,12 @@ fn claude_event(event: &Value, completion: &mut Completion, output: &mut Output<
         Some("result") => {
             parse_session_id(BotCli::Claude, output, &event["session_id"]);
             completion.observed = true;
-            if let Some((model, used)) = completion.claude_usage.take()
-                && let Some(window) = event["modelUsage"][model.as_str()]["contextWindow"].as_u64()
-                && window > 0
-            {
-                *output.context_usage = Some(ModelContextUsage { used, window });
-            }
+            *output.context_usage = completion.claude_usage.take().map(|(model, used)| {
+                let window = event["modelUsage"][model.as_str()]["contextWindow"]
+                    .as_u64()
+                    .filter(|&n| n > 0);
+                ModelContextUsage::reported(used, window)
+            });
             let result = event["result"].as_str();
             if event["is_error"].as_bool().unwrap_or_default() {
                 let message = result
@@ -596,6 +622,7 @@ fn claude_message_usage(message: &Value) -> Option<(String, u64)> {
 fn opencode_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>) {
     parse_session_id(BotCli::OpenCode, output, &event["sessionID"]);
     match event["type"].as_str() {
+        Some("step_start") => *output.context_usage = None,
         Some("text") => {
             if let Some(text) = event["part"]["text"].as_str() {
                 reply(output, completion, text);
@@ -603,7 +630,21 @@ fn opencode_event(event: &Value, completion: &mut Completion, output: &mut Outpu
                 completion.observed = true;
             }
         }
-        Some("step_finish") => completion.observed = true,
+        Some("step_finish") => {
+            completion.observed = true;
+            let tokens = &event["part"]["tokens"];
+            let used = tokens["total"].as_u64().or_else(|| {
+                tokens["input"]
+                    .as_u64()?
+                    .checked_add(tokens["output"].as_u64()?)?
+                    .checked_add(tokens["reasoning"].as_u64().unwrap_or(0))?
+                    .checked_add(tokens["cache"]["read"].as_u64().unwrap_or(0))?
+                    .checked_add(tokens["cache"]["write"].as_u64().unwrap_or(0))
+            });
+            *output.context_usage = used
+                .filter(|&n| n > 0)
+                .map(|used| ModelContextUsage::reported(used, None));
+        }
         Some("tool_use") => {
             if let Some(name) = event["part"]["tool"].as_str() {
                 diagnostic(output, &format!("工具：{name}"));
@@ -661,6 +702,10 @@ fn pi_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>)
         }
         Some("message_end") if event["message"]["role"] == "assistant" => {
             let message = &event["message"];
+            *output.context_usage = message["usage"]["totalTokens"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .map(|used| ModelContextUsage::reported(used, None));
             if let Some(stream) = completion.pi_stream.take() {
                 *output.text = stream.before;
             }
@@ -969,6 +1014,37 @@ mod message_boundary_tests {
     use super::*;
 
     #[test]
+    fn last_opencode_step_replaces_usage_and_new_step_invalidates_it() {
+        let mut parser = BotOutputParser::coordinator(BotCli::OpenCode);
+        let mut output = AgentOutput::default();
+        parser.stdout_to(&mut output, br#"{"type":"step_finish","part":{"tokens":{"total":9000}}}
+{"type":"step_finish","part":{"tokens":{"input":10,"output":2,"reasoning":1,"cache":{"read":50,"write":5}}}}
+"#);
+        assert_eq!(
+            output.context_usage,
+            Some(ModelContextUsage::reported(68, None))
+        );
+        parser.stdout_to(&mut output, b"{\"type\":\"step_start\"}\n");
+        assert_eq!(output.context_usage, None);
+    }
+
+    #[test]
+    fn coordinator_reads_only_the_final_codex_message() {
+        let mut parser = BotOutputParser::coordinator(BotCli::Codex);
+        let mut output = AgentOutput::default();
+        parser.stdout_to(
+            &mut output,
+            br#"{"type":"item.completed","item":{"type":"agent_message","text":"Checking."}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Final decision"}}
+{"type":"turn.completed","usage":{"input_tokens":99999}}
+"#,
+        );
+        parser.finish_to(&mut output);
+        assert_eq!(output.text, "Final decision");
+        assert_eq!(output.context_usage, None);
+    }
+
+    #[test]
     fn claude_context_uses_last_top_level_message_and_its_model_window() {
         let stdout = br#"
 {"type":"assistant","message":{"model":"previous","usage":{"input_tokens":140000,"output_tokens":100}}}
@@ -982,10 +1058,7 @@ mod message_boundary_tests {
         parser.finish_to(&mut output);
         assert_eq!(
             output.context_usage,
-            Some(ModelContextUsage {
-                used: 11030,
-                window: 100000,
-            })
+            Some(ModelContextUsage::reported(11030, Some(100000)))
         );
     }
 

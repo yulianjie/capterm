@@ -138,8 +138,8 @@ fn rollout_usage(tail: &[u8]) -> Option<ModelContextUsage> {
             Some("token_count") if !payload["info"].is_null() => {
                 let info = &payload["info"];
                 let used = info["last_token_usage"]["total_tokens"].as_u64()?;
-                let window = info["model_context_window"].as_u64()?;
-                return (used > 0 && window > 0).then_some(ModelContextUsage { used, window });
+                let window = info["model_context_window"].as_u64().filter(|&n| n > 0);
+                return (used > 0).then_some(ModelContextUsage::reported(used, window));
             }
             _ => {}
         }
@@ -159,10 +159,7 @@ mod tests {
         let with_limits = format!("{usage}\n{rate_limit}\n");
         assert_eq!(
             rollout_usage(with_limits.as_bytes()),
-            Some(ModelContextUsage {
-                used: 41000,
-                window: 200000,
-            })
+            Some(ModelContextUsage::reported(41000, Some(200000)))
         );
         assert_eq!(
             rollout_usage(format!("{with_limits}{compaction}\n{rate_limit}\n").as_bytes()),
@@ -171,7 +168,7 @@ mod tests {
         let next = usage.replace("41000", "4000");
         assert_eq!(
             rollout_usage(format!("{with_limits}{compaction}\n{next}\n").as_bytes())
-                .map(|usage| usage.used),
+                .and_then(|usage| usage.used),
             Some(4000)
         );
     }
@@ -190,10 +187,7 @@ mod tests {
         )?;
         assert_eq!(
             read_local_rollout(&home, session),
-            Some(ModelContextUsage {
-                used: 14000,
-                window: 200000,
-            })
+            Some(ModelContextUsage::reported(14000, Some(200000)))
         );
         assert_eq!(read_local_rollout(&home, "other-session"), None);
         Ok(())

@@ -6,7 +6,6 @@ fn history_usage_tracks_the_bytes_included_in_the_request() -> Result<()> {
     let mut store = BotStore::default();
     store.create_conversation("Context history")?;
     let room = &mut store.conversations[0];
-    assert_eq!(room.coordinator_history_usage().used, 0);
     assert_eq!(room.worker_history_usage().used, 0);
     for index in 0..30 {
         room.turns.push(Arc::new(conversation::MainTurn {
@@ -21,10 +20,8 @@ fn history_usage_tracks_the_bytes_included_in_the_request() -> Result<()> {
             events: Vec::new(),
         }));
     }
-    let context = room.coordinator_context(None);
-    let history = room.coordinator_history_usage();
-    assert_eq!(history.used, context.len());
-    assert!(history.used <= history.budget);
+    let context = room.coordinator_context(None, conversation::FALLBACK_HISTORY_BYTES);
+    assert!(context.len() <= conversation::FALLBACK_HISTORY_BYTES);
     assert!(context.contains("第 29 轮"));
     assert!(!context.contains("第 0 轮"));
     let (records, worker) = room.worker_history(None, None);
@@ -1496,7 +1493,7 @@ fn coordinator_retry_resumes_exact_session_preserves_dag_runs_and_recovery_histo
     assert!(review.contains(&first.run_id));
     assert!(
         store.conversations[0]
-            .coordinator_context(Some(&turn))
+            .coordinator_context(Some(&turn), conversation::FALLBACK_HISTORY_BYTES)
             .contains("Check the endpoint before retrying")
     );
     let persisted = tempfile::tempdir()?;
@@ -2371,7 +2368,10 @@ fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
     assert_eq!(caller["task_id"], parent);
     assert_eq!(own["assistant"], "Beta");
     assert_eq!(room.task(&child).unwrap().bot_id, beta);
-    assert!(room.coordinator_context(Some(&current)).contains(&child));
+    assert!(
+        room.coordinator_context(Some(&current), conversation::FALLBACK_HISTORY_BYTES)
+            .contains(&child)
+    );
     Ok(())
 }
 

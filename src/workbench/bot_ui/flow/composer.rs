@@ -109,32 +109,33 @@ impl Workbench {
                 let run = selected_task
                     .and_then(|task| task.run_id.as_deref())
                     .and_then(|id| thread.runs.iter().find(|run| run.id == id));
-                run.map_or(ContextIndicator::Model(None), |run| {
+                run.map_or(ContextIndicator::Model(None, None), |run| {
                     if let Some(usage) = run.context_usage {
-                        ContextIndicator::Model(Some(usage))
+                        ContextIndicator::Model(Some(usage), None)
                     } else {
                         self.bot_ui
                             .flow
                             .reply_context
                             .as_ref()
                             .filter(|(id, _)| id == &run.id)
-                            .map_or(ContextIndicator::Model(None), |(_, usage)| match usage {
-                                Some(usage) => ContextIndicator::Model(Some(*usage)),
-                                None => ContextIndicator::Loading,
-                            })
+                            .map_or(
+                                ContextIndicator::Model(None, None),
+                                |(_, usage)| match usage {
+                                    Some(usage) => ContextIndicator::Model(Some(*usage), None),
+                                    None => ContextIndicator::Loading,
+                                },
+                            )
                     }
                 })
+            } else if direct.is_none()
+                && parsed
+                    .as_ref()
+                    .is_none_or(|message| !message.everyone && message.assistants.is_empty())
+            {
+                let snapshot = thread.last_coordinator_usage.as_ref();
+                ContextIndicator::Model(snapshot.and_then(|s| s.usage), snapshot.map(|s| s.cli))
             } else {
-                let usage = if direct.is_none()
-                    && parsed
-                        .as_ref()
-                        .is_none_or(|message| !message.everyone && message.assistants.is_empty())
-                {
-                    thread.coordinator_history_usage()
-                } else {
-                    thread.worker_history_usage()
-                };
-                ContextIndicator::History(usage)
+                ContextIndicator::History(thread.worker_history_usage())
             }
         });
         // Startup can focus the composer before the first focus event arrives.
@@ -917,28 +918,84 @@ impl Workbench {
 
 enum ContextIndicator {
     History(HistoryUsage),
-    Model(Option<ModelContextUsage>),
+    Model(Option<ModelContextUsage>, Option<BotCli>),
     Loading,
 }
 
 impl ContextIndicator {
     fn render(self, p: Palette) -> impl IntoElement {
-        let (title, detail, meter, loading) = match self {
+        let coordinator = match &self {
+            Self::Model(_, Some(cli)) => Some(format!("最近一次主助手调用 · {}", cli.label())),
+            _ => None,
+        };
+        let (title, detail, meter, percentages, loading) = match self {
             Self::History(HistoryUsage { used, budget }) => (
                 "会话历史预算",
                 format!("已用 {used} / 共 {budget} 字节"),
                 Some((used as u64, budget as u64)),
+                Some(format!(
+                    "已用 {}% · 剩余 {}%",
+                    100 - remaining_percent(used as u64, budget as u64),
+                    remaining_percent(used as u64, budget as u64),
+                )),
                 false,
             ),
-            Self::Model(Some(ModelContextUsage { used, window })) if window > 0 => (
-                "模型上下文",
-                format!("已用 {used} / 共 {window} token"),
-                Some((used, window)),
-                false,
-            ),
-            Self::Model(_) => (
+            Self::Model(Some(sample), cli) => {
+                let used = sample.used;
+                let window = sample.window.filter(|&window| window > 0);
+                let remaining = sample.remaining.or_else(|| {
+                    (!sample.estimated && cli != Some(BotCli::Claude))
+                        .then(|| {
+                            window
+                                .zip(used)
+                                .map(|(window, used)| window.saturating_sub(used))
+                        })
+                        .flatten()
+                });
+                let occupied = if cli == Some(BotCli::Pi) && !sample.estimated {
+                    "上次请求用量"
+                } else if sample.estimated {
+                    "估算已用"
+                } else {
+                    "已用"
+                };
+                let available = if sample.estimated {
+                    "估算剩余"
+                } else {
+                    "剩余"
+                };
+                let used_label = used.map_or("用量未知".to_owned(), |used| {
+                    format!("{occupied} {used} token")
+                });
+                let window_label = window.map_or("窗口大小未知".to_owned(), |window| {
+                    format!("窗口 {window} token")
+                });
+                let remaining_label = remaining.map_or("剩余未知".to_owned(), |remaining| {
+                    format!("{available} {remaining} token")
+                });
+                let meter = window
+                    .zip(remaining)
+                    .map(|(window, free)| (window.saturating_sub(free), window));
+                let percentages = meter.map(|(used, capacity)| {
+                    let percent = remaining_percent(used, capacity);
+                    if sample.estimated || sample.remaining.is_some() {
+                        format!("{available} {percent}%")
+                    } else {
+                        format!("已用 {}% · 剩余 {percent}%", 100 - percent)
+                    }
+                });
+                (
+                    "模型上下文",
+                    format!("{used_label} · {window_label} · {remaining_label}"),
+                    meter,
+                    percentages,
+                    false,
+                )
+            }
+            Self::Model(None, _) => (
                 "上下文未知",
                 "CLI 尚未提供完整的用量和窗口大小".to_owned(),
+                None,
                 None,
                 false,
             ),
@@ -946,13 +1003,10 @@ impl ContextIndicator {
                 "读取上下文…",
                 "正在读取该任务的原生 CLI 会话用量".to_owned(),
                 None,
+                None,
                 true,
             ),
         };
-        let percentages = meter.map(|(used, capacity)| {
-            let remaining = remaining_percent(used, capacity);
-            format!("已用 {}% · 剩余 {remaining}%", 100 - remaining)
-        });
         let progress = meter
             .map(|(used, capacity)| {
                 let color = if remaining_percent(used, capacity) <= 20 {
@@ -989,11 +1043,15 @@ impl ContextIndicator {
             .tooltip(move |window, cx| {
                 let percentages = percentages.clone();
                 let detail = detail.clone();
+                let coordinator = coordinator.clone();
                 Tooltip::element(move |_, _| {
                     col()
                         .gap(px(3.))
                         .text_size(ui_text(12.))
                         .child(muted(title, p))
+                        .when_some(coordinator.clone(), |tip, source| {
+                            tip.child(muted(source, p))
+                        })
                         .when_some(percentages.clone(), |tip, percentages| {
                             tip.child(div().font_weight(FontWeight::SEMIBOLD).child(percentages))
                         })

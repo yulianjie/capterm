@@ -180,6 +180,8 @@ pub(super) async fn run_wsl_plan(
         cancel,
         deadline,
         &mut |_| {},
+        false,
+        None,
     )
     .await
 }
@@ -192,6 +194,8 @@ pub(super) async fn run_wsl_plan_stream(
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
     on_stdout: &mut (dyn FnMut(&[u8]) + Send),
+    track_delivery: bool,
+    binding: Option<&native_guest::GuestBinding>,
 ) -> Result<ProcessOutput> {
     let mapped = |s: &std::ffi::OsStr| -> Result<String> {
         let p = Path::new(s);
@@ -202,15 +206,20 @@ pub(super) async fn run_wsl_plan_stream(
         }
     };
     let spec = command.as_std();
-    let cwd = if working_dir.is_empty() {
-        &guest.linux
+    let directory = if let Some(binding) = binding {
+        binding.guard()
     } else {
-        working_dir
+        let cwd = if working_dir.is_empty() {
+            &guest.linux
+        } else {
+            working_dir
+        };
+        format!(
+            "CDPATH= cd {} || {{ printf '%s\\n' '无法访问主会话工作目录' >&2; exit 3; }}",
+            shell_quote(cwd)
+        )
     };
-    let mut lines = vec![format!(
-        "cd {} || {{ printf '%s\\n' '无法访问主会话工作目录' >&2; exit 3; }}",
-        shell_quote(cwd)
-    )];
+    let mut lines = vec![directory];
     for (key, value) in spec.get_envs() {
         let key = key.to_str().context("无效的配置键")?;
         ensure!(
@@ -233,24 +242,21 @@ pub(super) async fn run_wsl_plan_stream(
     let script = guest.host.join("launch.sh");
     fs::write(&script, lines.join("\n")).await?;
     let launch = format!("exec /bin/sh {}", shell_quote(&guest.guest_path(&script)?));
-    let (exit, stdout, stderr) = wsl::capture_stream(
+    let result = wsl::capture_stream(
         &guest.distro,
         &launch,
         input,
         cancel,
         deadline,
-        MAX_STDOUT_BYTES,
+        stdout_budget(input.len()),
         on_stdout,
     )
-    .await?;
-    match exit {
-        TaskExit::Exited(0) => Ok(ProcessOutput { stdout, stderr }),
-        TaskExit::Exited(code) => Err(ProcessExitFailure {
-            status: code.to_string(),
-            diagnostic: exit_diagnostic(&stdout, &stderr),
-            model_rejected: model_rejected(&stdout) || model_rejected(&stderr),
-        }
-        .into()),
-        other => bail!("WSL · {} 执行中断（{other:?}）", guest.distro),
-    }
+    .await
+    .map(|(exit, stdout, stderr)| (exit, ProcessOutput { stdout, stderr }));
+    guest_process_output(
+        result,
+        &format!("WSL · {}", guest.distro),
+        track_delivery,
+        binding,
+    )
 }

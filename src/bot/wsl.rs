@@ -161,6 +161,14 @@ test ! -f "$dir/stop" || exit 125
 exec 3<&0 4>&1
 exec "${SHELL:-/bin/sh}" -ilc "exec /bin/sh $dir/task.sh <&3 >&4 3<&- 4>&-" </dev/null >&2"#;
 
+// A Windows launcher exit code alone does not establish that the Linux task exited.
+const WAIT_FOR_GUEST: &str = r#"exec 5<&0
+setsid /bin/sh -c "$1" sh "$2" <&5 5<&- &
+wait "$!"
+status=$?
+printf '%s\n' "$status" > "$2/exit.new" && mv -- "$2/exit.new" "$2/exit" || exit 125
+exit "$status""#;
+
 const STOP: &str = r#"set -f
 : > "$1/stop" || exit 1
 if mkdir "$1/started" 2>/dev/null; then exit 0; fi
@@ -199,7 +207,7 @@ impl Drop for GuestJob {
             return;
         };
         let cleanup = format!(
-            "( {STOP}\n); rm -f -- \"$1/pid\" \"$1/pid.new\" \"$1/stop\" \"$1/task.sh\"; rmdir -- \"$1/started\" \"$1\""
+            "( {STOP}\n); rm -f -- \"$1/pid\" \"$1/pid.new\" \"$1/stop\" \"$1/task.sh\" \"$1/exit\" \"$1/exit.new\"; rmdir -- \"$1/started\" \"$1\""
         );
         cmd.args(["/bin/sh", "-c", &cleanup, "sh", &self.scratch.linux]);
         let host = cmd.as_std_mut();
@@ -226,6 +234,12 @@ async fn stop(scratch: &Scratch) -> bool {
     )
     .await
     .is_ok_and(|r| r.is_ok_and(|o| o.status.success()))
+}
+
+fn guest_exit_matches(host: &TaskExit, guest: Option<&str>) -> bool {
+    guest
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .is_some_and(|code| *host == TaskExit::Exited(u32::from(code)))
 }
 
 pub(crate) async fn run<F>(
@@ -255,7 +269,7 @@ where
     cmd.args([
         "/bin/sh",
         "-c",
-        r#"exec 5<&0; setsid /bin/sh -c "$1" sh "$2" <&5 5<&- & wait "$!""#,
+        WAIT_FOR_GUEST,
         "sh",
         LAUNCH,
         &job.scratch.linux,
@@ -273,11 +287,20 @@ where
             Ok(if stopped { TaskExit::Cancelled } else { TaskExit::CancellationUnconfirmed })
         }
         result = &mut process => {
-            job.active = result.is_err() && !stop(&job.scratch).await;
-            match result {
-                Err(error) if job.active => Ok(TaskExit::OutcomeUnknown(format!("{error:#}"))),
-                result => result,
+            if let Ok(exit) = &result {
+                let guest = tokio::fs::read_to_string(job.scratch.host.join("exit")).await.ok();
+                if guest_exit_matches(exit, guest.as_deref()) {
+                    job.active = false;
+                    return result;
+                }
             }
+            // A cleanup attempt cannot establish whether the task already had side effects.
+            job.active = !stop(&job.scratch).await;
+            let detail = match result {
+                Ok(exit) => format!("WSL · {distro} 通道退出（{exit:?}），未确认 Linux 任务退出状态"),
+                Err(error) => format!("WSL · {distro} 通道中断：{error:#}"),
+            };
+            Ok(TaskExit::OutcomeUnknown(detail))
         }
     }
 }
@@ -406,6 +429,21 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     use crate::bot::shell_quote;
+
+    #[test]
+    fn requires_matching_linux_exit_before_accepting_windows_launcher_status() {
+        assert!(guest_exit_matches(&TaskExit::Exited(0), Some("0\n")));
+        assert!(guest_exit_matches(&TaskExit::Exited(23), Some("23\n")));
+        assert!(!guest_exit_matches(&TaskExit::Exited(0), None));
+        assert!(!guest_exit_matches(&TaskExit::Exited(23), None));
+        assert!(!guest_exit_matches(&TaskExit::Exited(23), Some("0\n")));
+        assert!(!guest_exit_matches(&TaskExit::Exited(23), Some("23\n24\n")));
+        assert!(!guest_exit_matches(
+            &TaskExit::Exited(u32::MAX),
+            Some("4294967295\n"),
+        ));
+    }
+
     #[test]
     fn reads_quiet_inventory_with_unicode_and_crlf() {
         let bytes: Vec<_> = "\u{feff}Ubuntu\r\n开发 Linux\r\n"
@@ -464,6 +502,50 @@ mod tests {
             format!("{}/{name}\n{payload}", workspace.linux)
         );
         assert!(String::from_utf8_lossy(&err).contains("fixture-error"));
+        let (exit, _, _) = capture(
+            &distro,
+            "exit 23",
+            b"",
+            &mut cancel,
+            Duration::from_secs(20),
+            1024,
+        )
+        .await?;
+        assert_eq!(exit, TaskExit::Exited(23));
+        let starts = workspace.host.join("lost-channel-starts");
+        let lost = workspace.host.join("lost-channel-side-effect");
+        let script = format!(
+            r#"printf '%s\n' "$$" >> {}
+task_dir=$(dirname -- "$0")
+tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -Fqx -- "$task_dir" || exit 97
+kill -KILL "$PPID" || exit 98
+sleep 5 && touch {}"#,
+            shell_quote(&format!("{}/lost-channel-starts", workspace.linux)),
+            shell_quote(&format!("{}/lost-channel-side-effect", workspace.linux))
+        );
+        let started = std::time::Instant::now();
+        let (exit, _, _) = capture(
+            &distro,
+            &script,
+            b"",
+            &mut cancel,
+            Duration::from_secs(20),
+            1024,
+        )
+        .await?;
+        assert!(matches!(exit, TaskExit::OutcomeUnknown(_)), "{exit:?}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !lost.exists(),
+            "losing the WSL relay left the guest task running"
+        );
+        let starts = tokio::fs::read_to_string(starts).await?;
+        assert_eq!(starts.lines().count(), 1);
+        println!(
+            "WSL · {distro} relay interruption: {exit:?}; one guest task launch (PID {}) in {:.2} s; delayed write absent",
+            starts.trim(),
+            started.elapsed().as_secs_f32()
+        );
         let marker = workspace.host.join("late");
         let script = format!(
             "(sleep 2 && touch {}) & echo STARTED; wait",

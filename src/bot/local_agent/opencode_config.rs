@@ -7,6 +7,32 @@ use tokio::{fs, process::Command};
 use super::{ConfigEnvironment, environment::ConfigPath};
 
 const AGENT: &str = "capterm-coordinator";
+const WINDOW_FILE: &str = "opencode-window.json";
+
+// Only the isolated coordinator profile loads this observer. Correlate the
+// resolved model with its native session, including when OpenCode picks a default.
+const V2_OBSERVER: &str = r#"
+import { writeFileSync } from 'node:fs';
+function record(sessionID, window) {
+  try {
+    writeFileSync(process.env.CAPTERM_OPENCODE_WINDOW,
+      JSON.stringify({type: 'capterm.model_window', sessionID, window}));
+  } catch { /* Optional telemetry. */ }
+}
+export default {
+  id: 'capterm-context',
+  async setup(ctx) {
+    await ctx.session.hook('context', async ({sessionID, agent, model}) => {
+      if (agent !== 'capterm-coordinator') return;
+      try {
+        const result = await ctx.model.list();
+        const info = result.data.find(m => m.providerID === model.providerID && m.id === model.id);
+        record(sessionID, info?.limit?.context);
+      } catch { record(sessionID); }
+    });
+  }
+};
+"#;
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,11 +61,33 @@ pub(super) async fn apply(
     environment: &ConfigEnvironment<'_>,
     prompt: &str,
     model: Option<&str>,
-) -> Result<()> {
+    observe_context: bool,
+) -> Result<Option<u64>> {
     let mut configuration = isolated_config(version);
-    copy_provider_defaults(version, command, &mut configuration, environment, model).await?;
+    let window =
+        copy_provider_defaults(version, command, &mut configuration, environment, model).await?;
     let config_dir = workspace.join("opencode-config");
     fs::create_dir_all(&config_dir).await?;
+    if observe_context && version == Version::V2 {
+        let directory = config_dir.join("capterm-context");
+        let target = if let Some(remote) = &environment.remote_workspace {
+            format!("{remote}/opencode-config/capterm-context")
+        } else if let Some(guest) = environment.guest {
+            guest.guest_path(&directory)?
+        } else {
+            directory.to_string_lossy().into_owned()
+        };
+        if !target.contains(['*', '?']) {
+            fs::create_dir_all(&directory).await?;
+            fs::write(directory.join("index.js"), V2_OBSERVER).await?;
+            configuration["plugins"] = json!([target]);
+            configuration["policies"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"action":"plugin.use","resource":target,"effect":"allow"}));
+            command.env("CAPTERM_OPENCODE_WINDOW", workspace.join(WINDOW_FILE));
+        }
+    }
     let config = config_dir.join("opencode.json");
     fs::write(&config, configuration.to_string()).await?;
     let attachment = workspace.join("prompt.txt");
@@ -82,7 +130,7 @@ pub(super) async fn apply(
         .args(["--agent", AGENT, "--file"])
         .arg(attachment)
         .args(["--", "Respond to the request in the attached prompt."]);
-    Ok(())
+    Ok(window)
 }
 
 fn isolated_config(version: Version) -> Value {
@@ -116,7 +164,7 @@ async fn copy_provider_defaults(
     isolated: &mut Value,
     environment: &ConfigEnvironment<'_>,
     selected_model: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let config_home = match environment.var("XDG_CONFIG_HOME").await? {
         Some(home) => environment.access(home)?,
         None => environment.home().await?.join(".config"),
@@ -152,7 +200,7 @@ async fn copy_provider_defaults(
         .map(|value| Value::String(value.to_owned()))
         .or_else(|| defaults.remove("model"));
     let Some(model) = model else {
-        return Ok(());
+        return Ok(None);
     };
     let model_name = model.as_str().context("本机 OpenCode 默认模型无效")?;
     let model_from_env = if let Some(name) = model_name
@@ -172,8 +220,42 @@ async fn copy_provider_defaults(
     let model_name = model_from_env.as_deref().unwrap_or(model_name);
     let provider = model_name.split_once('/').map(|(provider, _)| provider);
     copy_model_provider(version, command, isolated, &defaults, provider)?;
+    let window = configured_window(isolated, model_name, version);
     isolated["model"] = model;
-    Ok(())
+    Ok(window)
+}
+
+fn configured_window(config: &Value, route: &str, version: Version) -> Option<u64> {
+    let (provider, model) = route.split_once('/')?;
+    let model = model.split('#').next()?;
+    let providers = match version {
+        Version::V1 => "provider",
+        Version::V2 => "providers",
+    };
+    config[providers][provider]["models"][model]["limit"]["context"]
+        .as_u64()
+        .filter(|&n| n > 0)
+}
+
+pub(super) async fn observed_window(
+    workspace: &Path,
+    remote_stderr: Option<&[u8]>,
+    session: &str,
+) -> Option<u64> {
+    if let Some(bytes) = remote_stderr {
+        return reported_window(bytes, session);
+    }
+    let file = fs::File::open(workspace.join(WINDOW_FILE)).await.ok()?;
+    let bytes = super::read_limited(file, 1024).await.ok()?;
+    reported_window(&bytes, session)
+}
+
+fn reported_window(bytes: &[u8], session: &str) -> Option<u64> {
+    let event = bytes
+        .rsplit(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|e| e["type"] == "capterm.model_window" && e["sessionID"] == session)?;
+    event["window"].as_u64().filter(|&n| n > 0)
 }
 
 fn copy_model_provider(
@@ -331,6 +413,16 @@ fn parse_config(mut bytes: Vec<u8>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_matches_native_session_and_window() {
+        let records = br#"other diagnostic
+{"type":"capterm.model_window","sessionID":"ses_current","window":131072}
+{"type":"capterm.model_window","sessionID":"ses_other","window":200000}
+"#;
+        assert_eq!(reported_window(records, "ses_current"), Some(131072));
+        assert_eq!(reported_window(records, "ses_missing"), None);
+    }
 
     #[test]
     fn provider_defaults_keep_model_but_exclude_user_tools() -> Result<()> {

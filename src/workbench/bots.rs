@@ -1097,39 +1097,8 @@ impl Workbench {
                 if !stop_requested {
                     self.apply_worker_controls(&task.key, &id, task.parser.take_actions(), cx);
                 }
-                let (status, detail) = match result {
-                    Ok(TaskExit::Exited(0)) => match task.parser.failure() {
-                        Some(reason) => (BotRunStatus::Failed, Some(reason.to_owned())),
-                        None => (BotRunStatus::Succeeded, None),
-                    },
-                    Ok(TaskExit::Exited(code)) => {
-                        (BotRunStatus::Failed, Some(format!("CLI 退出码 {code}")))
-                    }
-                    Ok(TaskExit::Signaled(signal)) => {
-                        (BotRunStatus::Failed, Some(format!("助手进程收到 {signal}")))
-                    }
-                    Ok(TaskExit::Cancelled) => (BotRunStatus::Cancelled, None),
-                    Ok(TaskExit::CancellationUnconfirmed) => (
-                        BotRunStatus::Interrupted,
-                        Some("已关闭任务通道，无法确认远端进程已停止。".into()),
-                    ),
-                    Ok(TaskExit::ChannelClosed) => (
-                        BotRunStatus::Interrupted,
-                        Some("SSH 通道已关闭，远端进程的退出状态未知。".into()),
-                    ),
-                    Ok(TaskExit::OutcomeUnknown(reason)) => (
-                        BotRunStatus::Interrupted,
-                        Some(format!("无法确认执行进程已退出：{reason}")),
-                    ),
-                    Err(error) => (BotRunStatus::Failed, Some(format!("{error:#}"))),
-                };
-                // The exit and the user's Stop can cross in the event queue.
-                // Keep an unconfirmed exit visible, and honor Stop for known exits.
-                let status = if stop_requested && status != BotRunStatus::Interrupted {
-                    BotRunStatus::Cancelled
-                } else {
-                    status
-                };
+                let (status, detail) =
+                    worker_run_outcome(result, task.parser.failure(), stop_requested);
                 self.bot_store
                     .finish_run(&task.key.room, &id, status, detail);
                 self.bot_checkpoint.take();
@@ -1148,6 +1117,45 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+pub(super) fn worker_run_outcome(
+    result: Result<TaskExit>,
+    parser_failure: Option<&str>,
+    stop_requested: bool,
+) -> (BotRunStatus, Option<String>) {
+    let (status, detail) = match result {
+        Ok(TaskExit::Exited(0)) => match parser_failure {
+            Some(reason) => (BotRunStatus::Failed, Some(reason.to_owned())),
+            None => (BotRunStatus::Succeeded, None),
+        },
+        Ok(TaskExit::Exited(code)) => (BotRunStatus::Failed, Some(format!("CLI 退出码 {code}"))),
+        Ok(TaskExit::Signaled(signal)) => {
+            (BotRunStatus::Failed, Some(format!("助手进程收到 {signal}")))
+        }
+        Ok(TaskExit::Cancelled) => (BotRunStatus::Cancelled, None),
+        Ok(TaskExit::CancellationUnconfirmed) => (
+            BotRunStatus::Interrupted,
+            Some("已关闭任务通道，无法确认远端进程已停止。".into()),
+        ),
+        Ok(TaskExit::ChannelClosed) => (
+            BotRunStatus::Interrupted,
+            Some("SSH 通道已关闭，远端进程的退出状态未知。".into()),
+        ),
+        Ok(TaskExit::OutcomeUnknown(reason)) => (
+            BotRunStatus::Interrupted,
+            Some(format!("无法确认执行进程已退出：{reason}")),
+        ),
+        Err(error) => (BotRunStatus::Failed, Some(format!("{error:#}"))),
+    };
+    // The exit and the user's Stop can cross in the event queue.
+    // Keep an unconfirmed exit visible, and honor Stop for known exits.
+    let status = if stop_requested && status != BotRunStatus::Interrupted {
+        BotRunStatus::Cancelled
+    } else {
+        status
+    };
+    (status, detail)
 }
 
 fn unix_resume_command(

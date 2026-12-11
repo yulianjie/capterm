@@ -14,8 +14,10 @@ use crate::bot::{
     board::{MAX_TASKS_PER_TURN, TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect},
     conversation::{MainTurn, TurnEvent, TurnEventKind, parse_message},
     local_agent::{
-        CoordinatorBot, CoordinatorDecision, LocalEngine, PlannedAssignment, coordinate,
+        CoordinatorBot, CoordinatorDecision, CoordinatorHistory, LocalEngine,
+        NativeCoordinatorMode, PlannedAssignment, UnconfirmedCoordinatorRequest, coordinate,
     },
+    native_coordinator::NativeCoordinatorStart,
 };
 
 const MAX_IN_FLIGHT_ASSIGNMENTS: usize = 16;
@@ -201,8 +203,13 @@ impl Workbench {
         };
         let key = TurnKey::new(room, &turn.id);
         let owned_here = self.has_live_bot_round(room);
-        self.change_bot_store(
+        let native = self.change_bot_store(
             |store| {
+                let native = store.begin_native_coordinator(
+                    room,
+                    &turn.id,
+                    addressed.assistants.is_empty() && !owned_here,
+                )?;
                 let thread = store
                     .conversations
                     .iter_mut()
@@ -237,7 +244,7 @@ impl Workbench {
                     }
                 }
                 thread.turns.push(turn.into());
-                Ok(())
+                Ok(native)
             },
             cx,
         )?;
@@ -283,12 +290,18 @@ impl Workbench {
                 self.settle_bot_round(&key, window, cx);
             }
         } else {
-            self.ask_coordinator(&key, window, cx);
+            self.ask_coordinator(&key, native, window, cx);
         }
         Ok(())
     }
 
-    fn ask_coordinator(&mut self, key: &TurnKey, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_coordinator(
+        &mut self,
+        key: &TurnKey,
+        native: Option<NativeCoordinatorStart>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let room = key.room.as_str();
         let Some(live) = self.main_turns.get(key) else {
             return;
@@ -333,7 +346,6 @@ impl Workbench {
                 })
             })
             .collect();
-        let context = thread.coordinator_context(Some(&key.turn));
         let request = live.text.clone();
         let choice = thread.coordinator.clone();
         let instructions = thread.instructions.clone();
@@ -366,10 +378,29 @@ impl Workbench {
             });
         let remaining_task_slots = thread.remaining_task_slots(&key.turn);
         let failure_review = thread.failure_review(&key.turn);
+        let history_room = thread.clone();
         let (cancel, cancelled) = oneshot::channel();
         let attempt = self.new_id();
         let ssh = !crate::bot::on_device(&profile);
         let waiting = ssh && !self.bot_online(&profile);
+        let native = native.filter(|_| failure_review.is_none());
+        let workspace = if native.is_some() {
+            match self.bot_store.native_coordinator_workspace(room) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    self.finish_main_turn(
+                        key,
+                        BotRunStatus::Failed,
+                        format!("{error:#}"),
+                        String::new(),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.main_turns.get_mut(key).unwrap().phase = Phase::Planning {
             attempt,
             _cancel: cancel,
@@ -429,7 +460,18 @@ impl Workbench {
                     &working_dir,
                     model.as_deref(),
                     &bots,
-                    &context,
+                    Some(CoordinatorHistory {
+                        room: &history_room,
+                        turn: &key.turn,
+                        profile: &profile,
+                        native: match (native.as_ref(), workspace.as_deref()) {
+                            (Some(start), Some(workspace)) => NativeCoordinatorMode::Sequential {
+                                previous: start.previous.as_ref(),
+                                workspace,
+                            },
+                            _ => NativeCoordinatorMode::Independent,
+                        },
+                    }),
                     remaining_task_slots,
                     failure_review.as_deref(),
                     move |text| {
@@ -526,11 +568,28 @@ impl Workbench {
                     );
                     Ok((cli, decision))
                 });
+                if (failure_review
+                    || !matches!(&result, Ok((_, CoordinatorDecision::Reply { .. }))))
+                    && let Some(room) = self
+                        .bot_store
+                        .conversations
+                        .iter_mut()
+                        .find(|r| r.id == key.room)
+                {
+                    room.last_coordinator_usage = result
+                        .as_ref()
+                        .ok()
+                        .map(|(engine, _)| engine.usage_snapshot());
+                }
                 match result {
                     Ok((cli, CoordinatorDecision::Reply { text })) => {
                         let (status, detail) =
                             coordinator_reply_outcome(&cli.label(), failure_review);
-                        self.finish_main_turn(&key, status, detail, text, cx);
+                        if failure_review {
+                            self.finish_main_turn(&key, status, detail, text, cx);
+                        } else {
+                            self.finish_coordinator_reply(&key, status, detail, text, cli, cx);
+                        }
                     }
                     Ok((_, CoordinatorDecision::Retry { task_id, text })) => {
                         let result = if failure_review {
@@ -615,7 +674,11 @@ impl Workbench {
                     ),
                     Err(error) => self.finish_main_turn(
                         &key,
-                        BotRunStatus::Failed,
+                        if error.is::<UnconfirmedCoordinatorRequest>() {
+                            BotRunStatus::Interrupted
+                        } else {
+                            BotRunStatus::Failed
+                        },
                         format!("主助手：{error:#}"),
                         String::new(),
                         cx,
@@ -1319,7 +1382,7 @@ impl Workbench {
                 self.set_chat_progress(key, "等待你回答助手的问题。".into(), cx);
             }
             SettledRound::Review | SettledRound::Coordinate => {
-                self.ask_coordinator(key, window, cx);
+                self.ask_coordinator(key, None, window, cx);
             }
             SettledRound::Blocked => self.finish_main_turn(
                 key,
@@ -1905,6 +1968,52 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    fn finish_coordinator_reply(
+        &mut self,
+        key: &TurnKey,
+        status: BotRunStatus,
+        detail: String,
+        reply: String,
+        engine: LocalEngine,
+        cx: &mut Context<Self>,
+    ) {
+        let usage = engine.usage_snapshot();
+        let saved = self.change_bot_store(
+            |store| {
+                store.complete_coordinator_reply(
+                    &key.room,
+                    &key.turn,
+                    status,
+                    detail.clone(),
+                    reply.clone(),
+                    usage.clone(),
+                    engine.native_thread,
+                )
+            },
+            cx,
+        );
+        match saved {
+            Ok(()) => {
+                self.main_turns.remove(key);
+            }
+            Err(error) => {
+                // Keep the reply available in the window if the checkpoint
+                // failed. Ordinary saving can still persist it, with no binding.
+                if let Some(room) = self
+                    .bot_store
+                    .conversations
+                    .iter_mut()
+                    .find(|room| room.id == key.room)
+                {
+                    room.last_coordinator_usage = Some(usage);
+                }
+                self.finish_main_turn(key, status, detail, reply, cx);
+                self.bot_problem = Some(format!("无法保存主助手续聊状态：{error:#}"));
+                cx.notify();
+            }
+        }
     }
 }
 
