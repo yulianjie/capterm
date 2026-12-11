@@ -522,21 +522,27 @@ async fn pi_passes_the_confirmed_native_session_file_after_reopening_the_store()
 }
 
 #[test]
-fn sequential_codex_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
-    for profile in ["wsl:Test Linux", "saved-ssh-profile"] {
+fn sequential_native_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
+    for (profile, cli) in ["wsl:Test Linux", "saved-ssh-profile"]
+        .into_iter()
+        .flat_map(|profile| [BotCli::Codex, BotCli::Claude, BotCli::Pi].map(|cli| (profile, cli)))
+    {
+        let pi_session_file = (cli == BotCli::Pi).then(|| {
+            PathBuf::from("/home/jack/.capterm-coordinator/room/pi-sessions/session.jsonl")
+        });
         let data = tempfile::tempdir()?;
         let (mut store, lease) = BotStore::open_in(data.path())?;
         let room = store.transaction(|next| {
             let project = next.create_project(
-                "Codex project",
+                "Native session project",
                 profile,
                 "/project",
                 CoordinatorChoice {
-                    cli: Some(BotCli::Codex),
+                    cli: Some(cli),
                     ..Default::default()
                 },
             )?;
-            next.create_conversation_in_project(&project, "Sequential Codex")
+            next.create_conversation_in_project(&project, "Sequential native thread")
         })?;
         let start = persist_coordinator_turn(&mut store, &room, "one", "first question")?
             .context("the project should be eligible for native continuity")?;
@@ -550,14 +556,14 @@ fn sequential_codex_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
                 "reply".into(),
                 CoordinatorUsage {
                     binding: "usage".into(),
-                    cli: BotCli::Codex,
+                    cli,
                     usage: None,
                 },
                 Some(native_coordinator::NativeCoordinatorThread {
                     id: SESSION.into(),
                     binding: "fixture binding".into(),
                     used_account_default: false,
-                    pi_session_file: None,
+                    pi_session_file: pi_session_file.clone(),
                 }),
             )
         })?;
@@ -565,7 +571,9 @@ fn sequential_codex_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
         let (mut reopened, _lease) = BotStore::open_in(data.path())?;
         let start = persist_coordinator_turn(&mut reopened, &room, "two", "follow-up")?
             .context("follow-up should remain eligible after reopening")?;
-        assert_eq!(start.previous.context("saved thread")?.id, SESSION);
+        let thread = start.previous.context("saved thread")?;
+        assert_eq!(thread.id, SESSION);
+        assert_eq!(thread.pi_session_file, pi_session_file);
     }
     Ok(())
 }

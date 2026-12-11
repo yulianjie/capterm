@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use crate::ssh::{Connection, TaskExit};
+use crate::ssh::{Connection, TaskExit, TaskInput};
 
 use super::{
     AgentOutput, BotCli, BotOutputParser, CoordinatorChoice, excerpt_head, excerpt_tail,
@@ -890,7 +890,7 @@ async fn infer(
         None
     };
     let mut native_binding = if let NativeCoordinatorMode::Sequential { workspace, .. } = native
-        && (cli == BotCli::Codex || launch.is_some() && matches!(cli, BotCli::Claude | BotCli::Pi))
+        && matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi)
     {
         coordinator_binding(
             cli,
@@ -914,9 +914,9 @@ async fn infer(
         matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
         "已取消主助手请求"
     );
-    let claude_control = cli == BotCli::Claude && launch.is_some() && schema == COORDINATOR_SCHEMA;
-    let track_delivery = schema == COORDINATOR_SCHEMA
-        && (cli == BotCli::Codex || claude_control || cli == BotCli::Pi && launch.is_some());
+    let claude_control = cli == BotCli::Claude && schema == COORDINATOR_SCHEMA;
+    let track_delivery =
+        schema == COORDINATOR_SCHEMA && matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi);
     let (prepared, images) = super::attachments::PreparedImages::prepare(
         required,
         attachment_source,
@@ -930,10 +930,7 @@ async fn infer(
         context_usage: None,
         native_thread: None,
         context_binding: String::new(),
-        used_account_default: native_binding
-            .as_ref()
-            .and_then(|binding| binding.resume(cli, native))
-            .is_some_and(|thread| thread.used_account_default),
+        used_account_default: false,
         distribution: choice.distribution.clone(),
         remote: connection.is_some(),
     };
@@ -941,29 +938,22 @@ async fn infer(
     let mut on_reply = on_reply;
     let result = async {
         let mut history_limit = MAX_COORDINATOR_PROMPT_BYTES;
+        let resume = if let Some(binding) = &mut native_binding {
+            binding
+                .checked_resume(cli, native, &environment, &mut cancel)
+                .await
+        } else {
+            None
+        };
+        engine.used_account_default = resume.is_some_and(|thread| thread.used_account_default);
+        let mut resume = resume;
         loop {
-            let resume = native_binding
-                .as_ref()
-                .and_then(|binding| binding.resume(cli, native));
-            let resume = match (cli, resume) {
-                (BotCli::Pi, Some(thread)) => {
-                    match (&native_binding, thread.pi_session_file.as_deref()) {
-                        (Some(binding), Some(path))
-                            if binding.pi_file(path, &thread.id).await.is_some() =>
-                        {
-                            Some(thread)
-                        }
-                        _ => None,
-                    }
-                }
-                (BotCli::Claude, Some(thread)) => native_binding
-                    .as_ref()
-                    .and_then(CoordinatorBinding::local_cwd)
-                    .is_some_and(|cwd| native_local::claude_session_exists(cwd, &thread.id))
-                    .then_some(thread),
-                (_, resume) => resume,
-            };
             let native_guest = native_binding.as_ref().and_then(CoordinatorBinding::guest);
+            let new_claude_id = (claude_control && native_guest.is_some() && resume.is_none())
+                .then(|| uuid::Uuid::new_v4().to_string());
+            let expected_session = resume
+                .map(|thread| thread.id.as_str())
+                .or(new_claude_id.as_deref());
             // Bind the sample to the executed CLI, host, directory, model selection and
             // fallback attempt. Work already in flight keeps its own configuration.
             use sha2::{Digest, Sha256};
@@ -976,11 +966,12 @@ async fn infer(
                 engine.used_account_default,
                 codex_settings.as_ref().map(|s| s.model_identity()),
             ))?;
-            let target = native_guest.map(|guest| &guest.identity).or_else(|| {
-                native_binding
-                    .as_ref()
-                    .filter(|_| matches!(cli, BotCli::Claude | BotCli::Pi))
-                    .map(|binding| &binding.hash)
+            let target = native_binding.as_ref().and_then(|binding| {
+                if matches!(cli, BotCli::Claude | BotCli::Pi) {
+                    Some(&binding.hash)
+                } else {
+                    native_guest.map(|guest| &guest.identity)
+                }
             });
             engine.context_binding = if let Some(target) = target {
                 let mut hash = Sha256::new();
@@ -1034,6 +1025,7 @@ async fn infer(
                 &images,
                 CommandSession {
                     resume_id: resume.map(|thread| thread.id.as_str()),
+                    new_claude_id: new_claude_id.as_deref(),
                     pi_file: resume.and_then(|thread| thread.pi_session_file.as_deref()),
                     native: native_binding.as_ref(),
                     claude_control,
@@ -1041,7 +1033,23 @@ async fn infer(
             )
             .await?;
             let mut reply_stream = reply_stream::ReplyStream::default();
+            let (terminal, after_output, ready, context_ready) =
+                if claude_control && launch.is_none() {
+                    let (send, receive) = oneshot::channel();
+                    let (ready, context_ready) = oneshot::channel();
+                    (Some(send), Some(receive), Some(ready), Some(context_ready))
+                } else {
+                    (None, None, None, None)
+                };
+            let guest_input = TaskInput {
+                initial: input,
+                after_output,
+                context_ready,
+            };
+            let mut context_probe =
+                native_local::ClaudeContextProbe::new(expected_session, terminal, ready);
             let mut on_stdout = |bytes: &[u8]| {
+                context_probe.observe(bytes);
                 if cli == BotCli::Pi
                     && let Some(callback) = on_reply.as_deref_mut()
                 {
@@ -1054,7 +1062,7 @@ async fn infer(
                     connection,
                     &environment,
                     &command,
-                    input,
+                    guest_input,
                     working_dir,
                     plan.output_file.as_deref(),
                     &mut cancel,
@@ -1068,7 +1076,7 @@ async fn infer(
                 environment::run_wsl_plan_stream(
                     guest,
                     &command,
-                    input,
+                    guest_input,
                     working_dir,
                     &mut cancel,
                     remaining,
@@ -1114,14 +1122,23 @@ async fn infer(
             });
             match result {
                 Ok((output, parsed)) => {
-                    break Ok((output, plan, parsed, resume.map(|thread| thread.id.clone())));
+                    break Ok((
+                        output,
+                        plan,
+                        parsed,
+                        expected_session.map(str::to_owned),
+                        resume,
+                    ));
                 }
                 Err(error)
                     if native_guest.is_some() && error.is::<native_guest::StaleGuestBinding>() =>
                 {
                     // The launch shell checked its identity before running the CLI, so nothing was sent.
                     native_binding = None;
-                    codex_settings = Some(codex_config::load(&environment).await?);
+                    resume = None;
+                    if cli == BotCli::Codex {
+                        codex_settings = Some(codex_config::load(&environment).await?);
+                    }
                     engine.used_account_default = false;
                 }
                 Err(error)
@@ -1164,7 +1181,7 @@ async fn infer(
     }
     .await;
     images.cleanup(connection).await;
-    let (output, plan, parsed, resumed) = result?;
+    let (output, plan, parsed, expected_session, resumed) = result?;
     let response = if let Some(path) = plan.output_file {
         let bytes = if connection.is_some() {
             output.stdout
@@ -1183,7 +1200,7 @@ async fn infer(
         } else {
             parsed.session_id.as_deref()
         };
-        if let Some(expected) = resumed.as_deref() {
+        if let Some(expected) = expected_session.as_deref() {
             ensure!(
                 session == Some(expected),
                 UnconfirmedCoordinatorRequest(format!("{} 未确认指定的原生会话 ID", cli.label()))
@@ -1195,7 +1212,9 @@ async fn infer(
         let pi_session_file = match (&native_binding, session, &pi_sample) {
             (Some(binding), Some(id), Some(sample)) => {
                 if let Some(path) = sample["sessionFile"].as_str() {
-                    binding.pi_file(Path::new(path), id).await
+                    binding
+                        .pi_file(&environment, Path::new(path), id, &mut cancel)
+                        .await
                 } else {
                     None
                 }
@@ -1203,19 +1222,11 @@ async fn infer(
             _ => None,
         };
         if cli == BotCli::Pi
-            && let Some(expected) = resumed.as_deref()
-            && pi_sample
-                .as_ref()
-                .is_some_and(|sample| sample["sessionFile"].is_string())
+            && let Some(previous) = resumed
         {
             ensure!(
-                native_binding
-                    .as_ref()
-                    .and_then(|binding| binding.resume(cli, native))
-                    .filter(|thread| thread.id == expected)
-                    .and_then(|thread| thread.pi_session_file.as_ref())
-                    == pi_session_file.as_ref()
-                    && pi_session_file.is_some(),
+                pi_session_file.is_some()
+                    && previous.pi_session_file.as_ref() == pi_session_file.as_ref(),
                 UnconfirmedCoordinatorRequest("Pi 未确认指定的原生会话文件".into())
             );
         }
@@ -1223,8 +1234,9 @@ async fn infer(
             (&native_binding, session, native)
             && match cli {
                 BotCli::Claude => binding
-                    .local_cwd()
-                    .is_some_and(|cwd| native_local::claude_session_exists(cwd, id)),
+                    .claude_file(&environment, id, &mut cancel)
+                    .await
+                    .is_ok(),
                 BotCli::Pi => pi_session_file.is_some(),
                 _ => true,
             }
@@ -1273,10 +1285,7 @@ async fn infer(
                         sample
                     })
                 }),
-            (BotCli::Pi, _) => match pi_sample.as_ref() {
-                Some(sample) => native_local::pi_usage(sample),
-                None => parsed.context_usage,
-            },
+            (BotCli::Pi, _) => pi_sample.as_ref().and_then(native_local::pi_usage),
             (BotCli::OpenCode, Some(id)) => {
                 let mut usage = parsed.context_usage;
                 if let Some(sample) = &mut usage {
@@ -1310,17 +1319,80 @@ enum CoordinatorCwd {
 }
 
 impl CoordinatorBinding {
-    async fn pi_file(&self, path: &Path, id: &str) -> Option<PathBuf> {
-        native_local::pi_session_file(self.pi_directory.as_deref()?, path, id, self.local_cwd()?)
-            .await
-            .ok()
+    async fn pi_file(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        path: &Path,
+        id: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Option<PathBuf> {
+        match &self.cwd {
+            CoordinatorCwd::Local(cwd) => {
+                native_local::pi_session_file(self.pi_directory.as_deref()?, path, id, cwd)
+                    .await
+                    .ok()
+            }
+            CoordinatorCwd::Guest(guest) => guest
+                .pi_file(environment, path, id, cancel)
+                .await
+                .ok()
+                .map(|_| path.to_path_buf()),
+        }
     }
 
-    fn local_cwd(&self) -> Option<&Path> {
+    async fn claude_file(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        id: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<Option<String>> {
         match &self.cwd {
-            CoordinatorCwd::Local(cwd) => Some(cwd),
-            CoordinatorCwd::Guest(_) => None,
+            CoordinatorCwd::Local(cwd) => {
+                ensure!(
+                    native_local::claude_session_exists(cwd, id),
+                    "找不到 Claude 会话"
+                );
+                Ok(None)
+            }
+            CoordinatorCwd::Guest(guest) => {
+                guest.claude_file(environment, id, cancel).await.map(Some)
+            }
         }
+    }
+
+    async fn checked_resume<'a>(
+        &mut self,
+        cli: BotCli,
+        mode: NativeCoordinatorMode<'a>,
+        environment: &ConfigEnvironment<'_>,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Option<&'a NativeCoordinatorThread> {
+        let thread = self.resume(cli, mode)?;
+        let check = match cli {
+            BotCli::Claude => self
+                .claude_file(environment, &thread.id, cancel)
+                .await
+                .ok()?,
+            BotCli::Pi => {
+                let path = thread.pi_session_file.as_deref()?;
+                if let Some(guest) = self.guest() {
+                    Some(
+                        guest
+                            .pi_file(environment, path, &thread.id, cancel)
+                            .await
+                            .ok()?,
+                    )
+                } else {
+                    self.pi_file(environment, path, &thread.id, cancel).await?;
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let CoordinatorCwd::Guest(guest) = &mut self.cwd {
+            guest.resume_guard = check;
+        }
+        Some(thread)
     }
 
     fn guest(&self) -> Option<&native_guest::GuestBinding> {
@@ -1399,7 +1471,6 @@ async fn coordinator_binding(
             pi_directory: pi_storage.map(|(directory, _)| directory),
         });
     }
-    let settings = settings.context("缺少目标端 Codex 配置")?;
     let ssh = environment
         .remote
         .map(|connection| {
@@ -1409,16 +1480,17 @@ async fn coordinator_binding(
         })
         .transpose()?;
     let distro = environment.guest.map(|guest| guest.distro.as_str());
-    ensure!(
-        ssh.is_some() || distro.is_some(),
-        "找不到 Codex 主助手执行环境"
-    );
-    ensure!(
-        settings.guest_account_verifiable(),
-        "无法核对目标端 Codex 认证账号"
-    );
+    ensure!(ssh.is_some() || distro.is_some(), "找不到主助手执行环境");
+    if cli == BotCli::Codex {
+        ensure!(
+            settings
+                .context("缺少目标端 Codex 配置")?
+                .guest_account_verifiable(),
+            "无法核对目标端 Codex 认证账号"
+        );
+    }
     let executable = if choice.executable.is_empty() {
-        BotCli::Codex.executable()
+        cli.executable()
     } else {
         &choice.executable
     };
@@ -1427,13 +1499,14 @@ async fn coordinator_binding(
         workspace,
         working_dir,
         executable,
+        cli,
         settings,
         create,
         cancel,
     )
     .await?;
     use sha2::{Digest, Sha256};
-    let binding = serde_json::to_vec(&(
+    let configuration = (
         COORDINATOR_INSTRUCTIONS,
         COORDINATOR_SCHEMA,
         choice,
@@ -1443,12 +1516,30 @@ async fn coordinator_binding(
         &guest.identity,
         instructions,
         model,
-        settings.native_identity(),
-    ))?;
+    );
+    // Keep the original flat tuple for Codex threads saved in earlier versions.
+    let (instructions_md, schema, choice, ssh, distro, room, identity, instructions, model) =
+        configuration;
+    let binding = if let Some(settings) = settings {
+        serde_json::to_vec(&(
+            instructions_md,
+            schema,
+            choice,
+            ssh,
+            distro,
+            room,
+            identity,
+            instructions,
+            model,
+            settings.native_identity(),
+        ))?
+    } else {
+        serde_json::to_vec(&(configuration, cli))?
+    };
     Ok(CoordinatorBinding {
         hash: hex::encode(Sha256::digest(binding)),
+        pi_directory: guest.session_dir.as_ref().map(PathBuf::from),
         cwd: CoordinatorCwd::Guest(guest),
-        pi_directory: None,
     })
 }
 
@@ -1614,6 +1705,7 @@ struct InferenceOutput {
 #[derive(Default)]
 struct CommandSession<'a> {
     resume_id: Option<&'a str>,
+    new_claude_id: Option<&'a str>,
     pi_file: Option<&'a Path>,
     native: Option<&'a CoordinatorBinding>,
     claude_control: bool,
@@ -1634,6 +1726,7 @@ async fn configure_command(
 ) -> Result<InferenceOutput> {
     let CommandSession {
         resume_id,
+        new_claude_id,
         pi_file,
         native,
         claude_control,
@@ -1739,6 +1832,9 @@ async fn configure_command(
                 ]);
             if native.is_none() {
                 command.arg("--no-session-persistence");
+            }
+            if let Some(id) = new_claude_id {
+                command.args(["--session-id", id]);
             }
             if claude_control {
                 command.args(["--input-format", "stream-json"]);
@@ -1931,11 +2027,27 @@ fn guest_process_output(
     track_delivery: bool,
     binding: Option<&native_guest::GuestBinding>,
 ) -> Result<ProcessOutput> {
+    guest_inference_output(result, label, track_delivery, binding, false)
+}
+
+fn guest_inference_output(
+    result: Result<(TaskExit, ProcessOutput)>,
+    label: &str,
+    track_delivery: bool,
+    binding: Option<&native_guest::GuestBinding>,
+    claude_control: bool,
+) -> Result<ProcessOutput> {
     match result {
         Ok((exit, output))
             if binding.is_some_and(|binding| binding.rejected_launch(&exit, &output)) =>
         {
             Err(native_guest::StaleGuestBinding.into())
+        }
+        Ok((TaskExit::Exited(_), output))
+            if confirmed_guest_reply(claude_control, &output.stdout) =>
+        {
+            // Missing post-result telemetry does not invalidate a confirmed CLI reply.
+            Ok(output)
         }
         Ok((TaskExit::Exited(code), output)) => {
             check_process_output(code.to_string(), code == 0, output, track_delivery)
@@ -1951,6 +2063,37 @@ fn guest_process_output(
             }
             bail!("{message}");
         }
+    }
+}
+
+pub(super) fn confirmed_guest_reply(claude_control: bool, stdout: &[u8]) -> bool {
+    claude_control && native_local::claude_completed_session(stdout).is_some()
+}
+
+pub(super) async fn guest_context_timeout(
+    timeout: Duration,
+    ready: Option<oneshot::Receiver<()>>,
+) -> bool {
+    let request_deadline = Instant::now() + timeout;
+    if let Some(ready) = ready
+        && matches!(
+            tokio::time::timeout_at(request_deadline, ready).await,
+            Ok(Ok(()))
+        )
+    {
+        tokio::time::sleep(native_local::CLAUDE_SHUTDOWN_GRACE).await;
+        return true;
+    }
+    tokio::time::sleep_until(request_deadline).await;
+    false
+}
+
+pub(super) fn guest_context_exit(exit: TaskExit) -> TaskExit {
+    // The transport has confirmed termination after a validated Claude result.
+    if exit == TaskExit::Cancelled {
+        TaskExit::Exited(0)
+    } else {
+        exit
     }
 }
 
@@ -2140,6 +2283,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "runs two real coordinator requests on the selected CLI and target"]
     async fn real_codex_native_resume() -> Result<()> {
+        use crate::bot::{BotRunStatus, BotStore, conversation::MainTurn};
+
         let cli = match env::var("CAPTERM_TEST_NATIVE_CLI").as_deref() {
             Ok("claude") => BotCli::Claude,
             Ok("pi") => BotCli::Pi,
@@ -2151,12 +2296,6 @@ mod tests {
             "For this conversation, remember this verification code and reply with OK: {secret}"
         );
         let follow_up = "Reply with only the exact verification code from my previous request.";
-        let room = serde_json::from_value(serde_json::json!({
-            "id":"native-coordinator-check",
-            "title":"Native coordinator continuation",
-            "turns":[{"id":"one","prompt":initial,"reply":"OK","status":"succeeded","started_at":0},
-                     {"id":"two","prompt":follow_up,"status":"running","started_at":1}]
-        }))?;
         let choice = CoordinatorChoice {
             cli: Some(cli),
             distribution: env::var("CAPTERM_TEST_MAIN_DISTRO").ok(),
@@ -2185,23 +2324,63 @@ mod tests {
             ssh.is_none() || choice.distribution.is_none(),
             "只能选择一个验收位置"
         );
-        ensure!(
-            cli == BotCli::Codex || (ssh.is_none() && choice.distribution.is_none()),
-            "Claude Code 和 Pi 原生主会话验收使用本机"
-        );
         let profile = ssh
             .as_ref()
             .map_or_else(|| choice.profile_id(), |ssh| ssh.id.clone());
         let working_dir = env::var("CAPTERM_TEST_MAIN_WORKDIR").unwrap_or_default();
+        ensure!(
+            ssh.is_none() || !working_dir.is_empty(),
+            "SSH 验收需要通过 CAPTERM_TEST_MAIN_WORKDIR 指定隔离的项目目录"
+        );
+        let data = tempfile::tempdir()?;
+        let (mut store, lease) = BotStore::open_in(data.path())?;
+        let room_id = store.transaction(|next| {
+            if working_dir.is_empty() {
+                next.choose_coordinator(None, choice)?;
+                next.create_conversation("Native coordinator continuation")
+            } else {
+                let project =
+                    next.create_project("Native acceptance", &profile, &working_dir, choice)?;
+                next.create_conversation_in_project(&project, "Native coordinator continuation")
+            }
+        })?;
+        drop((store, lease));
+
         let model = env::var("CAPTERM_TEST_MAIN_MODEL").ok();
-        let workspaces = tempfile::tempdir()?;
-        let workspace = workspaces.path().join(uuid::Uuid::new_v4().to_string());
-        let workspace = workspace.as_path();
-        let (room, choice, working_dir) = (&room, &choice, working_dir.as_str());
-        let (ssh, profile, model) = (ssh.as_ref(), profile.as_str(), model.as_deref());
-        let run = |turn, request, previous| async move {
+        let mut first_id = None;
+        for (turn, request, expected_reply) in [
+            ("one", initial.as_str(), "OK"),
+            ("two", follow_up, secret.as_str()),
+        ] {
+            let (mut store, _lease) = BotStore::open_in(data.path())?;
+            let native = store.transaction(|next| {
+                let native = next
+                    .begin_native_coordinator(&room_id, turn, true)?
+                    .context("真实验收轮次应可使用原生主会话")?;
+                next.conversations[0].turns.push(
+                    MainTurn {
+                        id: turn.into(),
+                        prompt: request.into(),
+                        model: model.clone(),
+                        status: BotRunStatus::Running,
+                        detail: String::new(),
+                        reply: String::new(),
+                        started_at: crate::config::sync_time(),
+                        finished_at: None,
+                        events: Vec::new(),
+                    }
+                    .into(),
+                );
+                Ok(native)
+            })?;
+            assert_eq!(
+                native.previous.as_ref().map(|thread| &thread.id),
+                first_id.as_ref()
+            );
+            let workspace = store.native_coordinator_workspace(&room_id)?;
+            let room = &store.conversations[0];
             let (trust, _) = tokio::sync::mpsc::unbounded_channel();
-            let connection = if let Some(ssh) = ssh {
+            let connection = if let Some(ssh) = &ssh {
                 Some(
                     Connection::connect_with_progress(
                         ssh,
@@ -2225,20 +2404,20 @@ mod tests {
             };
             let (_keep, cancel) = oneshot::channel();
             let result = coordinate(
-                choice,
+                &room.coordinator,
                 connection.as_ref(),
                 request,
-                "",
-                working_dir,
-                model,
+                &room.instructions,
+                &room.working_dir,
+                model.as_deref(),
                 &[],
                 Some(CoordinatorHistory {
                     room,
                     turn,
-                    profile,
+                    profile: &profile,
                     native: NativeCoordinatorMode::Sequential {
-                        previous,
-                        workspace,
+                        previous: native.previous.as_ref(),
+                        workspace: &workspace,
                     },
                 }),
                 0,
@@ -2250,20 +2429,24 @@ mod tests {
             if let Some(connection) = connection {
                 connection.disconnect().await?;
             }
-            result
-        };
-        let (first, decision) = run("one", initial.as_str(), None).await?;
-        assert!(matches!(decision, CoordinatorDecision::Reply { text } if text.trim() == "OK"));
-        let first_sample = first.context_usage;
-        let first = first.native_thread.context("首次调用缺少原生会话 ID")?;
-        let (second, decision) = run("two", follow_up, Some(&first)).await?;
-        let second_sample = second.context_usage;
-        let second = second.native_thread.context("续聊缺少原生会话 ID")?;
-        assert_eq!(first.id, second.id);
-        assert!(matches!(decision, CoordinatorDecision::Reply { text } if text.trim() == secret));
-        if cli != BotCli::Codex {
-            for usage in [first_sample, second_sample] {
-                let sample = usage.context("CLI did not provide the native context snapshot")?;
+            let (engine, decision) = result?;
+            let CoordinatorDecision::Reply { text } = decision else {
+                bail!("验收主助手未返回普通回复");
+            };
+            assert_eq!(text.trim(), expected_reply);
+            let usage = engine.usage_snapshot();
+            let thread = engine
+                .native_thread
+                .context("调用缺少已确认的原生会话 ID")?;
+            if let Some(prior) = &first_id {
+                assert_eq!(&thread.id, prior);
+            } else {
+                first_id = Some(thread.id.clone());
+            }
+            if cli != BotCli::Codex {
+                let sample = usage
+                    .usage
+                    .context("CLI did not provide the native context snapshot")?;
                 assert!(sample.used.is_some_and(|used| used > 0));
                 assert!(
                     sample
@@ -2273,14 +2456,24 @@ mod tests {
                 );
                 assert_eq!(sample.estimated, cli == BotCli::Pi);
             }
+            eprintln!(
+                "{} turn {turn} used thread {} with {:?}",
+                cli.label(),
+                thread.id,
+                usage.usage
+            );
+            store.transaction(|next| {
+                next.complete_coordinator_reply(
+                    &room_id,
+                    turn,
+                    BotRunStatus::Succeeded,
+                    String::new(),
+                    text,
+                    usage,
+                    Some(thread),
+                )
+            })?;
         }
-        eprintln!(
-            "{} thread {} matched on both turns and recalled the code. Context: {:?}, {:?}",
-            cli.label(),
-            second.id,
-            first_sample,
-            second_sample,
-        );
         Ok(())
     }
 

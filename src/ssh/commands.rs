@@ -22,6 +22,22 @@ pub(crate) enum TaskExit {
     OutcomeUnknown(String),
 }
 
+pub(crate) struct TaskInput<'a> {
+    pub initial: &'a [u8],
+    pub after_output: Option<oneshot::Receiver<Option<&'static [u8]>>>,
+    pub context_ready: Option<oneshot::Receiver<()>>,
+}
+
+impl<'a> TaskInput<'a> {
+    pub(crate) fn fixed(initial: &'a [u8]) -> Self {
+        Self {
+            initial,
+            after_output: None,
+            context_ready: None,
+        }
+    }
+}
+
 impl Connection {
     /// Use the same per-user environment (including version managers and network
     /// settings) that the CLI sees in a terminal. Shell startup cannot consume
@@ -36,19 +52,47 @@ impl Connection {
     where
         F: Future<Output = ()>,
     {
+        self.run_agent_task_input(command, TaskInput::fixed(input), cancel, on_output)
+            .await
+    }
+
+    pub(crate) async fn run_agent_task_input<F>(
+        &self,
+        command: &str,
+        input: TaskInput<'_>,
+        cancel: oneshot::Receiver<()>,
+        on_output: impl FnMut(TaskOutput) -> F,
+    ) -> Result<TaskExit>
+    where
+        F: Future<Output = ()>,
+    {
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let inner = format!("exec /bin/sh -c {} <&3 >&4 3<&- 4>&-", quote(command));
         let launch = format!(
             "exec 3<&0 4>&1; exec \"${{SHELL:-/bin/sh}}\" -ilc {} </dev/null >&2",
             quote(&inner)
         );
-        self.run_task(&launch, input, cancel, on_output).await
+        self.run_task_input(&launch, input, cancel, on_output).await
     }
 
     pub(crate) async fn run_task<F>(
         &self,
         command: &str,
         input: &[u8],
+        cancel: oneshot::Receiver<()>,
+        on_output: impl FnMut(TaskOutput) -> F,
+    ) -> Result<TaskExit>
+    where
+        F: Future<Output = ()>,
+    {
+        self.run_task_input(command, TaskInput::fixed(input), cancel, on_output)
+            .await
+    }
+
+    async fn run_task_input<F>(
+        &self,
+        command: &str,
+        input: TaskInput<'_>,
         mut cancel: oneshot::Receiver<()>,
         on_output: impl FnMut(TaskOutput) -> F,
     ) -> Result<TaskExit>
@@ -90,8 +134,19 @@ impl Connection {
             })
             .await
             .context("Opening SSH bot command timed out")??;
-            write.data(input).await.context("Sending SSH bot input")?;
-            write.eof().await.context("Finishing SSH bot input")
+            write
+                .data(input.initial)
+                .await
+                .context("Sending SSH bot input")?;
+            if let Some(after_output) = input.after_output {
+                if let Ok(Some(bytes)) = after_output.await {
+                    let _ = write.data(bytes).await;
+                }
+                let _ = write.eof().await;
+                Ok(())
+            } else {
+                write.eof().await.context("Finishing SSH bot input")
+            }
         };
 
         let mut exit = None;

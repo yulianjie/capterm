@@ -69,13 +69,13 @@ Windows 原生工作台通过已有 SSH 主机密钥连接两台 Linux 主机，
 
 ## 执行与数据
 
-- 本机主助手支持 Codex、Claude Code 和 Pi 原生续聊。WSL 和已保存主机密钥的 SSH 连接支持 Codex。普通回复完成后，CapTerm 将回复与 CLI 确认的会话 ID 一起保存到 `bots.json`。Pi 同时保存工作台原生会话目录里的会话文件路径。下一条顺序消息可以在另一窗口或 CapTerm 重启后续聊。SSH 上的 Codex 也支持重连后续聊。CapTerm 发送新问题、当前助手名单、任务板和输出要求，CLI 保留之前的问答。
-- WSL 和 SSH 续聊前会在目标端核对执行账号、CLI、Codex 配置和实际工作目录。SSH 使用最终目标的主机、账号、端口与已验证的密钥，WSL 使用所选发行版。未配置工作目录时，本机使用 CapTerm 数据目录下的会话专用目录，WSL 和 SSH 使用目标账号 `~/.capterm-coordinator/` 下的私有会话目录。SSH 每轮的临时文件会独立清理。
-- CLI 版本无法提供安全续聊参数、执行绑定无法核验或发生变化时，主助手从保存的历史重建背景。目标端显式使用系统密钥环或外部认证命令时，CapTerm 无法核对实际账号，也会重建背景。并发、派工和失败复核中止当前续聊链。执行中断且无法确认投递结果的请求需要用户重新发起。
+- 本机、WSL 和已保存主机密钥的 SSH 连接都支持 Codex、Claude Code 和 Pi 主助手原生续聊。普通回复完成后，CapTerm 将回复与 CLI 确认的会话 ID 一起保存到 `bots.json`。Claude Code 使用明确的原生 UUID。Pi 同时保存执行机器上的私有会话文件路径，续聊前核对文件归属及 JSONL 首行记录的会话 ID 和工作目录。下一条顺序消息可以在另一窗口、CapTerm 重启或 SSH 重连后续聊。CapTerm 发送新问题、当前助手名单、任务板和输出要求，CLI 保留之前的问答。
+- WSL 和 SSH 续聊前会在目标端核对执行账号、CLI、提供方和权限配置及实际工作目录。SSH 使用最终目标的主机、账号、端口与已验证的密钥，WSL 使用所选发行版。未配置工作目录时，本机使用 CapTerm 数据目录下的会话专用目录，WSL 和 SSH 使用目标账号 `~/.capterm-coordinator/` 下的私有会话目录。SSH 每轮的临时文件会独立清理。
+- CLI 版本无法提供续聊参数、执行绑定无法核验或发生变化时，主助手从保存的历史重建背景。Codex 显式使用系统密钥环，以及 CLI 使用 CapTerm 无法核对账号的外部认证命令时，也会重建背景。并发、派工和失败复核中止当前续聊链。执行中断且无法确认投递结果的请求需要用户重新发起。
 - 发送前，CapTerm 保存本轮在途状态并消费上一个可续聊绑定。请求期间退出或无法确认 CLI 是否完成请求时，本轮显示为中断。CapTerm 将中断轮次保留在历史中，等你发送新消息后发起独立请求。
 - 主会话输入框的圆环显示最近一次主助手调用的模型上下文。悬停可查看 CLI、已用 token、模型窗口及剩余量。用量、窗口或剩余量未知时，悬停会标出缺少的数值。
 - 需要重建背景时，优先选取任务板、本轮结果和近期对话。同一会话首次调用某个执行配置，或 CLI 没有报告窗口时，历史预算为 40 KiB。获得匹配的模型窗口后，按最终请求的 UTF-8 字节数保守预估，每字节计一个 token。预留窗口的四分之一给 CLI 附加内容和输出，预留量至少 8,192 token、小窗口最多预留一半。再扣除当前请求、指令和结构化回复约束等固定开销，余量用于历史，整条文本请求最多 4 MiB。独立调用明确报告上下文过长时，工具受限的主助手可将历史缩至 4 KiB 重试一次。
-- Codex 主助手从执行主机上的原生会话记录读取最近一次模型请求的用量和有效窗口。本机 Claude Code 在同一进程完成回复后查询原生上下文，剩余量采用 CLI 扣除自动压缩预留后报告的可用 token。Pi 在会话结束时读取原生窗口和上下文估算，用窗口减去估算用量计算剩余 token。压缩后 Pi 可能暂时无法估算用量。DeepSeek Harness 使用调用时的模型数据。OpenCode 使用最近一步的用量，2.x 可读取实际选择的模型窗口，1.x 可读取所选模型在提供方配置中声明的窗口。
+- Codex 主助手从执行主机上的原生会话记录读取最近一次模型请求的用量和有效窗口。Claude Code 在回复所在进程查询 `get_context_usage` 摘要，剩余量采用 CLI 扣除自动压缩预留后报告的可用 token。查询没有返回数据而回复和进程退出均已确认时，保留回复并将剩余量显示为未知。Pi 在会话结束时读取 `ctx.getContextUsage()`，按 CLI 估算用量计算并标明估算剩余 token。压缩后 Pi 可能暂时无法估算用量。DeepSeek Harness 使用调用时的模型数据。OpenCode 使用最近一步的用量，2.x 可读取实际选择的模型窗口，1.x 可读取所选模型在提供方配置中声明的窗口。
 - 本地调度和 `agent.md` 摘要使用隔离目录。OpenCode 1.x 沿用 CLI 已有的 `auth.json` 并使用内存会话数据库。OpenCode 2.x 通过独立服务应用工具限制，并使用原 CLI 数据库中的登录。DeepSeek Harness 需支持全局工具拦截，由 `DEEPSEEK_API_KEY` 提供凭据。[OpenCode 登录存储](https://opencode.ai/docs/cli/providers#storage) · [DeepSeek Harness Headless](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/bundle/headless)
 - 本地 Codex 支持已登录账户、环境变量认证、公共 OAuth 客户端配置和无需参数的认证可执行文件。需传参的认证命令可改为从环境读取凭据的无参数可执行文件。官方提供方明确拒绝配置模型时，本地 Codex 以同一账户的默认模型重试一次，时间线标明所用模型设置。[Codex 提供方配置](https://learn.chatgpt.com/docs/config-file/config-reference)
 - 远程任务使用目标 SSH 账户、登录 Shell、工作目录和 CLI 权限。SSH 登录 Shell 需要接受 POSIX 语法。

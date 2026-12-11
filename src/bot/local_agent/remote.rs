@@ -1,5 +1,5 @@
 use super::{environment::guest_bin_path, *};
-use crate::ssh::{TaskExit, TaskOutput};
+use crate::ssh::{TaskExit, TaskInput, TaskOutput};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -113,7 +113,7 @@ pub(super) async fn run_plan(
     connection: &Connection,
     environment: &ConfigEnvironment<'_>,
     command: &Command,
-    input: &[u8],
+    input: TaskInput<'_>,
     working_dir: &str,
     response_path: Option<&Path>,
     cancel: &mut oneshot::Receiver<()>,
@@ -126,28 +126,45 @@ pub(super) async fn run_plan(
         .remote_workspace
         .as_deref()
         .context("找不到 SSH 临时目录")?;
-    let bootstrap = bootstrap(directory);
+    let delimiter = input
+        .after_output
+        .is_some()
+        .then(|| format!("capterm-{}", uuid::Uuid::new_v4()));
+    let bootstrap = bootstrap(directory, delimiter.as_deref());
     let script = plan_script(
         directory,
         environment.workspace,
         command,
-        input,
+        delimiter.is_none().then_some(input.initial),
         working_dir,
         response_path,
         binding,
     )
     .await?;
+    let initial = if let Some(delimiter) = &delimiter {
+        let mut payload = script.into_bytes();
+        payload.extend_from_slice(delimiter.as_bytes());
+        payload.push(b'\n');
+        payload.extend_from_slice(input.initial);
+        payload
+    } else {
+        script.into_bytes()
+    };
     let result = capture_stream(
         connection,
         &bootstrap,
-        script.as_bytes(),
+        TaskInput {
+            initial: &initial,
+            after_output: input.after_output,
+            context_ready: input.context_ready,
+        },
         cancel,
         deadline,
-        stdout_budget(input.len()),
+        stdout_budget(input.initial.len()),
         on_stdout,
     )
     .await;
-    guest_process_output(result, "SSH", track_delivery, binding)
+    guest_inference_output(result, "SSH", track_delivery, binding, delimiter.is_some())
 }
 
 fn directory_command(directory: &str) -> String {
@@ -157,18 +174,35 @@ fn directory_command(directory: &str) -> String {
     )
 }
 
-fn bootstrap(directory: &str) -> String {
+fn bootstrap(directory: &str, delimiter: Option<&str>) -> String {
     // The prompt and provider settings travel over stdin into a private directory. The
     // SSH command contains only the random path. The signal handlers forward cancellation
     // to the script and clean up even when a CLI does not return its normal exit code.
+    let stage = delimiter.map_or_else(
+        || "cat > \"$job/launch.sh\" || exit 125\n/bin/sh \"$job/launch.sh\"".to_owned(),
+        |delimiter| {
+            format!(
+                r#"stage() {{
+    while IFS= read -r line; do
+        if test "$line" = {delimiter}; then return 0; fi
+        printf '%s\n' "$line" || return 1
+    done
+    return 1
+}}
+stage > "$job/launch.sh" || exit 125
+exec 5<&0
+/bin/sh "$job/launch.sh" <&5 5<&-"#,
+                delimiter = shell_quote(delimiter),
+            )
+        },
+    );
     format!(
         r#"umask 077
 job={}
 mkdir -m 700 -- "$job" || exit 125
 trap 'rm -rf -- "$job"' 0
 trap 'test -z "${{child:-}}" || kill -TERM "$child" 2>/dev/null; exit 143' HUP INT TERM
-cat > "$job/launch.sh" || exit 125
-/bin/sh "$job/launch.sh" & child=$!
+{stage} & child=$!
 wait "$child""#,
         shell_quote(directory)
     )
@@ -178,7 +212,7 @@ async fn plan_script(
     directory: &str,
     workspace: &Path,
     command: &Command,
-    input: &[u8],
+    input: Option<&[u8]>,
     working_dir: &str,
     response_path: Option<&Path>,
     binding: Option<&native_guest::GuestBinding>,
@@ -216,11 +250,16 @@ async fn plan_script(
         }
     }
     let input_path = shell_quote(&format!("{directory}/stdin"));
-    let input = std::str::from_utf8(input).context("主助手输入不是 UTF-8")?;
-    script.push_str(&format!(
-        "printf '%s' {} > {input_path}\n",
-        shell_quote(input)
-    ));
+    if let Some(input) = input {
+        let input = std::str::from_utf8(input).context("主助手输入不是 UTF-8")?;
+        script.push_str(&format!(
+            "printf '%s' {} > {input_path}\n",
+            shell_quote(input)
+        ));
+    } else {
+        // Non-interactive sh normally gives a background command /dev/null.
+        script.push_str("exec 5<&0\n");
+    }
     if let Some(binding) = binding {
         script.push_str(&binding.guard());
     } else {
@@ -256,10 +295,12 @@ async fn plan_script(
         .map(|arg| mapped(arg).map(|arg| shell_quote(&arg)))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
-    script.push_str(&format!(
-        "{} {args} < {input_path}",
-        shell_quote(&executable)
-    ));
+    script.push_str(&format!("{} {args}", shell_quote(&executable)));
+    if input.is_some() {
+        script.push_str(&format!(" < {input_path}"));
+    } else {
+        script.push_str(" <&5 5<&-");
+    }
     let stdout_path = shell_quote(&format!("{directory}/stdout"));
     if response_path.is_some() {
         script.push_str(&format!(" > {stdout_path}"));
@@ -293,7 +334,7 @@ async fn capture(
     capture_stream(
         connection,
         script,
-        input,
+        TaskInput::fixed(input),
         cancel,
         deadline,
         stdout_limit,
@@ -305,7 +346,7 @@ async fn capture(
 async fn capture_stream(
     connection: &Connection,
     script: &str,
-    input: &[u8],
+    mut input: TaskInput<'_>,
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
     stdout_limit: usize,
@@ -315,10 +356,14 @@ async fn capture_stream(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut overflow = false;
+    let ready = input.context_ready.take();
+    let claude_control = ready.is_some();
     let exit = {
-        let run = connection.run_agent_task(script, input, stopped, |output| {
+        let run = connection.run_agent_task_input(script, input, stopped, |output| {
             match output {
-                TaskOutput::Stdout(chunk) if stdout.len() + chunk.len() <= stdout_limit => {
+                TaskOutput::Stdout(chunk)
+                    if !overflow && stdout.len() + chunk.len() <= stdout_limit =>
+                {
                     on_stdout(&chunk);
                     stdout.extend_from_slice(&chunk)
                 }
@@ -334,23 +379,92 @@ async fn capture_stream(
         tokio::select! {
             biased;
             _ = cancel => { let _ = stop.send(()); run.await? }
-            result = timeout(deadline, &mut run) => match result {
-                Ok(exit) => exit?,
-                Err(_) => {
-                    let _ = stop.send(());
-                    let _ = run.await;
+            result = &mut run => result?,
+            context_timeout = guest_context_timeout(deadline, ready) => {
+                let _ = stop.send(());
+                let exit = run.await;
+                if context_timeout {
+                    guest_context_exit(exit?)
+                } else {
                     bail!("SSH 主助手操作超时");
                 }
             }
         }
     };
-    ensure!(!overflow, "SSH 主助手输出超出大小上限");
+    ensure!(
+        !overflow || confirmed_guest_reply(claude_control, &stdout),
+        "SSH 主助手输出超出大小上限"
+    );
     Ok((exit, ProcessOutput { stdout, stderr }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_claude_keeps_the_staged_session_input_open_for_context() -> Result<()> {
+        #[cfg(unix)]
+        let shell = PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let shell = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
+            .join("Git/bin/sh.exe");
+        if !shell.is_file() {
+            return Ok(());
+        }
+        let workspace = tempfile::tempdir()?;
+        let directory = format!("/tmp/capterm-{}", uuid::Uuid::new_v4());
+        let expected = uuid::Uuid::new_v4().to_string();
+        let fixture = workspace.path().join("claude-fixture");
+        fs::write(
+            &fixture,
+            r#"set -e
+IFS= read -r prompt
+test "$prompt" = 'message with "'"'"'quotes'"'"'" and $dollar'
+printf '{"type":"result","result":"ack","session_id":"%s"}\n' "$1"
+IFS= read -r control
+case "$control" in *'"subtype":"get_context_usage"'*) ;; *) exit 11;; esac
+IFS= read -r extra && exit 12
+printf 'context-ok\n'"#,
+        )
+        .await?;
+        let mut command = Command::new("/bin/sh");
+        command.arg(&fixture).arg(&expected);
+        let staged =
+            plan_script(&directory, workspace.path(), &command, None, "", None, None).await?;
+        let delimiter = format!("capterm-{}", uuid::Uuid::new_v4());
+        let initial = format!("{staged}{delimiter}\nmessage with \"'quotes'\" and $dollar\n");
+        let (completed, after_output) = oneshot::channel();
+        let mut probe =
+            native_local::ClaudeContextProbe::new(Some(&expected), Some(completed), None);
+        let mut process = Command::new(&shell);
+        process.args(["-c", &bootstrap(&directory, Some(&delimiter))]);
+        let (_keep, mut cancel) = oneshot::channel();
+        let mut stdout = Vec::new();
+        let exit = timeout(
+            QUERY_TIMEOUT,
+            super::super::super::worker::run_process_input(
+                process,
+                TaskInput {
+                    initial: initial.as_bytes(),
+                    after_output: Some(after_output),
+                    context_ready: None,
+                },
+                &mut cancel,
+                |event| {
+                    if let TaskOutput::Stdout(bytes) = event {
+                        probe.observe(&bytes);
+                        stdout.extend_from_slice(&bytes);
+                    }
+                    std::future::ready(())
+                },
+            ),
+        )
+        .await??;
+        assert_eq!(exit, TaskExit::Exited(0));
+        assert!(stdout.ends_with(b"context-ok\n"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn remote_plan_uses_selected_folder_and_removes_private_files() -> Result<()> {
@@ -390,13 +504,13 @@ printf 'CLI chatter\n'"#,
             &remote_dir,
             workspace.path(),
             &fixture,
-            input.as_bytes(),
+            Some(input.as_bytes()),
             &project_dir,
             Some(&response),
             None,
         )
         .await?;
-        let command_line = bootstrap(&remote_dir);
+        let command_line = bootstrap(&remote_dir, None);
         assert!(!command_line.contains("sentinel"));
         let mut shell_process = Command::new(&shell);
         shell_process.args(["-c", &command_line]);

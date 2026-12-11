@@ -73,10 +73,11 @@ impl BotConversation {
             };
             (project.profile_id.clone(), &project.working_dir)
         };
-        let local = profile == LOCAL_PROFILE && self.coordinator.distribution.is_none();
-        if self.coordinator.cli.is_some_and(|cli| {
-            cli != BotCli::Codex && !(local && matches!(cli, BotCli::Claude | BotCli::Pi))
-        }) {
+        if self
+            .coordinator
+            .cli
+            .is_some_and(|cli| !matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi))
+        {
             return Ok(None);
         }
         let local_configuration = (

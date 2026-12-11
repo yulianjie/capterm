@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::ssh::{TaskExit, TaskOutput};
+use crate::ssh::{TaskExit, TaskInput, TaskOutput};
 
 use super::{BotCli, NativeInvocation};
 
@@ -229,8 +229,20 @@ fn cancellation_requested(cancel: &mut oneshot::Receiver<()>) -> bool {
 }
 
 pub(super) async fn run_process<F>(
-    mut command: Command,
+    command: Command,
     input: &[u8],
+    cancel: &mut oneshot::Receiver<()>,
+    on_output: impl FnMut(TaskOutput) -> F,
+) -> Result<TaskExit>
+where
+    F: Future<Output = ()>,
+{
+    run_process_input(command, TaskInput::fixed(input), cancel, on_output).await
+}
+
+pub(super) async fn run_process_input<F>(
+    mut command: Command,
+    input: TaskInput<'_>,
     cancel: &mut oneshot::Receiver<()>,
     on_output: impl FnMut(TaskOutput) -> F,
 ) -> Result<TaskExit>
@@ -251,10 +263,16 @@ where
     let stdout = child.stdout.take().context("无法打开本机 CLI 的标准输出")?;
     let stderr = child.stderr.take().context("无法打开本机 CLI 的标准错误")?;
     let writing = async move {
-        if let Err(error) = stdin.write_all(input).await
-            && error.kind() != ErrorKind::BrokenPipe
-        {
-            return Err(error).context("写入本机 CLI 任务输入");
+        match stdin.write_all(input.initial).await {
+            Ok(()) => {
+                if let Some(after_output) = input.after_output
+                    && let Ok(Some(bytes)) = after_output.await
+                {
+                    let _ = stdin.write_all(bytes).await;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => (),
+            Err(error) => return Err(error).context("写入本机 CLI 任务输入"),
         }
         Ok(())
     };

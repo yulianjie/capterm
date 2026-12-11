@@ -8,10 +8,13 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::{process::Command, sync::oneshot, time::timeout};
 use uuid::Uuid;
 
-use super::worker;
+use super::{
+    local_agent::{confirmed_guest_reply, guest_context_exit, guest_context_timeout},
+    worker,
+};
 use crate::{
     folder_picker::{FolderListing, PAGE_SIZE},
-    ssh::{TaskExit, TaskOutput},
+    ssh::{TaskExit, TaskInput, TaskOutput},
 };
 
 pub(crate) fn distribution(profile: &str) -> Option<&str> {
@@ -246,6 +249,19 @@ pub(crate) async fn run<F>(
     distro: &str,
     script: &str,
     input: &[u8],
+    cancel: oneshot::Receiver<()>,
+    on_output: impl FnMut(TaskOutput) -> F,
+) -> Result<TaskExit>
+where
+    F: Future<Output = ()>,
+{
+    run_input(distro, script, TaskInput::fixed(input), cancel, on_output).await
+}
+
+async fn run_input<F>(
+    distro: &str,
+    script: &str,
+    input: TaskInput<'_>,
     mut cancel: oneshot::Receiver<()>,
     on_output: impl FnMut(TaskOutput) -> F,
 ) -> Result<TaskExit>
@@ -275,7 +291,7 @@ where
         &job.scratch.linux,
     ]);
     let (kill_host, mut host_signal) = oneshot::channel();
-    let process = worker::run_process(cmd, input, &mut host_signal, on_output);
+    let process = worker::run_process_input(cmd, input, &mut host_signal, on_output);
     tokio::pin!(process);
     tokio::select! {
         biased;
@@ -314,13 +330,22 @@ pub(super) async fn capture(
     deadline: Duration,
     limit: usize,
 ) -> Result<(TaskExit, Vec<u8>, Vec<u8>)> {
-    capture_stream(distro, script, input, cancel, deadline, limit, &mut |_| {}).await
+    capture_stream(
+        distro,
+        script,
+        TaskInput::fixed(input),
+        cancel,
+        deadline,
+        limit,
+        &mut |_| {},
+    )
+    .await
 }
 
 pub(super) async fn capture_stream(
     distro: &str,
     script: &str,
-    input: &[u8],
+    mut input: TaskInput<'_>,
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
     limit: usize,
@@ -330,8 +355,13 @@ pub(super) async fn capture_stream(
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut overflow = false;
+    let ready = input.context_ready.take();
+    let claude_control = ready.is_some();
     let exit = {
-        let task = run(distro, script, input, signal, |part| {
+        let task = run_input(distro, script, input, signal, |part| {
+            if overflow {
+                return std::future::ready(());
+            }
             let (buffer, bytes) = match part {
                 TaskOutput::Stdout(b) => {
                     if stdout.len() + b.len() <= limit {
@@ -352,13 +382,22 @@ pub(super) async fn capture_stream(
         tokio::select! {
             biased;
             _ = &mut *cancel => { let _ = kill.send(()); task.await? }
-            result = timeout(deadline, &mut task) => match result {
-                Ok(exit) => exit?,
-                Err(_) => { let _ = kill.send(()); let _ = task.await; bail!("WSL · {distro} 操作超时"); }
+            result = &mut task => result?,
+            context_timeout = guest_context_timeout(deadline, ready) => {
+                let _ = kill.send(());
+                let exit = task.await;
+                if context_timeout {
+                    guest_context_exit(exit?)
+                } else {
+                    bail!("WSL · {distro} 操作超时");
+                }
             }
         }
     };
-    ensure!(!overflow, "WSL 输出超出大小上限");
+    ensure!(
+        !overflow || confirmed_guest_reply(claude_control, &stdout),
+        "WSL 输出超出大小上限"
+    );
     Ok((exit, stdout, stderr))
 }
 

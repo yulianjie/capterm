@@ -39,7 +39,7 @@ mod terminal_directory;
 pub(crate) use terminal_directory::TerminalDirectory;
 
 use agent_forward::{AgentForwarding, AgentLease};
-pub(crate) use commands::{TaskExit, TaskOutput};
+pub(crate) use commands::{TaskExit, TaskInput, TaskOutput};
 pub(crate) use files::{
     RemoteMutation, TransferChoice, TransferConflict, TransferOptions, TransferOutcome,
     TransferSignal,

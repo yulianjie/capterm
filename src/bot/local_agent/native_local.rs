@@ -22,7 +22,7 @@ use super::{
 };
 
 const CLAUDE_CONTEXT_ID: &str = "capterm-context";
-const CLAUDE_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
+pub(super) const CLAUDE_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
 pub(super) const CLAUDE_CONTEXT_REQUEST: &[u8] = b"{\"type\":\"control_request\",\"request_id\":\"capterm-context\",\"request\":{\"subtype\":\"get_context_usage\",\"detail\":\"summary\"}}\n";
 
 pub(super) fn claude_prompt(prompt: &str) -> Result<Vec<u8>> {
@@ -61,6 +61,54 @@ pub(super) fn claude_completed_session(bytes: &[u8]) -> Option<String> {
         return None;
     };
     session
+}
+
+pub(super) struct ClaudeContextProbe<'a> {
+    expected: Option<&'a str>,
+    pending: Option<oneshot::Sender<Option<&'static [u8]>>>,
+    ready: Option<oneshot::Sender<()>>,
+    line: Vec<u8>,
+}
+
+impl<'a> ClaudeContextProbe<'a> {
+    pub(super) fn new(
+        expected: Option<&'a str>,
+        pending: Option<oneshot::Sender<Option<&'static [u8]>>>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Self {
+        Self {
+            expected,
+            pending,
+            ready,
+            line: Vec::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, bytes: &[u8]) {
+        // Called only for chunks within the transport's total stdout budget.
+        for chunk in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if self.pending.is_none() {
+                break;
+            }
+            self.line.extend_from_slice(chunk);
+            if chunk.last() == Some(&b'\n') {
+                if let Some((success, session)) = claude_result(&self.line) {
+                    let request = session
+                        .filter(|id| success && self.expected.is_none_or(|expected| id == expected))
+                        .map(|_| CLAUDE_CONTEXT_REQUEST);
+                    if let Some(pending) = self.pending.take() {
+                        let _ = pending.send(request);
+                    }
+                    if request.is_some()
+                        && let Some(ready) = self.ready.take()
+                    {
+                        let _ = ready.send(());
+                    }
+                }
+                self.line.clear();
+            }
+        }
+    }
 }
 
 pub(super) fn claude_usage(bytes: &[u8], session: &str) -> Option<ModelContextUsage> {

@@ -64,12 +64,12 @@ private_dir() {
     fi
     test -d "$1" && ! test -L "$1" && test "$(ownership "$1")" = "$uid:700"
 }
-marker_id=
-if test -z "$directory"; then
+marker_id= session_dir= session_inode=
+if test -z "$directory" || test "$kind" = pi; then
     root="${home%/}/.capterm-coordinator"
-    directory="$root/$room_key"
-    private_dir "$root" && private_dir "$directory" || exit 1
-    marker="$directory/.capterm-workspace-id"
+    room="$root/$room_key"
+    private_dir "$root" && private_dir "$room" || exit 1
+    marker="$room/.capterm-workspace-id"
     if test "$create" = yes && ! test -e "$marker"; then
         (umask 077; set -C; printf '%s' "$new_id" > "$marker") 2>/dev/null || :
     fi
@@ -78,6 +78,12 @@ if test -z "$directory"; then
     marker_id=$(cat "$marker") || exit 1
     test "${#marker_id}" -eq 36 || exit 1
     case "$marker_id" in *[!0-9a-f-]*) exit 1;; esac
+    if test -z "$directory"; then directory="$room"; fi
+    if test "$kind" = pi; then
+        session_dir="$room/pi-sessions"
+        private_dir "$session_dir" || exit 1
+        session_inode=$(inode "$session_dir") || exit 1
+    fi
 fi
 CDPATH= cd -- "$directory" || exit 1
 cwd=$(pwd -P) || exit 1
@@ -87,17 +93,24 @@ case "$exe" in /*) ;; *) exit 1;; esac
 binary=$(realpath -- "$exe") || exit 1
 test -f "$binary" && test -x "$binary" || exit 1
 stamp=$(executable_stamp "$binary") || exit 1
-version=$("$exe" --version 2>/dev/null) || exit 1
-if test "$check_resume" = yes; then
-    help=$("$exe" exec resume --help 2>/dev/null) || exit 1
+version=$("$exe" --version </dev/null 2>/dev/null) || exit 1
+if test "$check_resume" = yes && test "$kind" = codex; then
+    help=$("$exe" exec resume --help </dev/null 2>/dev/null) || exit 1
     for flag in --json --ignore-user-config --ignore-rules --skip-git-repo-check \
                 --output-schema --image --model --dangerously-bypass-approvals-and-sandbox; do
         case "$help" in *"$flag"*) ;; *) exit 1;; esac
     done
+elif test "$check_resume" = yes; then
+    case "$kind" in
+        claude) flags='--resume --session-id --input-format' ;;
+        pi) flags='--session --session-dir --extension' ;;
+        *) exit 1 ;;
+    esac
+    help=$("$exe" --help </dev/null 2>/dev/null) || exit 1
+    for flag in $flags; do
+        printf '%s\n' "$help" | grep -Eq "(^|[[:space:],])$flag([[:space:]=,]|$)" || exit 1
+    done
 fi
-codex_home=${CODEX_HOME:-"${home%/}/.codex"}
-case "$codex_home" in /*) ;; *) exit 1;; esac
-codex_home=$(realpath -- "$codex_home" 2>/dev/null || realpath -m -- "$codex_home") || exit 1
 machine=$(head -c 128 /etc/machine-id 2>/dev/null || :)
 test "$wsl" != yes || test -n "$machine" || exit 1
 file_digest() {
@@ -108,6 +121,10 @@ file_digest() {
         test ! -e "$1" || return 1
     fi
 }
+if test "$kind" = codex; then
+codex_home=${CODEX_HOME:-"${home%/}/.codex"}
+case "$codex_home" in /*) ;; *) exit 1;; esac
+codex_home=$(realpath -- "$codex_home" 2>/dev/null || realpath -m -- "$codex_home") || exit 1
 auth_file="$codex_home/auth.json"
 if test -f "$auth_file" && command -v python3 >/dev/null 2>&1 \
     && auth=$(python3 -I -c "$auth_identity" < "$auth_file" 2>/dev/null); then
@@ -128,12 +145,169 @@ identity=$({
     done
 } | digest) || exit 1
 printf '%s\000%s\000' "$cwd" "${identity%% *}"
+else
+    fingerprint_other || exit 1
+fi
+"#;
+
+const OTHER_IDENTITY: &str = r#"
+fingerprint_other() {
+    case "$kind" in
+    claude)
+        config_dir=${CLAUDE_CONFIG_DIR:-"$home/.claude"}
+        # Auth status identifies OAuth accounts even when their tokens live in a keychain.
+        # Capture and hash it here. Neither its output nor the config files leave the target.
+        status=$("$exe" auth status --json </dev/null 2>/dev/null) || return 1
+        printf '%s\n' "$status" | grep -Eq '"loggedIn"[[:space:]]*:[[:space:]]*true([[:space:],}]|$)' || return 1
+        auth=$(printf '%s' "$status" | digest) || return 1
+        for file in "$config_dir/settings.json" "$cwd/.claude/settings.json" \
+            "$cwd/.claude/settings.local.json" /etc/claude-code/managed-settings.json \
+            '/Library/Application Support/ClaudeCode/managed-settings.json'; do
+            if test -f "$file" && grep -Eq '"apiKeyHelper"[[:space:]]*:' "$file"; then
+                return 1
+            fi
+        done
+        files() {
+            stamp_file "$config_dir/settings.json" &&
+            stamp_file "$cwd/.claude/settings.json" &&
+            stamp_file "$cwd/.claude/settings.local.json" &&
+            stamp_file /etc/claude-code/managed-settings.json &&
+            stamp_file '/Library/Application Support/ClaudeCode/managed-settings.json' &&
+            stamp_file "${AWS_CONFIG_FILE:-"$home/.aws/config"}" &&
+            stamp_file "${AWS_SHARED_CREDENTIALS_FILE:-"$home/.aws/credentials"}" &&
+            stamp_file "${GOOGLE_APPLICATION_CREDENTIALS:-"$home/.config/gcloud/application_default_credentials.json"}"
+        }
+        # OAuth refresh can rewrite .credentials.json without changing the account.
+        case "$status" in
+            *'"email": "'*|*'"email":"'*)
+                account= ;;
+            *)
+                account=$(file_digest "$config_dir/.credentials.json") || return 1 ;;
+        esac
+        ;;
+    pi)
+        config_dir=${PI_CODING_AGENT_DIR:-"$home/.pi/agent"}
+        for file in "$config_dir/models.json" "$config_dir/auth.json"; do
+            if test -f "$file" && grep -Eq '(^|:)[[:space:]]*"!' "$file"; then
+                return 1
+            fi
+        done
+        auth_file="$config_dir/auth.json"
+        if test -f "$auth_file" && command -v python3 >/dev/null 2>&1 \
+            && account=$(python3 -I -c "$pi_auth_identity" < "$auth_file" 2>/dev/null); then
+            :
+        else
+            account=$(file_digest "$auth_file") || return 1
+        fi
+        catalog="$config_dir/models-store.json"
+        if test -f "$catalog" && command -v python3 >/dev/null 2>&1 \
+            && auth=$(python3 -I -c "$pi_catalog_identity" < "$catalog" 2>/dev/null); then
+            :
+        else
+            auth=$(file_digest "$catalog") || return 1
+        fi
+        files() {
+            stamp_file "$config_dir/models.json" &&
+            stamp_file "$config_dir/settings.json" &&
+            stamp_file "$cwd/.pi/settings.json" &&
+            stamp_file "${AWS_CONFIG_FILE:-"$home/.aws/config"}" &&
+            stamp_file "${AWS_SHARED_CREDENTIALS_FILE:-"$home/.aws/credentials"}" &&
+            stamp_file "${GOOGLE_APPLICATION_CREDENTIALS:-"$home/.config/gcloud/application_default_credentials.json"}"
+        }
+        ;;
+    *) return 1 ;;
+    esac
+    stamp_file() {
+        hash=$(file_digest "$1") || return 1
+        printf '%s\n' "$hash"
+    }
+    file_stamps=$(files) || return 1
+    if test -d "$config_dir"; then
+        config_root=$(CDPATH= cd -- "$config_dir" && pwd -P) || return 1
+        config_inode=$(inode "$config_root") || return 1
+    else
+        test ! -e "$config_dir" || return 1
+        config_root= config_inode=
+    fi
+    # Login shell startup can change SSH_CONNECTION and other unrelated variables.
+    # Keep the provider variables on target, including keys for custom Pi providers.
+    custom_names=
+    if test "$kind" = pi; then
+        for config_file in "$config_dir/models.json" "$config_dir/auth.json"; do
+            if test -f "$config_file"; then
+                names=$(LC_ALL=C grep -oE '\$\{?[a-zA-Z_][a-zA-Z0-9_]*' "$config_file" | tr -d '${')
+                custom_names="$custom_names $names"
+            fi
+        done
+    fi
+    env_stamps=$(env | LC_ALL=C awk -v "custom_names=$custom_names" '
+        BEGIN {
+            count = split(custom_names, names, /[[:space:]]+/)
+            for (i = 1; i <= count; i++) custom[names[i]] = 1
+        }
+        /^[a-zA-Z_][a-zA-Z0-9_]*=/ {
+            name = $0; sub(/=.*/, "", name)
+            keep = name in custom ||
+                   name ~ /^(ANTHROPIC_|CLAUDE_|PI_|OPENAI_|AZURE_|AWS_|GOOGLE_|VERTEX_|DEEPSEEK_|CLOUD_ML_|GEMINI_|MISTRAL_)/ ||
+                   name ~ /(_API_KEY|_TOKEN|_BASE_URL|_API_URL|_PROXY)$/ ||
+                   name ~ /^(PATH|http_proxy|https_proxy|all_proxy|no_proxy)$/
+        }
+        keep { print }
+    ' | LC_ALL=C sort | digest) || return 1
+    identity=$(
+        printf '%s\000' "$kind" "$uid" "$machine" "$home" "$cwd" "$cwd_inode" "$marker_id" \
+            "$session_dir" "$session_inode" "$exe" "$binary" "$stamp" "$version" \
+            "$config_dir" "$config_root" "$config_inode" "$auth" "$account" "$file_stamps" "$env_stamps" | digest
+    ) || return 1
+    printf '%s\000%s\000%s\000' "$cwd" "${identity%% *}" "$session_dir"
+}
+"#;
+
+const PI_CATALOG_IDENTITY: &str = r#"
+import hashlib
+import json
+import sys
+
+providers = json.load(sys.stdin.buffer)
+for provider in providers.values():
+    if isinstance(provider, dict):
+        for field in ("checkedAt", "lastModified", "etag"):
+            provider.pop(field, None)
+print(hashlib.sha256(json.dumps(providers, sort_keys=True).encode()).hexdigest())
+"#;
+
+const PI_AUTH_IDENTITY: &str = r#"
+import base64
+import hashlib
+import json
+import sys
+
+credentials = json.load(sys.stdin.buffer)
+for provider, credential in credentials.items():
+    if not isinstance(credential, dict) or credential.get("type") != "oauth":
+        continue
+    try:
+        token = credential["access"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+        principal = [claims["iss"], claims["sub"]]
+        if not all(isinstance(field, str) and field for field in principal):
+            raise ValueError()
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        principal = None
+    if principal is not None or credential.get("accountId"):
+        stable = {key: value for key, value in credential.items()
+                  if key not in ("access", "refresh", "expires")}
+        credentials[provider] = [stable, principal]
+print(hashlib.sha256(json.dumps(credentials, sort_keys=True).encode()).hexdigest())
 "#;
 
 pub(super) struct GuestBinding {
     pub cwd: String,
     pub identity: String,
+    pub session_dir: Option<String>,
+    pub resume_guard: Option<String>,
     probe: String,
+    probe_digest: String,
     tag: String,
 }
 
@@ -143,7 +317,8 @@ impl GuestBinding {
         workspace: &Path,
         working_dir: &str,
         executable: &str,
-        settings: &codex_config::Settings,
+        cli: BotCli,
+        settings: Option<&codex_config::Settings>,
         create: bool,
         cancel: &mut oneshot::Receiver<()>,
     ) -> Result<Self> {
@@ -157,9 +332,11 @@ impl GuestBinding {
             working_dir,
             executable,
             &room_key,
-            settings.native_profile(),
+            cli,
+            settings.and_then(codex_config::Settings::native_profile),
             &settings
-                .native_guest_variables()
+                .map(codex_config::Settings::native_guest_variables)
+                .unwrap_or_default()
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -174,44 +351,118 @@ impl GuestBinding {
             String::from("create=no\ncheck_resume=no\n")
         };
         let script = format!("{mode}{source}");
-        let bytes = if let Some(connection) = environment.remote {
-            remote::query_cancellable(connection, &script, 16 * 1024, cancel).await?
-        } else {
-            let guest = environment.guest.context("找不到 Codex 执行环境")?;
-            let (exit, bytes, _) = wsl::capture(
-                &guest.distro,
-                &script,
-                &[],
-                cancel,
-                PROBE_TIMEOUT,
-                16 * 1024,
-            )
-            .await?;
-            ensure!(exit == TaskExit::Exited(0), "无法核对 WSL Codex 续聊环境");
-            bytes
-        };
-        let (cwd, identity) = parse_probe(&bytes)?;
+        let bytes = query(environment, &script, cancel).await?;
+        Self::from_probe(&bytes, source, cli)
+    }
+
+    fn from_probe(bytes: &[u8], probe: String, cli: BotCli) -> Result<Self> {
+        let (cwd, identity, session_dir) = parse_probe(bytes)?;
+        ensure!((cli == BotCli::Pi) == session_dir.is_some());
         Ok(Self {
             cwd,
             identity,
-            probe: source,
+            session_dir,
+            resume_guard: None,
+            probe,
+            probe_digest: hex::encode(Sha256::digest(bytes)),
             tag: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
 
     pub(super) fn guard(&self) -> String {
-        let expected = hex::encode(Sha256::digest(format!("{}\0{}\0", self.cwd, self.identity)));
+        let session_check = self.resume_guard.as_deref().map_or_else(String::new, |check| {
+            format!("check_session() (\n{check}\n)\ncheck_session >/dev/null 2>&1 || reject_binding\n")
+        });
+        format!("{}{session_check}", self.environment_guard())
+    }
+
+    fn environment_guard(&self) -> String {
         let cwd = shell_quote(&self.cwd);
+        let expected = &self.probe_digest;
         // Verify again inside the actual launch shell, before the CLI can read its prompt.
         // macOS /bin/sh (Bash 3.2) misparses case patterns in nested command substitutions.
         format!(
             "{DIGEST}\nreject_binding() {{ printf '%s\\n' {} >&2; exit 124; }}\n\
              probe_binding() (\ncreate=no\ncheck_resume=no\n{}\n)\n\
-             CDPATH= cd -- {cwd} || reject_binding\n\
              actual=$(probe_binding 2>/dev/null | digest) || reject_binding\n\
-             test \"$(pwd -P)\" = {cwd} && test \"${{actual%% *}}\" = {expected} || reject_binding\n",
+             test \"${{actual%% *}}\" = {expected} || reject_binding\n\
+             CDPATH= cd -- {cwd} && test \"$(pwd -P)\" = {cwd} || reject_binding\n",
             self.tag, self.probe,
         )
+    }
+
+    pub(super) async fn claude_file(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        id: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<String> {
+        ensure!(BotCli::Claude.session_id(id).as_deref() == Some(id));
+        let name = shell_quote(&format!("{id}.jsonl"));
+        let check = format!(
+            r#"{FILE_INFO}
+root=${{CLAUDE_CONFIG_DIR:-"$HOME/.claude"}}
+matches=0
+for folder in "$root"/projects/*; do
+    test -d "$folder" && ! test -L "$folder" || continue
+    file="$folder"/{name}
+    test -s "$file" && owned_file "$file" || continue
+    case "$mode" in *[2367][0-7]|*[0-7][2367]) continue;; esac
+    matches=$((matches + 1))
+    selected="$file"
+    selected_info="$info"
+done
+test "$matches" -eq 1 || exit 1
+printf '%s\000%s' "$selected" "$selected_info""#
+        );
+        self.checked_file(environment, &check, cancel)
+            .await
+            .map(|bytes| {
+                let expected = hex::encode(Sha256::digest(bytes));
+                pinned_file_check(&check, &expected)
+            })
+    }
+
+    pub(super) async fn pi_file(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        candidate: &Path,
+        id: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<String> {
+        let directory = self.session_dir.as_deref().context("Pi 缺少原生会话目录")?;
+        let path = candidate.to_str().context("Pi 会话文件路径不是 UTF-8")?;
+        let name = path
+            .strip_prefix(directory)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .context("Pi 会话文件不在当前主会话目录")?;
+        ensure!(!name.contains('/') && name.ends_with(".jsonl"));
+        let path = shell_quote(path);
+        let check = format!(
+            r#"{FILE_INFO}
+file={path}
+owned_file "$file" && test "$mode" = 600 || exit 1
+# Read only the bounded JSONL header, with no transcript messages.
+head -c 16384 < "$file" | {{ IFS= read -r header && printf '%s' "$header"; }}"#
+        );
+        let bytes = self.checked_file(environment, &check, cancel).await?;
+        let header: serde_json::Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            header["type"] == "session" && header["id"] == id && header["cwd"] == self.cwd,
+            "Pi 原生会话 ID 或工作目录不匹配"
+        );
+        let expected = hex::encode(Sha256::digest(bytes));
+        Ok(pinned_file_check(&check, &expected))
+    }
+
+    async fn checked_file(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        check: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<Vec<u8>> {
+        let script = format!("{}{check}", self.environment_guard());
+        query(environment, &script, cancel).await
     }
 
     pub(super) fn rejected_launch(&self, exit: &TaskExit, output: &ProcessOutput) -> bool {
@@ -224,10 +475,29 @@ impl GuestBinding {
     }
 }
 
+const FILE_INFO: &str = r#"
+owner=$(id -u) || exit 1
+owned_file() {
+    test -f "$1" && ! test -L "$1" || return 1
+    info=$(stat -Lc '%u:%h:%a:%i' "$1" 2>/dev/null || stat -Lf '%u:%l:%Lp:%i' "$1") || return 1
+    case "$info" in "$owner:1:"*) ;; *) return 1;; esac
+    mode=${info%:*}
+    mode=${mode##*:}
+}
+"#;
+
+fn pinned_file_check(check: &str, expected: &str) -> String {
+    format!(
+        "file_identity() (\n{check}\n)\n\
+         actual=$(file_identity | digest) && test \"${{actual%% *}}\" = {expected}"
+    )
+}
+
 fn probe_script(
     working_dir: &str,
     executable: &str,
     room_key: &str,
+    cli: BotCli,
     profile: Option<&str>,
     variables: &str,
     wsl: bool,
@@ -240,22 +510,45 @@ fn probe_script(
     let wsl = if wsl { "yes" } else { "no" };
     let bin_path = guest_bin_path(executable);
     let auth_identity = shell_quote(AUTH_IDENTITY);
+    let pi_catalog_identity = shell_quote(PI_CATALOG_IDENTITY);
+    let pi_auth_identity = shell_quote(PI_AUTH_IDENTITY);
+    let kind = cli.executable();
     format!(
-        "{DIGEST}\n{bin_path}\ndirectory={directory}\nprogram={program}\nroom_key={room_key}\n\
-         profile_file={profile_file}\nvariable_names={variables}\nwsl={wsl}\nauth_identity={auth_identity}\n{PROBE}"
+        "{DIGEST}\n{bin_path}\ndirectory={directory}\nprogram={program}\nroom_key={room_key}\nkind={kind}\n\
+         profile_file={profile_file}\nvariable_names={variables}\nwsl={wsl}\nauth_identity={auth_identity}\n\
+         pi_catalog_identity={pi_catalog_identity}\npi_auth_identity={pi_auth_identity}\n{OTHER_IDENTITY}\n{PROBE}"
     )
 }
 
-fn parse_probe(bytes: &[u8]) -> Result<(String, String)> {
+async fn query(
+    environment: &ConfigEnvironment<'_>,
+    script: &str,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Vec<u8>> {
+    if let Some(connection) = environment.remote {
+        return remote::query_cancellable(connection, script, 16 * 1024, cancel).await;
+    }
+    let guest = environment.guest.context("找不到 CLI 执行环境")?;
+    let (exit, bytes, _) =
+        wsl::capture(&guest.distro, script, &[], cancel, PROBE_TIMEOUT, 16 * 1024).await?;
+    ensure!(exit == TaskExit::Exited(0), "无法核对 WSL CLI 续聊环境");
+    Ok(bytes)
+}
+
+fn parse_probe(bytes: &[u8]) -> Result<(String, String, Option<String>)> {
     let fields: Vec<_> = std::str::from_utf8(bytes)?.split('\0').collect();
-    let [cwd, hash, ""] = fields.as_slice() else {
-        bail!("Codex 续聊环境未返回有效标识");
+    let (cwd, hash, directory) = match fields.as_slice() {
+        [cwd, hash, ""] | [cwd, hash, "", ""] => (cwd, hash, None),
+        [cwd, hash, directory, ""] if directory.starts_with('/') => {
+            (cwd, hash, Some((*directory).to_owned()))
+        }
+        _ => bail!("CLI 续聊环境未返回有效标识"),
     };
     ensure!(
         cwd.starts_with('/') && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Codex 续聊环境标识无效"
+        "CLI 续聊环境标识无效"
     );
-    Ok(((*cwd).to_owned(), (*hash).to_owned()))
+    Ok(((*cwd).to_owned(), (*hash).to_owned(), directory))
 }
 
 #[derive(Debug)]
@@ -263,7 +556,7 @@ pub(super) struct StaleGuestBinding;
 
 impl std::fmt::Display for StaleGuestBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Codex 执行环境在启动前发生变化")
+        f.write_str("CLI 执行环境或原生会话在启动前发生变化")
     }
 }
 
@@ -305,14 +598,24 @@ mod tests {
         );
         path(&setup)?;
         let directory = format!("{home}/project with spaces");
-        let source = probe_script(&directory, &exe, "room", None, "OPENAI_API_KEY", false);
-        let run = |script: &str, api_key: &str| {
-            std::process::Command::new(&shell)
-                .args(["-c", script])
+        let source = probe_script(
+            &directory,
+            &exe,
+            "room",
+            BotCli::Codex,
+            None,
+            "OPENAI_API_KEY",
+            false,
+        );
+        let run = |script: &str, api_key: &str| -> Result<std::process::Output> {
+            let file = root.path().join("fixture-probe.sh");
+            std::fs::write(&file, script)?;
+            Ok(std::process::Command::new(&shell)
+                .arg(file)
                 .env("HOME", &home)
                 .env_remove("CODEX_HOME")
                 .env("OPENAI_API_KEY", api_key)
-                .output()
+                .output()?)
         };
         let output = run(
             &format!("create=yes\ncheck_resume=yes\n{source}"),
@@ -323,20 +626,9 @@ mod tests {
             "fixture probe failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let (cwd, identity) = parse_probe(&output.stdout)?;
-        assert_eq!(cwd, directory);
-        assert!(
-            !output
-                .stdout
-                .windows(b"secret A".len())
-                .any(|slice| slice == b"secret A")
-        );
-        let binding = GuestBinding {
-            cwd,
-            identity,
-            probe: source,
-            tag: "fixture-tag".to_owned(),
-        };
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret A"));
+        let binding = GuestBinding::from_probe(&output.stdout, source, BotCli::Codex)?;
+        assert_eq!(binding.cwd, directory);
         let launch = format!("{}printf 'run'", binding.guard());
         let unchanged = run(&launch, "secret A")?;
         ensure!(
@@ -396,6 +688,182 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires an installed WSL distribution, does not call a model"]
+    async fn wsl_claude_control_and_pi_private_session_verify_on_target() -> Result<()> {
+        use serde_json::json;
+
+        let distro = wsl::installed()
+            .await?
+            .into_iter()
+            .next()
+            .context("没有 WSL 发行版")?;
+        let scratch = wsl::Scratch::create(&distro).await?;
+        let project = format!("{}/project with spaces", scratch.linux);
+        let project_path = shell_quote(&project);
+        let launcher = format!("{}/fixture-cli", scratch.linux);
+        let home = format!(
+            "export HOME={}; unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR\n",
+            shell_quote(&scratch.linux)
+        );
+        let session = uuid::Uuid::new_v4().to_string();
+        let fixture = r#"#!/bin/sh
+set -e
+case "$1" in
+    --version) printf 'fixture version\n'; exit 0;;
+    --help) printf ' --resume --session-id --input-format --session --session-dir --extension\n'; exit 0;;
+    auth)
+        test ! -f "$HOME/auth-unavailable" || exit 1
+        printf '{"loggedIn":true,"email":"offline-fixture@example.invalid"}\n'; exit 0;;
+esac
+IFS= read -r request
+case "$request" in *'"type":"user"'*) ;; *) exit 10;; esac
+printf '{"type":"result","result":"ack","session_id":"%s"}\n' "$1"
+IFS= read -r control
+case "$control" in *'"subtype":"get_context_usage"'*) ;; *) exit 11;; esac
+IFS= read -r extra && exit 12
+case "${2:-}" in
+    fail) exit 13;;
+    stall) exec sleep 30;;
+    overflow) head -c 1048576 /dev/zero; exit 0;;
+esac
+printf '{"type":"control_response","response":{"request_id":"capterm-context","subtype":"success","response":{"totalTokens":1234,"rawMaxTokens":10000,"categories":[{"kind":"free","tokens":7240}]}}}\n'
+"#;
+        wsl::query(
+            &distro,
+            &format!(
+                "{home}mkdir -p {project_path} \"$HOME/.pi/agent\"\n\
+                 printf '%s' {} > \"$HOME/fixture-cli\"\nchmod +x \"$HOME/fixture-cli\"",
+                shell_quote(fixture)
+            ),
+            4096,
+        )
+        .await?;
+        let bind = |cli| {
+            let project = &project;
+            let launcher = &launcher;
+            let home = &home;
+            let distro = &distro;
+            async move {
+                let source = format!(
+                    "{home}{}",
+                    probe_script(project, launcher, "room", cli, None, "", true)
+                );
+                let create = format!(
+                    "create=yes\ncheck_resume=yes\nnew_id={}\n{source}",
+                    uuid::Uuid::new_v4()
+                );
+                let bytes = wsl::query(distro, &create, 4096).await?;
+                GuestBinding::from_probe(&bytes, source, cli)
+            }
+        };
+
+        let unavailable = scratch.host.join("auth-unavailable");
+        fs::write(&unavailable, "").await?;
+        assert!(bind(BotCli::Claude).await.is_err());
+        fs::remove_file(unavailable).await?;
+        let claude = bind(BotCli::Claude).await?;
+        let (_keep, mut cancel) = oneshot::channel();
+        for mode in ["usage", "fail", "stall", "overflow"] {
+            let mut command = Command::new(&launcher);
+            command.args([session.as_str(), mode]);
+            let initial = native_local::claude_prompt("one request")?;
+            let (completed, after_output) = oneshot::channel();
+            let (ready, context_ready) = oneshot::channel();
+            let mut probe =
+                native_local::ClaudeContextProbe::new(Some(&session), Some(completed), Some(ready));
+            let output = environment::run_wsl_plan_stream(
+                &scratch,
+                &command,
+                TaskInput {
+                    initial: &initial,
+                    after_output: Some(after_output),
+                    context_ready: Some(context_ready),
+                },
+                "",
+                &mut cancel,
+                Duration::from_secs(20),
+                &mut |bytes| probe.observe(bytes),
+                true,
+                Some(&claude),
+            )
+            .await?;
+            assert_eq!(
+                native_local::claude_completed_session(&output.stdout).as_deref(),
+                Some(session.as_str())
+            );
+            let sample = native_local::claude_usage(&output.stdout, &session);
+            if mode == "usage" {
+                let usage = sample.context("usage")?;
+                assert_eq!(usage.remaining, Some(7240));
+                assert!(!usage.estimated);
+                assert_ne!(
+                    usage.remaining,
+                    usage
+                        .window
+                        .zip(usage.used)
+                        .map(|(window, used)| window - used)
+                );
+            } else {
+                assert!(sample.is_none());
+            }
+        }
+
+        let mut pi = bind(BotCli::Pi).await?;
+        let pi_session = format!(
+            "{}/pi native session.jsonl",
+            pi.session_dir.as_deref().unwrap()
+        );
+        let quoted = shell_quote(&pi_session);
+        let environment = ConfigEnvironment {
+            guest: Some(&scratch),
+            remote: None,
+            remote_workspace: None,
+            workspace: &scratch.host,
+        };
+        let write_header = |id: &str, cwd: &str| {
+            let header = json!({"type":"session", "id":id, "cwd":cwd});
+            format!(
+                "umask 077; printf '%s\\n' {} > {quoted}",
+                shell_quote(&header.to_string())
+            )
+        };
+        wsl::query(&distro, &write_header(&session, &project), 4096).await?;
+        let path = Path::new(&pi_session);
+        pi.resume_guard = Some(
+            pi.pi_file(&environment, path, &session, &mut cancel)
+                .await?,
+        );
+        assert_eq!(
+            wsl::query(&distro, &format!("{}printf 'launch'", pi.guard()), 4096).await?,
+            b"launch"
+        );
+        wsl::query(&distro, &write_header(&session, "/different"), 4096).await?;
+        assert!(
+            pi.pi_file(&environment, path, &session, &mut cancel)
+                .await
+                .is_err()
+        );
+        assert!(wsl::query(&distro, &pi.guard(), 4096).await.is_err());
+        wsl::query(&distro, &write_header(&session, &project), 4096).await?;
+        wsl::query(&distro, &format!("chmod 644 {quoted}"), 4096).await?;
+        assert!(
+            pi.pi_file(&environment, path, &session, &mut cancel)
+                .await
+                .is_err()
+        );
+        wsl::query(&distro, &format!("chmod 600 {quoted}"), 4096).await?;
+        wsl::query(
+            &distro,
+            &format!("{home}printf '%s' '{{}}' > \"$HOME/.pi/agent/auth.json\""),
+            4096,
+        )
+        .await?;
+        assert!(wsl::query(&distro, &pi.guard(), 4096).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an installed WSL distribution, does not call a model"]
     async fn wsl_private_workspace_and_account_refresh() -> Result<()> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -434,20 +902,18 @@ mod tests {
         let probe = format!(
             "{}{}",
             home,
-            probe_script("", &launcher, "room", None, "", true)
+            probe_script("", &launcher, "room", BotCli::Codex, None, "", true)
         );
         let create = format!(
             "create=yes\ncheck_resume=yes\nnew_id={}\n{probe}",
             uuid::Uuid::new_v4()
         );
-        let (cwd, identity) = parse_probe(&wsl::query(&distro, &create, 4096).await?)?;
-        assert_eq!(cwd, format!("{}/.capterm-coordinator/room", scratch.linux));
-        let binding = GuestBinding {
-            cwd,
-            identity,
-            probe,
-            tag: "fixture-tag".into(),
-        };
+        let bytes = wsl::query(&distro, &create, 4096).await?;
+        let binding = GuestBinding::from_probe(&bytes, probe, BotCli::Codex)?;
+        assert_eq!(
+            binding.cwd,
+            format!("{}/.capterm-coordinator/room", scratch.linux)
+        );
         let check = format!("{}{}printf 'launched'", home, binding.guard());
         assert_eq!(wsl::query(&distro, &check, 4096).await?, b"launched");
 

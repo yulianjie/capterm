@@ -1,7 +1,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use super::*;
-use crate::ssh::{Connection, TaskExit};
+use crate::ssh::{Connection, TaskExit, TaskInput};
 
 pub(super) enum ConfigPath {
     Native(PathBuf),
@@ -175,7 +175,7 @@ pub(super) async fn run_wsl_plan(
     run_wsl_plan_stream(
         guest,
         command,
-        input,
+        TaskInput::fixed(input),
         working_dir,
         cancel,
         deadline,
@@ -189,7 +189,7 @@ pub(super) async fn run_wsl_plan(
 pub(super) async fn run_wsl_plan_stream(
     guest: &wsl::Scratch,
     command: &Command,
-    input: &[u8],
+    input: TaskInput<'_>,
     working_dir: &str,
     cancel: &mut oneshot::Receiver<()>,
     deadline: Duration,
@@ -219,7 +219,7 @@ pub(super) async fn run_wsl_plan_stream(
             shell_quote(cwd)
         )
     };
-    let mut lines = vec![directory];
+    let mut lines = vec!["umask 077".to_owned(), directory];
     for (key, value) in spec.get_envs() {
         let key = key.to_str().context("无效的配置键")?;
         ensure!(
@@ -242,21 +242,24 @@ pub(super) async fn run_wsl_plan_stream(
     let script = guest.host.join("launch.sh");
     fs::write(&script, lines.join("\n")).await?;
     let launch = format!("exec /bin/sh {}", shell_quote(&guest.guest_path(&script)?));
+    let budget = stdout_budget(input.initial.len());
+    let claude_control = input.after_output.is_some();
     let result = wsl::capture_stream(
         &guest.distro,
         &launch,
         input,
         cancel,
         deadline,
-        stdout_budget(input.len()),
+        budget,
         on_stdout,
     )
     .await
     .map(|(exit, stdout, stderr)| (exit, ProcessOutput { stdout, stderr }));
-    guest_process_output(
+    guest_inference_output(
         result,
         &format!("WSL · {}", guest.distro),
         track_delivery,
         binding,
+        claude_control,
     )
 }
