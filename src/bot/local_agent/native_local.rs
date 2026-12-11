@@ -422,6 +422,27 @@ pub(super) fn account_identity(cli: BotCli, cwd: &Path) -> Result<String> {
                 ],
             )
         }
+        BotCli::OpenCode => {
+            let data = cwd
+                .join(config("XDG_DATA_HOME", ".local/share"))
+                .join("opencode");
+            (
+                &[
+                    "OPENCODE_",
+                    "OPENAI_",
+                    "ANTHROPIC_",
+                    "DEEPSEEK_",
+                    "AWS_",
+                    "GOOGLE_",
+                    "VERTEX_",
+                    "AZURE_",
+                    "GITHUB_",
+                    "OPENROUTER_",
+                ],
+                vec![data.join("auth.json")],
+            )
+        }
+        BotCli::Dsh => (&["DEEPSEEK_"], Vec::new()),
         _ => unreachable!(),
     };
     for path in files {
@@ -438,6 +459,115 @@ pub(super) fn account_identity(cli: BotCli, cwd: &Path) -> Result<String> {
     vars.sort_unstable();
     hash.update(serde_json::to_vec(&(home, vars))?);
     Ok(hex::encode(hash.finalize()))
+}
+
+pub(super) async fn dsh_sessions_directory(private: &Path, create: bool) -> Result<PathBuf> {
+    let root = private.join("dsh-sessions");
+    if create {
+        match fs::create_dir(&root).await {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error).context("创建 DeepSeek Harness 会话目录"),
+        }
+    }
+    ensure!(
+        fs::symlink_metadata(&root).await?.is_dir(),
+        "DeepSeek Harness 会话目录已被重定向"
+    );
+    let resolved = fs::canonicalize(&root).await?;
+    ensure!(resolved == root, "DeepSeek Harness 会话目录已被重定向");
+    Ok(root)
+}
+
+// DeepSeek Harness builds its project path from UTF-16 code units. The headless
+// runner checks the exact session ID and working directory in the opened log.
+pub(super) fn dsh_project_directory(cwd: &str) -> String {
+    use std::fmt::Write;
+    let mut readable = String::new();
+    let mut separator_run = false;
+    for unit in cwd.encode_utf16() {
+        match unit {
+            0x2f | 0x5c | 0x3a => {
+                if !separator_run {
+                    readable.push('-');
+                }
+                separator_run = true;
+            }
+            unit => {
+                separator_run = false;
+                if let Some(ascii) = u8::try_from(unit)
+                    .ok()
+                    .filter(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+                {
+                    readable.push(char::from(ascii));
+                } else {
+                    write!(&mut readable, "~{unit:04X}").expect("writing to String");
+                }
+            }
+        }
+    }
+    let slug = readable.trim_start_matches('-');
+    let slug = if slug.is_empty() { "root" } else { slug };
+    format!("--{}--", &slug[..slug.len().min(251)])
+}
+
+pub(super) async fn dsh_session_exists(root: &Path, cwd: &Path, id: &str) -> Result<bool> {
+    let cwd = cwd
+        .to_str()
+        .context("DeepSeek Harness 工作目录不是 UTF-8")?;
+    #[cfg(windows)]
+    let cwd = crate::config::display_path(cwd);
+    let project = root.join(dsh_project_directory(cwd.as_ref()));
+    let directory = project.join(id);
+    for path in [&project, &directory] {
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut artifacts = fs::read_dir(directory).await?;
+    while let Some(artifact) = artifacts.next_entry().await? {
+        let file = artifact.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        let file = file.strip_suffix(".zstd").unwrap_or(file);
+        let valid_name = file == "session.jsonl"
+            || file
+                .strip_prefix("session.v")
+                .and_then(|file| file.strip_suffix(".jsonl"))
+                .and_then(|generation| generation.parse::<u32>().ok())
+                .is_some_and(|generation| generation > 0);
+        if valid_name
+            && artifact.file_type().await?.is_file()
+            && artifact.metadata().await?.len() > 0
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dsh_log_must_belong_to_the_selected_working_directory() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let a = root.join("first");
+    let b = root.join("second");
+    let id = "session-00000000-0000-4000-8000-000000000001";
+    let log = root
+        .join(dsh_project_directory(&crate::config::display_path(
+            a.to_str().unwrap(),
+        )))
+        .join(id);
+    fs::create_dir_all(&log).await?;
+    fs::write(log.join("session.v4.jsonl.zstd"), b"log").await?;
+    assert!(dsh_session_exists(root, &a, id).await?);
+    assert!(!dsh_session_exists(root, &b, id).await?);
+    Ok(())
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {

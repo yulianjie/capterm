@@ -525,8 +525,15 @@ async fn pi_passes_the_confirmed_native_session_file_after_reopening_the_store()
 fn sequential_native_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
     for (profile, cli) in ["wsl:Test Linux", "saved-ssh-profile"]
         .into_iter()
-        .flat_map(|profile| [BotCli::Codex, BotCli::Claude, BotCli::Pi].map(|cli| (profile, cli)))
+        .flat_map(|profile| BotCli::BUILTINS.map(|cli| (profile, cli)))
     {
+        let session_id = match cli {
+            BotCli::OpenCode => "ses_scope_fixture".to_owned(),
+            BotCli::Dsh => format!("session-{SESSION}"),
+            _ => SESSION.to_owned(),
+        };
+        let opencode_created_at = (cli == BotCli::OpenCode).then_some(123);
+        let dsh_session_binding = (cli == BotCli::Dsh).then(|| "dsh-directory-binding".to_owned());
         let pi_session_file = (cli == BotCli::Pi).then(|| {
             PathBuf::from("/home/jack/.capterm-coordinator/room/pi-sessions/session.jsonl")
         });
@@ -558,12 +565,15 @@ fn sequential_native_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
                     binding: "usage".into(),
                     cli,
                     usage: None,
+                    requested_model: None,
                 },
                 Some(native_coordinator::NativeCoordinatorThread {
-                    id: SESSION.into(),
+                    id: session_id.clone(),
                     binding: "fixture binding".into(),
                     used_account_default: false,
                     pi_session_file: pi_session_file.clone(),
+                    opencode_created_at,
+                    dsh_session_binding: dsh_session_binding.clone(),
                 }),
             )
         })?;
@@ -572,8 +582,10 @@ fn sequential_native_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
         let start = persist_coordinator_turn(&mut reopened, &room, "two", "follow-up")?
             .context("follow-up should remain eligible after reopening")?;
         let thread = start.previous.context("saved thread")?;
-        assert_eq!(thread.id, SESSION);
+        assert_eq!(thread.id, session_id);
         assert_eq!(thread.pi_session_file, pi_session_file);
+        assert_eq!(thread.opencode_created_at, opencode_created_at);
+        assert_eq!(thread.dsh_session_binding, dsh_session_binding);
     }
     Ok(())
 }
@@ -770,12 +782,15 @@ fn codex_native_thread_is_not_promoted_by_a_late_reply_after_invalidation() -> R
                     binding: String::new(),
                     cli: BotCli::Codex,
                     usage: None,
+                    requested_model: None,
                 },
                 Some(native_coordinator::NativeCoordinatorThread {
                     id: SESSION.into(),
                     binding: "fake".into(),
                     used_account_default: false,
                     pi_session_file: None,
+                    opencode_created_at: None,
+                    dsh_session_binding: None,
                 }),
             )
         })?;

@@ -133,7 +133,21 @@ impl Workbench {
                     .is_none_or(|message| !message.everyone && message.assistants.is_empty())
             {
                 let snapshot = thread.last_coordinator_usage.as_ref();
-                ContextIndicator::Model(snapshot.and_then(|s| s.usage), snapshot.map(|s| s.cli))
+                let requested = model_value.trim();
+                let usage = snapshot
+                    .filter(|s| {
+                        !matches!(s.cli, BotCli::OpenCode | BotCli::Dsh)
+                            || (requested.is_empty()
+                                || s.requested_model.as_deref() == Some(requested))
+                                && thread
+                                    .turns
+                                    .iter()
+                                    .rev()
+                                    .find(|turn| turn.status.is_running())
+                                    .is_none_or(|turn| turn.model == s.requested_model)
+                    })
+                    .and_then(|s| s.usage);
+                ContextIndicator::Model(usage, snapshot.map(|s| s.cli))
             } else {
                 ContextIndicator::History(thread.worker_history_usage())
             }
@@ -952,15 +966,18 @@ impl ContextIndicator {
                         })
                         .flatten()
                 });
-                let occupied = if cli == Some(BotCli::Pi) && !sample.estimated {
-                    "上次请求用量"
-                } else if sample.estimated {
+                let request_usage = cli == Some(BotCli::OpenCode);
+                let occupied = if sample.estimated {
                     "估算已用"
+                } else if request_usage || cli == Some(BotCli::Pi) {
+                    "上次请求用量"
                 } else {
                     "已用"
                 };
                 let available = if sample.estimated {
                     "估算剩余"
+                } else if request_usage {
+                    "推算剩余"
                 } else {
                     "剩余"
                 };

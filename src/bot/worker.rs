@@ -210,7 +210,11 @@ fn resolve_explicit(cli: BotCli, path: &Path, directories: &[PathBuf]) -> Option
                     .file_stem()
                     .is_some_and(|stem| stem.eq_ignore_ascii_case(cli.executable())) =>
         {
-            resolve_npm(cli, path.parent()?, directories)
+            resolve_npm(cli, path.parent()?, directories).or_else(|| {
+                (cli == BotCli::Dsh)
+                    .then(|| resolve_desktop_dsh(path))
+                    .flatten()
+            })
         }
         _ => None,
     }
@@ -373,25 +377,27 @@ fn task_status(status: ExitStatus) -> TaskExit {
 }
 
 #[cfg(windows)]
-use windows::spawn_tree;
+pub(super) use windows::spawn_tree;
 
 #[cfg(unix)]
-fn spawn_tree(command: &mut Command) -> Result<(tokio::process::Child, UnixProcessGroup)> {
+pub(super) fn spawn_tree(
+    command: &mut Command,
+) -> Result<(tokio::process::Child, UnixProcessGroup)> {
     let child = command.process_group(0).spawn()?;
     let pid = child.id().context("本机 CLI 进程缺少 ID")?;
     Ok((child, UnixProcessGroup(i32::try_from(pid)?)))
 }
 
 #[cfg(unix)]
-struct UnixProcessGroup(i32);
+pub(super) struct UnixProcessGroup(i32);
 
 #[cfg(unix)]
 impl UnixProcessGroup {
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         self.0 = 0;
     }
 
-    fn stop(&mut self) -> bool {
+    pub(super) fn stop(&mut self) -> bool {
         if self.0 == 0 {
             return true;
         }
@@ -416,6 +422,7 @@ impl Drop for UnixProcessGroup {
 pub(super) struct Launch {
     program: PathBuf,
     entry: Option<PathBuf>,
+    dsh_desktop: bool,
 }
 
 impl Launch {
@@ -435,15 +442,27 @@ impl Launch {
         Self {
             program,
             entry: None,
+            dsh_desktop: false,
         }
     }
 
     pub(super) fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         if let Some(entry) = &self.entry {
-            command.arg(entry);
+            if self.dsh_desktop {
+                command
+                    .env("ELECTRON_RUN_AS_NODE", "1")
+                    .arg("--expose-internals")
+                    .arg(entry.join("dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"));
+            } else {
+                command.arg(entry);
+            }
         }
         command
+    }
+
+    pub(super) fn files(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.program.as_path()).chain(self.entry.as_deref())
     }
 }
 
@@ -479,6 +498,17 @@ pub(crate) fn interactive_local_command(
     directory: &Path,
 ) -> Result<Vec<String>> {
     let launch = find_executable(cli, executable, directory, &candidate_dirs())?;
+    #[cfg(windows)]
+    if launch.dsh_desktop {
+        let launcher = launch
+            .program
+            .parent()
+            .context("找不到 DeepSeek Harness 安装目录")?
+            .join("resources/runtime/cli/bin/dsh.cmd");
+        let path = launcher.to_str().context("CLI 路径不是 UTF-8")?;
+        super::validate_line(path, "CLI 路径", 4096)?;
+        return Ok(vec![path.to_owned()]);
+    }
     let command = launch.command();
     let command = command.as_std();
     std::iter::once(command.get_program())
@@ -514,6 +544,15 @@ pub(super) fn resolve_launch(cli: BotCli, directories: &[PathBuf]) -> Option<Lau
         if let Some(launch) = resolve_npm(cli, directory, directories) {
             return Some(launch);
         }
+        if cli == BotCli::Dsh
+            && let Some(launch) = resolve_desktop_dsh(&directory.join("dsh.cmd"))
+        {
+            return Some(launch);
+        }
+    }
+    if cli == BotCli::Dsh {
+        let directory = dirs::data_local_dir()?.join("Programs/DeepSeek Harness");
+        return resolve_desktop_dsh(&directory.join("resources/runtime/cli/bin/dsh.cmd"));
     }
     None
 }
@@ -595,6 +634,22 @@ fn resolve_npm(cli: BotCli, directory: &Path, directories: &[PathBuf]) -> Option
     Some(Launch {
         program,
         entry: Some(entry),
+        dsh_desktop: false,
+    })
+}
+
+#[cfg(windows)]
+fn resolve_desktop_dsh(path: &Path) -> Option<Launch> {
+    if !path.is_file() || !path.ends_with("resources/runtime/cli/bin/dsh.cmd") {
+        return None;
+    }
+    let install = path.ancestors().nth(5)?;
+    let program = install.join("DeepSeek Harness.exe");
+    let archive = install.join("resources/app.asar");
+    (program.is_file() && archive.is_file()).then_some(Launch {
+        program,
+        entry: Some(archive),
+        dsh_desktop: true,
     })
 }
 

@@ -622,7 +622,7 @@ fn claude_message_usage(message: &Value) -> Option<(String, u64)> {
 fn opencode_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>) {
     parse_session_id(BotCli::OpenCode, output, &event["sessionID"]);
     match event["type"].as_str() {
-        Some("step_start") => *output.context_usage = None,
+        Some("step_start" | "compaction" | "session.compacted") => *output.context_usage = None,
         Some("text") => {
             if let Some(text) = event["part"]["text"].as_str() {
                 reply(output, completion, text);

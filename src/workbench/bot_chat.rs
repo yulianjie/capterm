@@ -576,6 +576,9 @@ impl Workbench {
                         .iter_mut()
                         .find(|r| r.id == key.room)
                 {
+                    if !failure_review && let Ok((engine, _)) = &result {
+                        engine.remember_history_location(room, &key.turn);
+                    }
                     room.last_coordinator_usage = result
                         .as_ref()
                         .ok()
@@ -1989,8 +1992,16 @@ impl Workbench {
                     detail.clone(),
                     reply.clone(),
                     usage.clone(),
-                    engine.native_thread,
-                )
+                    engine.native_thread.clone(),
+                )?;
+                if let Some(room) = store
+                    .conversations
+                    .iter_mut()
+                    .find(|room| room.id == key.room)
+                {
+                    engine.remember_history_location(room, &key.turn);
+                }
+                Ok(())
             },
             cx,
         );
@@ -2007,6 +2018,7 @@ impl Workbench {
                     .iter_mut()
                     .find(|room| room.id == key.room)
                 {
+                    engine.remember_history_location(room, &key.turn);
                     room.last_coordinator_usage = Some(usage);
                 }
                 self.finish_main_turn(key, status, detail, reply, cx);

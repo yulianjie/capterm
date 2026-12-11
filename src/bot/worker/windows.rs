@@ -19,9 +19,9 @@ use windows::Win32::{
     },
 };
 
-pub(super) struct ProcessJob(OwnedHandle);
+pub(in crate::bot) struct ProcessJob(OwnedHandle);
 
-pub(super) fn spawn_tree(command: &mut Command) -> Result<(Child, ProcessJob)> {
+pub(in crate::bot) fn spawn_tree(command: &mut Command) -> Result<(Child, ProcessJob)> {
     // Start the process suspended so even a fast launcher cannot create children before assignment.
     let job = ProcessJob(unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) });
     job.kill_on_close(true)?;
@@ -57,11 +57,11 @@ impl ProcessJob {
         Ok(())
     }
 
-    pub(super) fn finish(self) {
+    pub(in crate::bot) fn finish(self) {
         let _ = self.kill_on_close(false);
     }
 
-    pub(super) fn stop(&mut self) -> bool {
+    pub(in crate::bot) fn stop(&mut self) -> bool {
         unsafe { TerminateJobObject(self.handle(), 1) }.is_ok()
     }
 }

@@ -268,8 +268,112 @@ fn validate_model(value: &str) -> Result<()> {
 }
 
 impl BotConversation {
+    pub(super) fn coordinator_location_changed(&mut self) {
+        self.last_coordinator_usage = None;
+        self.coordinator_history_scope = Some(super::CoordinatorHistoryScope {
+            target: None,
+            boundary: Some(self.boundary_at(self.turns.len())),
+            recorded_turn: self.turns.last().map(|turn| turn.id.clone()),
+        });
+    }
+
+    pub(crate) fn remember_coordinator_location(
+        &mut self,
+        turn: &str,
+        target: Option<String>,
+        boundary: Option<super::CoordinatorHistoryBoundary>,
+    ) {
+        if self.turns.last().is_none_or(|last| last.id != turn) {
+            return;
+        }
+        let boundary = if target.is_some() {
+            boundary
+        } else {
+            Some(super::CoordinatorHistoryBoundary::Following(
+                turn.to_owned(),
+            ))
+        };
+        self.coordinator_history_scope = Some(super::CoordinatorHistoryScope {
+            target,
+            boundary,
+            recorded_turn: Some(turn.to_owned()),
+        });
+    }
+
+    pub(super) fn same_history_location(&self, target: Option<&str>) -> bool {
+        target.is_some()
+            && self
+                .coordinator_history_scope
+                .as_ref()
+                .is_none_or(|scope| scope.target.as_deref() == target)
+    }
+
+    pub(super) fn history_boundary(
+        &self,
+        target: Option<&str>,
+        current: &str,
+        verified_legacy_binding: bool,
+    ) -> Option<super::CoordinatorHistoryBoundary> {
+        use super::CoordinatorHistoryBoundary::Following;
+        let index = self.turn_index(current).unwrap_or(self.turns.len());
+        let previous = self.turns[..index].last().map(|turn| turn.id.as_str());
+        if let Some(target) = target {
+            match &self.coordinator_history_scope {
+                None if verified_legacy_binding => return None,
+                Some(scope)
+                    if (scope.target.is_none() || scope.target.as_deref() == Some(target))
+                        && (scope.recorded_turn.as_deref() == previous
+                            || scope.recorded_turn.as_deref() == Some(current)) =>
+                {
+                    if !matches!(&scope.boundary, Some(Following(id)) if self.turn_index(id).is_none())
+                    {
+                        return scope.boundary.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(self.boundary_at(index))
+    }
+
+    fn turn_index(&self, id: &str) -> Option<usize> {
+        self.turns.iter().position(|turn| turn.id == id)
+    }
+
+    fn boundary_at(&self, index: usize) -> super::CoordinatorHistoryBoundary {
+        use super::CoordinatorHistoryBoundary::{Beginning, Following};
+        self.turns[..index]
+            .last()
+            .map_or(Beginning, |turn| Following(turn.id.clone()))
+    }
+
+    pub(super) fn coordinator_history_start(
+        &self,
+        boundary: &super::CoordinatorHistoryBoundary,
+        current: &str,
+    ) -> usize {
+        use super::CoordinatorHistoryBoundary::{Beginning, Following};
+        match boundary {
+            Beginning => 0,
+            Following(id) => self.turn_index(id).map_or_else(
+                || self.turn_index(current).unwrap_or(self.turns.len()),
+                |index| index + 1,
+            ),
+        }
+    }
+
     /// Budget is measured after the JSONL history is embedded in the JSON request.
+    #[cfg(test)]
     pub(crate) fn coordinator_context(&self, current: Option<&str>, budget: usize) -> String {
+        self.coordinator_context_after(current, budget, None)
+    }
+
+    pub(super) fn coordinator_context_after(
+        &self,
+        current: Option<&str>,
+        budget: usize,
+        history_start: Option<usize>,
+    ) -> String {
         use std::collections::HashMap;
 
         if budget == 0 {
@@ -277,14 +381,14 @@ impl BotConversation {
         }
         // Reserve at most half for the board. Its JSONL text can double in size
         // when escaped into the request. Let the snapshot count its omitted rows.
-        let mut context = self.coordinator_board(current, budget / 4);
+        let mut context = self.coordinator_board(current, budget / 4, history_start);
         let mut remaining = budget.saturating_sub(context.lines().map(history_line_cost).sum());
         let mut by_turn = HashMap::<&str, Vec<&BotRun>>::new();
         let mut unassigned = Vec::new();
         for run in self.runs.iter().rev() {
             if let Some(id) = run.turn_id.as_deref() {
                 by_turn.entry(id).or_default().push(run);
-            } else {
+            } else if history_start.is_none() {
                 unassigned.push(run);
             }
         }
@@ -293,6 +397,7 @@ impl BotConversation {
         let end = current
             .and_then(|id| self.turns.iter().rposition(|turn| turn.id == id))
             .map_or(self.turns.len(), |i| i + 1);
+        let start = history_start.unwrap_or(0).min(end);
         let mut records = Vec::new();
         // Scale individual excerpts too, so a large window can carry a long recent reply.
         let excerpt_limit = |base: usize| {
@@ -302,7 +407,7 @@ impl BotConversation {
                 base
             }
         };
-        'history: for turn in self.turns[..end].iter().rev() {
+        'history: for turn in self.turns[start..end].iter().rev() {
             let is_current = Some(turn.id.as_str()) == current;
             for run in by_turn.get(turn.id.as_str()).into_iter().flatten() {
                 let retry = run
@@ -411,6 +516,68 @@ fn fit_history_record(budget: usize, render: impl Fn(usize) -> String) -> Option
 mod tests {
     use super::*;
     use crate::bot::BotCli;
+
+    #[test]
+    fn coordinator_target_changes_exclude_prior_conversations_and_task_records() -> Result<()> {
+        let turn = |id, prompt| serde_json::json!({"id": id, "prompt": prompt, "status": "succeeded", "started_at": 1});
+        let mut room: BotConversation = serde_json::from_value(serde_json::json!({
+            "id": "room", "title": "Fixture",
+            "turns": [turn("one", "first-host-question")],
+            "runs": [
+                {"id": "run", "turn_id": "one", "bot_id": "worker", "bot_name": "Worker",
+                 "prompt": "first-host-work", "output": "first-host-output", "status": "succeeded", "started_at": 1},
+                {"id": "standalone", "bot_id": "worker", "bot_name": "Worker",
+                 "prompt": "unscoped-work", "output": "unscoped-output", "status": "succeeded", "started_at": 1}
+            ],
+            "tasks": [{
+                "id": "task", "run_id": "run", "seq": 1, "turn_id": "one", "bot_id": "worker",
+                "bot_name": "Worker", "request": "first-host-board", "caller": {"kind": "coordinator"},
+                "status": "succeeded", "created_at": 1
+            }]
+        }))?;
+        let context = |room: &BotConversation, id, target, verified_legacy_binding| {
+            let boundary = room.history_boundary(target, id, verified_legacy_binding);
+            let start = boundary
+                .as_ref()
+                .map(|boundary| room.coordinator_history_start(boundary, id));
+            (
+                boundary,
+                room.coordinator_context_after(Some(id), FALLBACK_HISTORY_BYTES, start),
+            )
+        };
+        // An old record can be reused if its native binding identifies this target.
+        let (_, unbound) = context(&room, "two", Some("first host"), false);
+        assert!(!unbound.contains("first-host-"));
+        let (boundary, verified) = context(&room, "one", Some("first host"), true);
+        assert!(verified.contains("first-host-board") && verified.contains("first-host-output"));
+        room.remember_coordinator_location("one", Some("first host".into()), boundary);
+        room.turns
+            .push(serde_json::from_value(turn("two", "second-host-question"))?);
+        let (boundary, first_on_second) = context(&room, "two", Some("second host"), false);
+        assert!(first_on_second.contains("second-host-question"));
+        assert!(!first_on_second.contains("first-host-") && !first_on_second.contains("unscoped-"));
+        room.remember_coordinator_location("two", Some("second host".into()), boundary);
+
+        let mut room: BotConversation = serde_json::from_value(serde_json::to_value(&room)?)?;
+        room.turns.push(serde_json::from_value(turn(
+            "three",
+            "second-host-follow-up",
+        ))?);
+        let (_, same_target) = context(&room, "three", Some("second host"), false);
+        assert!(same_target.contains("second-host-question"));
+        assert!(!same_target.contains("first-host-"));
+        // A failed or interrupted turn has no recorded target.
+        room.turns
+            .push(serde_json::from_value(turn("four", "verify-target-again"))?);
+        let (_, unverified_previous) = context(&room, "four", Some("second host"), false);
+        assert!(!unverified_previous.contains("second-host-"));
+        room.turns.remove(0);
+        let (_, missing_marker) = context(&room, "three", Some("second host"), false);
+        assert!(!missing_marker.contains("second-host-question"));
+        let (_, unknown_target) = context(&room, "three", None, false);
+        assert!(!unknown_target.contains("second-host-question"));
+        Ok(())
+    }
 
     #[test]
     fn an_older_round_keeps_its_context_after_later_messages_arrive() -> Result<()> {

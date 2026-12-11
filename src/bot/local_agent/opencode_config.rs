@@ -13,23 +13,42 @@ const WINDOW_FILE: &str = "opencode-window.json";
 // resolved model with its native session, including when OpenCode picks a default.
 const V2_OBSERVER: &str = r#"
 import { writeFileSync } from 'node:fs';
-function record(sessionID, window) {
+function record(sample) {
   try {
     writeFileSync(process.env.CAPTERM_OPENCODE_WINDOW,
-      JSON.stringify({type: 'capterm.model_window', sessionID, window}));
+      JSON.stringify({type: 'capterm.model_window', ...sample}));
   } catch { /* Optional telemetry. */ }
 }
 export default {
   id: 'capterm-context',
   async setup(ctx) {
+    const expected = process.env.CAPTERM_OPENCODE_RESUME_ID;
+    const created = Number(process.env.CAPTERM_OPENCODE_RESUME_CREATED);
+    let verified = false;
+    async function verify(sessionID) {
+      if (!expected || verified) return;
+      const session = await ctx.session.get({sessionID});
+      if (sessionID !== expected || Number(session.time.created) !== created) {
+        throw new Error('CapTerm refused to send the prompt to a different OpenCode session');
+      }
+      verified = true;
+    }
     await ctx.session.hook('context', async ({sessionID, agent, model}) => {
       if (agent !== 'capterm-coordinator') return;
+      await verify(sessionID);
+      const sample = {sessionID, providerID: model.providerID, modelID: model.id, verified};
+      record(sample);
       try {
         const result = await ctx.model.list();
         const info = result.data.find(m => m.providerID === model.providerID && m.id === model.id);
-        record(sessionID, info?.limit?.context);
-      } catch { record(sessionID); }
+        record({...sample, window: info?.limit?.context});
+      } catch { /* The matching request's window remains unknown. */ }
     });
+    await ctx.session.hook('compaction', async ({sessionID}) => {
+      await verify(sessionID);
+      record({sessionID, verified});
+    });
+    await ctx.session.hook('title', ({sessionID}) => verify(sessionID));
   }
 };
 "#;
@@ -62,9 +81,11 @@ pub(super) async fn apply(
     prompt: &str,
     model: Option<&str>,
     observe_context: bool,
-) -> Result<Option<u64>> {
+    local_database: Option<&Path>,
+    resume: Option<(&str, i64)>,
+) -> Result<ModelSelection> {
     let mut configuration = isolated_config(version);
-    let window =
+    let selection =
         copy_provider_defaults(version, command, &mut configuration, environment, model).await?;
     let config_dir = workspace.join("opencode-config");
     fs::create_dir_all(&config_dir).await?;
@@ -86,6 +107,13 @@ pub(super) async fn apply(
                 .unwrap()
                 .push(json!({"action":"plugin.use","resource":target,"effect":"allow"}));
             command.env("CAPTERM_OPENCODE_WINDOW", workspace.join(WINDOW_FILE));
+            if let Some((id, created)) = resume {
+                command
+                    .env("CAPTERM_OPENCODE_RESUME_ID", id)
+                    .env("CAPTERM_OPENCODE_RESUME_CREATED", created.to_string());
+            }
+        } else {
+            ensure!(resume.is_none(), "OpenCode 续聊校验插件路径无效");
         }
     }
     let config = config_dir.join("opencode.json");
@@ -99,8 +127,13 @@ pub(super) async fn apply(
         "OPENCODE_CLI_CONFIG",
         "OPENCODE_CLI_CONFIG_CONTENT",
         "OPENCODE_PERMISSION",
+        "OPENCODE_CONFIG_PROJECT_DISABLE",
+        "CAPTERM_OPENCODE_RESUME_ID",
+        "CAPTERM_OPENCODE_RESUME_CREATED",
     ] {
-        command.env_remove(variable);
+        if resume.is_none() || !variable.starts_with("CAPTERM_OPENCODE_RESUME_") {
+            command.env_remove(variable);
+        }
     }
     command
         .env("OPENCODE_CONFIG", &config)
@@ -118,7 +151,10 @@ pub(super) async fn apply(
         Version::V1 => {
             // V1 keeps provider credentials in auth.json, apart from the session database.
             command
-                .env("OPENCODE_DB", ":memory:")
+                .env(
+                    "OPENCODE_DB",
+                    local_database.unwrap_or_else(|| Path::new(":memory:")),
+                )
                 .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
         }
         Version::V2 => {
@@ -129,8 +165,18 @@ pub(super) async fn apply(
     command
         .args(["--agent", AGENT, "--file"])
         .arg(attachment)
-        .args(["--", "Respond to the request in the attached prompt."]);
-    Ok(window)
+        .args([
+            "--",
+            "Follow the attached prompt and return only the JSON object it specifies. \
+             Apply any user-requested formatting to the content of the appropriate JSON field.",
+        ]);
+    Ok(selection)
+}
+
+#[derive(Default)]
+pub(super) struct ModelSelection {
+    pub(super) route: Option<String>,
+    pub(super) window: Option<u64>,
 }
 
 fn isolated_config(version: Version) -> Value {
@@ -164,7 +210,7 @@ async fn copy_provider_defaults(
     isolated: &mut Value,
     environment: &ConfigEnvironment<'_>,
     selected_model: Option<&str>,
-) -> Result<Option<u64>> {
+) -> Result<ModelSelection> {
     let config_home = match environment.var("XDG_CONFIG_HOME").await? {
         Some(home) => environment.access(home)?,
         None => environment.home().await?.join(".config"),
@@ -200,7 +246,7 @@ async fn copy_provider_defaults(
         .map(|value| Value::String(value.to_owned()))
         .or_else(|| defaults.remove("model"));
     let Some(model) = model else {
-        return Ok(None);
+        return Ok(ModelSelection::default());
     };
     let model_name = model.as_str().context("本机 OpenCode 默认模型无效")?;
     let model_from_env = if let Some(name) = model_name
@@ -221,8 +267,27 @@ async fn copy_provider_defaults(
     let provider = model_name.split_once('/').map(|(provider, _)| provider);
     copy_model_provider(version, command, isolated, &defaults, provider)?;
     let window = configured_window(isolated, model_name, version);
+    let route = model_name.split('#').next().map(str::to_owned);
     isolated["model"] = model;
-    Ok(window)
+    Ok(ModelSelection { route, window })
+}
+
+pub(super) async fn configuration_identity(
+    version: Version,
+    environment: &ConfigEnvironment<'_>,
+    model: Option<&str>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut command = Command::new("opencode");
+    let mut isolated = isolated_config(version);
+    let selection =
+        copy_provider_defaults(version, &mut command, &mut isolated, environment, model).await?;
+    let credentials: Vec<_> = command.as_std().get_envs().collect();
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        isolated,
+        selection.route,
+        credentials,
+    ))?)))
 }
 
 fn configured_window(config: &Value, route: &str, version: Version) -> Option<u64> {
@@ -237,11 +302,11 @@ fn configured_window(config: &Value, route: &str, version: Version) -> Option<u6
         .filter(|&n| n > 0)
 }
 
-pub(super) async fn observed_window(
+pub(super) async fn window_event(
     workspace: &Path,
     remote_stderr: Option<&[u8]>,
     session: &str,
-) -> Option<u64> {
+) -> Option<Value> {
     if let Some(bytes) = remote_stderr {
         return reported_window(bytes, session);
     }
@@ -250,12 +315,11 @@ pub(super) async fn observed_window(
     reported_window(&bytes, session)
 }
 
-fn reported_window(bytes: &[u8], session: &str) -> Option<u64> {
-    let event = bytes
+fn reported_window(bytes: &[u8], session: &str) -> Option<Value> {
+    bytes
         .rsplit(|&b| b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|e| e["type"] == "capterm.model_window" && e["sessionID"] == session)?;
-    event["window"].as_u64().filter(|&n| n > 0)
+        .find(|e| e["type"] == "capterm.model_window" && e["sessionID"] == session)
 }
 
 fn copy_model_provider(
@@ -420,7 +484,10 @@ mod tests {
 {"type":"capterm.model_window","sessionID":"ses_current","window":131072}
 {"type":"capterm.model_window","sessionID":"ses_other","window":200000}
 "#;
-        assert_eq!(reported_window(records, "ses_current"), Some(131072));
+        assert_eq!(
+            reported_window(records, "ses_current").unwrap()["window"],
+            131072
+        );
         assert_eq!(reported_window(records, "ses_missing"), None);
     }
 

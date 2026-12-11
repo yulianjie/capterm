@@ -313,6 +313,17 @@ impl ModelContextUsage {
             estimated: false,
         }
     }
+
+    pub(crate) fn latest_request(used: Option<u64>, window: Option<u64>) -> Self {
+        Self {
+            used,
+            window,
+            remaining: window
+                .zip(used)
+                .map(|(window, used)| window.saturating_sub(used)),
+            estimated: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -321,6 +332,22 @@ pub(crate) struct CoordinatorUsage {
     pub(crate) binding: String,
     pub(crate) cli: BotCli,
     pub(crate) usage: Option<ModelContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CoordinatorHistoryScope {
+    target: Option<String>,
+    boundary: Option<CoordinatorHistoryBoundary>,
+    recorded_turn: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CoordinatorHistoryBoundary {
+    Beginning,
+    Following(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +463,8 @@ pub(crate) struct BotConversation {
     native_coordinator: Option<native_coordinator::NativeCoordinator>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_coordinator_usage: Option<CoordinatorUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinator_history_scope: Option<CoordinatorHistoryScope>,
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
     #[serde(default)]
@@ -474,6 +503,8 @@ struct StoredBotConversation {
     native_coordinator: Option<native_coordinator::NativeCoordinator>,
     #[serde(default)]
     last_coordinator_usage: Option<CoordinatorUsage>,
+    #[serde(default)]
+    coordinator_history_scope: Option<CoordinatorHistoryScope>,
     #[serde(default = "default_project_id")]
     project_id: String,
     #[serde(default)]
@@ -513,6 +544,7 @@ impl From<StoredBotConversation> for BotConversation {
             project_id: stored.project_id,
             native_coordinator: stored.native_coordinator,
             last_coordinator_usage: stored.last_coordinator_usage,
+            coordinator_history_scope: stored.coordinator_history_scope,
             coordinator: stored.coordinator,
             instructions: stored.instructions,
             working_dir: stored.working_dir,
@@ -996,6 +1028,7 @@ impl BotStore {
             let thread = &mut self.conversations[index];
             if thread.coordinator.distribution != choice.distribution {
                 thread.working_dir.clear();
+                thread.coordinator_location_changed();
             }
             thread.coordinator = choice.clone();
             // Room-specific permission changes must not elevate new conversations.
@@ -1502,6 +1535,9 @@ impl BotStore {
             project.working_dir.clone()
         };
         let room = &mut self.conversations[index];
+        if room.working_dir != working_dir {
+            room.coordinator_location_changed();
+        }
         room.working_dir = working_dir;
         room.instructions = instructions;
         Ok(())
@@ -1539,6 +1575,7 @@ impl BotStore {
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
             last_coordinator_usage: None,
+            coordinator_history_scope: None,
             native_coordinator: None,
             project_id: project_id.to_owned(),
             coordinator,

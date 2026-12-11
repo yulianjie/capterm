@@ -4,6 +4,29 @@ use sha2::{Digest, Sha256};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
+pub(super) async fn history_location(
+    environment: &ConfigEnvironment<'_>,
+    working_dir: &str,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Vec<u8>> {
+    let directory = shell_quote(working_dir);
+    let script = format!(
+        r#"
+case "$HOME" in /*) ;; *) exit 1;; esac
+home=$(CDPATH= cd -- "$HOME" && pwd -P) || exit 1
+uid=$(id -u) || exit 1
+machine=$(head -c 128 /etc/machine-id 2>/dev/null || :)
+directory={directory}
+if test -n "$directory"; then
+    CDPATH= cd -- "$directory" || exit 1
+    cwd=$(pwd -P) || exit 1
+    inode=$(stat -Lc '%d:%i' "$cwd" 2>/dev/null || stat -Lf '%d:%i' "$cwd") || exit 1
+fi
+printf '%s\000' "$home" "$uid" "$machine" "${{cwd:-}}" "${{inode:-}}""#
+    );
+    query(environment, &script, cancel).await
+}
+
 const DIGEST: &str = r#"digest() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi
 }"#;
@@ -65,7 +88,7 @@ private_dir() {
     test -d "$1" && ! test -L "$1" && test "$(ownership "$1")" = "$uid:700"
 }
 marker_id= session_dir= session_inode=
-if test -z "$directory" || test "$kind" = pi; then
+if test -z "$directory" || test "$kind" = pi || test "$kind" = dsh || test "$kind" = opencode; then
     root="${home%/}/.capterm-coordinator"
     room="$root/$room_key"
     private_dir "$root" && private_dir "$room" || exit 1
@@ -79,8 +102,8 @@ if test -z "$directory" || test "$kind" = pi; then
     test "${#marker_id}" -eq 36 || exit 1
     case "$marker_id" in *[!0-9a-f-]*) exit 1;; esac
     if test -z "$directory"; then directory="$room"; fi
-    if test "$kind" = pi; then
-        session_dir="$room/pi-sessions"
+    if test "$kind" = pi || test "$kind" = dsh; then
+        session_dir="$room/$kind-sessions"
         private_dir "$session_dir" || exit 1
         session_inode=$(inode "$session_dir") || exit 1
     fi
@@ -100,13 +123,19 @@ if test "$check_resume" = yes && test "$kind" = codex; then
                 --output-schema --image --model --dangerously-bypass-approvals-and-sandbox; do
         case "$help" in *"$flag"*) ;; *) exit 1;; esac
     done
-elif test "$check_resume" = yes; then
+elif test "$check_resume" = yes && test "$kind" != dsh; then
     case "$kind" in
         claude) flags='--resume --session-id --input-format' ;;
         pi) flags='--session --session-dir --extension' ;;
+        opencode) flags='--session --format --file --agent'
+            test "$opencode_version" != 2 || flags="$flags --standalone" ;;
         *) exit 1 ;;
     esac
-    help=$("$exe" --help </dev/null 2>/dev/null) || exit 1
+    if test "$kind" = opencode; then
+        help=$("$exe" run --help </dev/null 2>&1) || exit 1
+    else
+        help=$("$exe" --help </dev/null 2>/dev/null) || exit 1
+    fi
     for flag in $flags; do
         printf '%s\n' "$help" | grep -Eq "(^|[[:space:],])$flag([[:space:]=,]|$)" || exit 1
     done
@@ -152,6 +181,8 @@ fi
 
 const OTHER_IDENTITY: &str = r#"
 fingerprint_other() {
+    custom_names=
+    auth= account=
     case "$kind" in
     claude)
         config_dir=${CLAUDE_CONFIG_DIR:-"$home/.claude"}
@@ -215,6 +246,78 @@ fingerprint_other() {
             stamp_file "${GOOGLE_APPLICATION_CREDENTIALS:-"$home/.config/gcloud/application_default_credentials.json"}"
         }
         ;;
+    opencode)
+        # Keep provider settings and account identifiers on the target.
+        command -v python3 >/dev/null || return 1
+        config_dir="${XDG_CONFIG_HOME:-"$home/.config"}/opencode"
+        data_dir="${XDG_DATA_HOME:-"$home/.local/share"}/opencode"
+        config_override=${OPENCODE_CONFIG_DIR:-"$config_dir"}
+        case "$config_dir:$data_dir:$config_override:${OPENCODE_CONFIG:-/}" in
+            /*:/*:/*:/*) ;; *) return 1;;
+        esac
+        files() {
+            stamp_file "$data_dir/auth.json" &&
+            stamp_file "${AWS_CONFIG_FILE:-"$home/.aws/config"}" &&
+            stamp_file "${AWS_SHARED_CREDENTIALS_FILE:-"$home/.aws/credentials"}" &&
+            stamp_file "${GOOGLE_APPLICATION_CREDENTIALS:-"$home/.config/gcloud/application_default_credentials.json"}" || return 1
+            for file in "$config_dir/opencode.json" "$config_dir/opencode.jsonc" \
+                "$config_override/opencode.json" "$config_override/opencode.jsonc" \
+                "${OPENCODE_CONFIG:-}"; do
+                stamp_file "$file" || return 1
+            done
+        }
+        for source in "$config_dir/opencode.json" "$config_dir/opencode.jsonc" \
+            "$config_override/opencode.json" "$config_override/opencode.jsonc" \
+            "${OPENCODE_CONFIG:-}"; do
+            if test -f "$source"; then
+                names=$(LC_ALL=C grep -oE '\{env:[a-zA-Z_][a-zA-Z0-9_]*\}' "$source" | sed -e 's/^{env://' -e 's/}$//')
+                custom_names="$custom_names $names"
+                # File interpolation can source credentials outside these known paths.
+                if grep -Fq '{file:' "$source"; then return 1; fi
+            fi
+        done
+        if test -n "${OPENCODE_CONFIG_CONTENT:-}"; then
+            case "$OPENCODE_CONFIG_CONTENT" in *'{file:'*) return 1;; esac
+            names=$(printf '%s\n' "$OPENCODE_CONFIG_CONTENT" |
+                LC_ALL=C grep -oE '\{env:[a-zA-Z_][a-zA-Z0-9_]*\}' | sed -e 's/^{env://' -e 's/}$//')
+            custom_names="$custom_names $names"
+        fi
+        case "$opencode_version:$version" in
+            1:1.*|1:v1.*|1:'opencode v1.'*) session_dir="$room/opencode.db" ;;
+            2:2.*|2:v2.*|2:'opencode v2.'*)
+                paths=$("$exe" debug paths </dev/null 2>/dev/null) || return 1
+                session_dir=$(printf '%s\n' "$paths" | sed -n 's/^[[:space:]]*db[[:space:]][[:space:]]*//p') || return 1
+                case "$session_dir" in /*) ;; *) return 1;; esac
+                ;;
+            *) return 1;;
+        esac
+        for sidecar in "$session_dir-wal" "$session_dir-shm" "$session_dir-journal"; do
+            if test -e "$sidecar" || test -L "$sidecar"; then
+                owned_file "$sidecar" || return 1
+            fi
+        done
+        if test -e "$session_dir" || test -L "$session_dir"; then
+            owned_file "$session_dir" || return 1
+            if test "$opencode_version" = 1; then
+                test "$mode" = 600 || return 1
+            else
+                account=$(opencode_accounts) || return 1
+            fi
+        elif test "$opencode_version" = 2; then
+            # The empty account set has the same fingerprint after a fresh DB is initialized.
+            account=$(printf '[]' | digest) || return 1
+            account=${account%% *}
+            python3 -I -c 'import sqlite3' || return 1
+        else
+            python3 -I -c 'import sqlite3' || return 1
+        fi
+        ;;
+    dsh)
+        # Headless runs get a new DSH_HOME and use the built-in provider.
+        config_dir=
+        test -n "${DEEPSEEK_API_KEY:-}" || return 1
+        files() { :; }
+        ;;
     *) return 1 ;;
     esac
     stamp_file() {
@@ -231,7 +334,6 @@ fingerprint_other() {
     fi
     # Login shell startup can change SSH_CONNECTION and other unrelated variables.
     # Keep the provider variables on target, including keys for custom Pi providers.
-    custom_names=
     if test "$kind" = pi; then
         for config_file in "$config_dir/models.json" "$config_dir/auth.json"; do
             if test -f "$config_file"; then
@@ -240,7 +342,8 @@ fingerprint_other() {
             fi
         done
     fi
-    env_stamps=$(env | LC_ALL=C awk -v "custom_names=$custom_names" '
+    relevant_env() {
+        env | LC_ALL=C awk -v "kind=$kind" -v "custom_names=$custom_names" -v "names_only=$1" '
         BEGIN {
             count = split(custom_names, names, /[[:space:]]+/)
             for (i = 1; i <= count; i++) custom[names[i]] = 1
@@ -249,11 +352,23 @@ fingerprint_other() {
             name = $0; sub(/=.*/, "", name)
             keep = name in custom ||
                    name ~ /^(ANTHROPIC_|CLAUDE_|PI_|OPENAI_|AZURE_|AWS_|GOOGLE_|VERTEX_|DEEPSEEK_|CLOUD_ML_|GEMINI_|MISTRAL_)/ ||
+                   (kind == "opencode" && name ~ /^(OPENCODE_|XDG_|GITHUB_|OPENROUTER_)/) ||
                    name ~ /(_API_KEY|_TOKEN|_BASE_URL|_API_URL|_PROXY)$/ ||
                    name ~ /^(PATH|http_proxy|https_proxy|all_proxy|no_proxy)$/
         }
-        keep { print }
-    ' | LC_ALL=C sort | digest) || return 1
+        keep { print names_only == "yes" ? name : $0 }
+    ' | LC_ALL=C sort -u
+    }
+    if test "$kind" = opencode || test "$kind" = dsh; then
+        # Hash whole values unambiguously even when a configured secret contains
+        # newlines. The name selector emits only POSIX shell identifiers.
+        names=$(relevant_env yes) || return 1
+        env_stamps=$(for name in $names; do
+            eval 'printf "%s\000" "$name" "${'"$name"'+set}" "${'"$name"'-}"'
+        done | digest) || return 1
+    else
+        env_stamps=$(relevant_env no | digest) || return 1
+    fi
     identity=$(
         printf '%s\000' "$kind" "$uid" "$machine" "$home" "$cwd" "$cwd_inode" "$marker_id" \
             "$session_dir" "$session_inode" "$exe" "$binary" "$stamp" "$version" \
@@ -305,6 +420,7 @@ pub(super) struct GuestBinding {
     pub cwd: String,
     pub identity: String,
     pub session_dir: Option<String>,
+    pub opencode_version: Option<opencode_config::Version>,
     pub resume_guard: Option<String>,
     probe: String,
     probe_digest: String,
@@ -319,6 +435,7 @@ impl GuestBinding {
         executable: &str,
         cli: BotCli,
         settings: Option<&codex_config::Settings>,
+        opencode_version: Option<opencode_config::Version>,
         create: bool,
         cancel: &mut oneshot::Receiver<()>,
     ) -> Result<Self> {
@@ -341,6 +458,7 @@ impl GuestBinding {
                 .collect::<Vec<_>>()
                 .join(" "),
             environment.guest.is_some(),
+            opencode_version,
         );
         let mode = if create {
             format!(
@@ -352,16 +470,24 @@ impl GuestBinding {
         };
         let script = format!("{mode}{source}");
         let bytes = query(environment, &script, cancel).await?;
-        Self::from_probe(&bytes, source, cli)
+        Self::from_probe(&bytes, source, cli, opencode_version)
     }
 
-    fn from_probe(bytes: &[u8], probe: String, cli: BotCli) -> Result<Self> {
+    fn from_probe(
+        bytes: &[u8],
+        probe: String,
+        cli: BotCli,
+        opencode_version: Option<opencode_config::Version>,
+    ) -> Result<Self> {
         let (cwd, identity, session_dir) = parse_probe(bytes)?;
-        ensure!((cli == BotCli::Pi) == session_dir.is_some());
+        ensure!(
+            matches!(cli, BotCli::Pi | BotCli::OpenCode | BotCli::Dsh) == session_dir.is_some()
+        );
         Ok(Self {
             cwd,
             identity,
             session_dir,
+            opencode_version,
             resume_guard: None,
             probe,
             probe_digest: hex::encode(Sha256::digest(bytes)),
@@ -455,6 +581,65 @@ head -c 16384 < "$file" | {{ IFS= read -r header && printf '%s' "$header"; }}"#
         Ok(pinned_file_check(&check, &expected))
     }
 
+    pub(super) async fn opencode_session(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        version: opencode_config::Version,
+        id: &str,
+        with_step: bool,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<(i64, Option<opencode_session::StoredStep>, String)> {
+        ensure!(BotCli::OpenCode.session_id(id).as_deref() == Some(id));
+        let path = self
+            .session_dir
+            .as_deref()
+            .context("找不到 OpenCode 会话数据库")?;
+        let query = opencode_session::guest_session_query(path, &self.cwd, version, id, with_step);
+        let bytes = self.checked_file(environment, &query, cancel).await?;
+        let (created, step) = serde_json::from_slice(&bytes)?;
+        let expected = hex::encode(Sha256::digest(bytes));
+        Ok((created, step, pinned_file_check(&query, &expected)))
+    }
+
+    pub(super) async fn dsh_session(
+        &self,
+        environment: &ConfigEnvironment<'_>,
+        id: &str,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<(String, String)> {
+        ensure!(BotCli::Dsh.session_id(id).as_deref() == Some(id));
+        let root = self
+            .session_dir
+            .as_deref()
+            .context("找不到 DeepSeek Harness 会话目录")?;
+        let project = format!("{root}/{}", native_local::dsh_project_directory(&self.cwd));
+        let session = shell_quote(&format!("{project}/{id}"));
+        let project = shell_quote(&project);
+        let check = format!(
+            r#"{FILE_INFO}
+directory_identity() {{
+    test -d "$1" && ! test -L "$1" || return 1
+    stat -Lc '%u:%a:%d:%i' "$1" 2>/dev/null || stat -Lf '%u:%Lp:%d:%i' "$1"
+}}
+project={project}
+session={session}
+project_info=$(directory_identity "$project") || exit 1
+session_info=$(directory_identity "$session") || exit 1
+case "$project_info:$session_info" in "$owner:700:"*":$owner:700:"*) ;; *) exit 1;; esac
+for file in "$session"/session.jsonl "$session"/session.jsonl.zstd "$session"/session.v*.jsonl "$session"/session.v*.jsonl.zstd; do
+    test -s "$file" && owned_file "$file" && test "$mode" = 600 || continue
+    printf '%s\n' "${{file##*/}}" | grep -Eq '^session(\.v[1-9][0-9]*)?\.jsonl(\.zstd)?$' || continue
+    printf '%s\000%s' "$project_info" "$session_info"
+    exit 0
+done
+exit 1"#
+        );
+        let bytes = self.checked_file(environment, &check, cancel).await?;
+        let expected = hex::encode(Sha256::digest(bytes));
+        let guard = pinned_file_check(&check, &expected);
+        Ok((expected, guard))
+    }
+
     async fn checked_file(
         &self,
         environment: &ConfigEnvironment<'_>,
@@ -501,6 +686,7 @@ fn probe_script(
     profile: Option<&str>,
     variables: &str,
     wsl: bool,
+    opencode_version: Option<opencode_config::Version>,
 ) -> String {
     let directory = shell_quote(working_dir);
     let program = shell_quote(executable);
@@ -513,10 +699,18 @@ fn probe_script(
     let pi_catalog_identity = shell_quote(PI_CATALOG_IDENTITY);
     let pi_auth_identity = shell_quote(PI_AUTH_IDENTITY);
     let kind = cli.executable();
+    let opencode_version = match opencode_version {
+        Some(opencode_config::Version::V1) => "1",
+        Some(opencode_config::Version::V2) => "2",
+        None => "",
+    };
+    let opencode_accounts = opencode_session::guest_account_query();
     format!(
         "{DIGEST}\n{bin_path}\ndirectory={directory}\nprogram={program}\nroom_key={room_key}\nkind={kind}\n\
          profile_file={profile_file}\nvariable_names={variables}\nwsl={wsl}\nauth_identity={auth_identity}\n\
-         pi_catalog_identity={pi_catalog_identity}\npi_auth_identity={pi_auth_identity}\n{OTHER_IDENTITY}\n{PROBE}"
+         pi_catalog_identity={pi_catalog_identity}\npi_auth_identity={pi_auth_identity}\n\
+         opencode_version={opencode_version}\n{FILE_INFO}\n\
+         opencode_accounts() {{ {opencode_accounts}; }}\n{OTHER_IDENTITY}\n{PROBE}"
     )
 }
 
@@ -606,6 +800,7 @@ mod tests {
             None,
             "OPENAI_API_KEY",
             false,
+            None,
         );
         let run = |script: &str, api_key: &str| -> Result<std::process::Output> {
             let file = root.path().join("fixture-probe.sh");
@@ -627,7 +822,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("secret A"));
-        let binding = GuestBinding::from_probe(&output.stdout, source, BotCli::Codex)?;
+        let binding = GuestBinding::from_probe(&output.stdout, source, BotCli::Codex, None)?;
         assert_eq!(binding.cwd, directory);
         let launch = format!("{}printf 'run'", binding.guard());
         let unchanged = run(&launch, "secret A")?;
@@ -745,14 +940,14 @@ printf '{"type":"control_response","response":{"request_id":"capterm-context","s
             async move {
                 let source = format!(
                     "{home}{}",
-                    probe_script(project, launcher, "room", cli, None, "", true)
+                    probe_script(project, launcher, "room", cli, None, "", true, None)
                 );
                 let create = format!(
                     "create=yes\ncheck_resume=yes\nnew_id={}\n{source}",
                     uuid::Uuid::new_v4()
                 );
                 let bytes = wsl::query(distro, &create, 4096).await?;
-                GuestBinding::from_probe(&bytes, source, cli)
+                GuestBinding::from_probe(&bytes, source, cli, None)
             }
         };
 
@@ -864,6 +1059,71 @@ printf '{"type":"control_response","response":{"request_id":"capterm-context","s
     #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires an installed WSL distribution, does not call a model"]
+    async fn wsl_opencode_resume_flags_can_be_written_to_stderr() -> Result<()> {
+        let distro = wsl::installed()
+            .await?
+            .into_iter()
+            .next()
+            .context("没有 WSL 发行版")?;
+        let scratch = wsl::Scratch::create(&distro).await?;
+        let launcher = format!("{}/opencode", scratch.linux);
+        let home = format!(
+            "export HOME={}\nunset XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT\n",
+            shell_quote(&scratch.linux)
+        );
+        let fixture = r#"#!/bin/sh
+case "$1:$2" in
+    --version:) printf '1.19.6\n';;
+    run:--help)
+        printf '  --format --file --session --agent\n' >&2
+        test ! -e "$HOME/help-failure";;
+    *) exit 2;;
+esac
+"#;
+        wsl::query(
+            &distro,
+            &format!(
+                "{home}printf '%s' {} > \"$HOME/opencode\"\nchmod 700 \"$HOME/opencode\"",
+                shell_quote(fixture)
+            ),
+            1024,
+        )
+        .await?;
+        let version = Some(opencode_config::Version::V1);
+        let source = format!(
+            "{home}{}",
+            probe_script(
+                "",
+                &launcher,
+                "room",
+                BotCli::OpenCode,
+                None,
+                "",
+                true,
+                version
+            )
+        );
+        let create = format!(
+            "create=yes\ncheck_resume=yes\nnew_id={}\n{source}",
+            uuid::Uuid::new_v4()
+        );
+        let bytes = wsl::query(&distro, &create, 4096).await?;
+        let binding = GuestBinding::from_probe(&bytes, source, BotCli::OpenCode, version)?;
+        assert_eq!(
+            binding.session_dir,
+            Some(format!(
+                "{}/.capterm-coordinator/room/opencode.db",
+                scratch.linux
+            ))
+        );
+        fs::write(scratch.host.join("help-failure"), "").await?;
+        assert!(wsl::query(&distro, &create, 4096).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an installed WSL distribution, does not call a model"]
     async fn wsl_private_workspace_and_account_refresh() -> Result<()> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -902,14 +1162,14 @@ printf '{"type":"control_response","response":{"request_id":"capterm-context","s
         let probe = format!(
             "{}{}",
             home,
-            probe_script("", &launcher, "room", BotCli::Codex, None, "", true)
+            probe_script("", &launcher, "room", BotCli::Codex, None, "", true, None)
         );
         let create = format!(
             "create=yes\ncheck_resume=yes\nnew_id={}\n{probe}",
             uuid::Uuid::new_v4()
         );
         let bytes = wsl::query(&distro, &create, 4096).await?;
-        let binding = GuestBinding::from_probe(&bytes, probe, BotCli::Codex)?;
+        let binding = GuestBinding::from_probe(&bytes, probe, BotCli::Codex, None)?;
         assert_eq!(
             binding.cwd,
             format!("{}/.capterm-coordinator/room", scratch.linux)

@@ -30,6 +30,7 @@ mod environment;
 mod native_guest;
 mod native_local;
 mod opencode_config;
+mod opencode_session;
 mod remote;
 mod reply_stream;
 use environment::{ConfigEnvironment, run_wsl_plan, wsl_engine};
@@ -106,12 +107,20 @@ export function apply(ctx) {
   ctx.tools.guard(() => reason);
   ctx.on('tools/pre-execute', () => ({ kind: 'deny', reason }));
   ctx.on('session/event', (session, event) => {
-    if (event.type !== 'assistant/message') return;
-    const usage = event.data.usage;
-    if (!usage) return;
-    const used = usage.totalTokens ?? (usage.inputTokens + usage.outputTokens
-      + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0));
-    const window = session.requestContext?.()?.contextWindow;
+    const context = session.requestContext?.();
+    const positive = n => Number.isSafeInteger(n) && n > 0 ? n : undefined;
+    let used, window;
+    if (event.type === 'turn/end' && event.data.reason?.kind === 'completed') {
+      window = positive(context?.contextWindow);
+      try {
+        used = positive(ctx.get('tokenMeter')?.measure(session)?.totalTokens);
+      } catch { /* The live occupancy is optional. */ }
+    } else if (event.type === 'request/context') {
+      window = positive(event.data.contextWindow);
+    } else if (!['step/start', 'turn/start', 'compaction/start', 'compaction/summary',
+        'compaction/end'].includes(event.type)) {
+      return;
+    }
     process.stderr.write(JSON.stringify({ type: 'capterm.context_usage', sessionID: session.id, used, window }) + '\n');
   });
   ctx.provide('captermInferenceGuard', true);
@@ -166,17 +175,32 @@ pub(crate) struct LocalEngine {
     pub(crate) context_usage: Option<super::ModelContextUsage>,
     pub(crate) native_thread: Option<NativeCoordinatorThread>,
     context_binding: String,
+    history_target: Option<String>,
+    history_boundary: Option<super::CoordinatorHistoryBoundary>,
+    scopes_history: bool,
     pub(crate) used_account_default: bool,
+    requested_model: Option<String>,
     distribution: Option<String>,
     remote: bool,
 }
 
 impl LocalEngine {
+    pub(crate) fn remember_history_location(&self, room: &mut super::BotConversation, turn: &str) {
+        if self.scopes_history {
+            room.remember_coordinator_location(
+                turn,
+                self.history_target.clone(),
+                self.history_boundary.clone(),
+            );
+        }
+    }
+
     pub(crate) fn usage_snapshot(&self) -> super::CoordinatorUsage {
         super::CoordinatorUsage {
             binding: self.context_binding.clone(),
             cli: self.cli,
             usage: self.context_usage,
+            requested_model: self.requested_model.clone(),
         }
     }
 
@@ -337,8 +361,8 @@ pub(crate) async fn coordinate(
         choice,
         connection,
         &required,
-        history.as_ref().map_or("", |h| h.profile),
-        |binding, required_bytes, history_limit, resuming| {
+        history.as_ref(),
+        |binding, required_bytes, history_limit, resuming, after_turn| {
             let Some(h) = &history else {
                 return required.clone();
             };
@@ -353,11 +377,15 @@ pub(crate) async fn coordinate(
                 coordinator_resume_prompt(
                     user_request,
                     assistants,
-                    &h.room.coordinator_board(Some(h.turn), budget / 4),
+                    &h.room
+                        .coordinator_board(Some(h.turn), budget / 4, after_turn),
                     remaining_task_slots,
                 )
             } else {
-                render(&h.room.coordinator_context(Some(h.turn), budget))
+                render(
+                    &h.room
+                        .coordinator_context_after(Some(h.turn), budget, after_turn),
+                )
             }
         },
         user_request,
@@ -498,8 +526,8 @@ pub(crate) async fn summarize_agent(
         choice,
         None,
         &prompt,
-        "",
-        |_, _, _, _| prompt.clone(),
+        None,
+        |_, _, _, _, _| prompt.clone(),
         "",
         SUMMARY_SCHEMA,
         "",
@@ -786,8 +814,8 @@ async fn infer(
     choice: &CoordinatorChoice,
     connection: Option<&Connection>,
     required: &str,
-    profile: &str,
-    build_prompt: impl Fn(&str, usize, usize, bool) -> String,
+    history: Option<&CoordinatorHistory<'_>>,
+    build_prompt: impl Fn(&str, usize, usize, bool, Option<usize>) -> String,
     attachment_source: &str,
     schema: &str,
     working_dir: &str,
@@ -846,6 +874,14 @@ async fn infer(
     if let Some(model) = model {
         cli.validate_model(model)?;
     }
+    let scopes_history = history.is_some() && matches!(cli, BotCli::OpenCode | BotCli::Dsh);
+    let history_target = if scopes_history {
+        coordinator_history_target(&environment, working_dir, &mut cancel)
+            .await
+            .ok()
+    } else {
+        None
+    };
     ensure!(
         !choice.bypass_permissions || cli.supports_coordinator_bypass(),
         "所选主助手 CLI 不支持 Bypass。"
@@ -889,9 +925,20 @@ async fn infer(
     } else {
         None
     };
-    let mut native_binding = if let NativeCoordinatorMode::Sequential { workspace, .. } = native
-        && matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi)
+    let opencode_v2_database = if let (Some(launch), Some(opencode_config::Version::V2)) =
+        (launch.as_ref(), opencode_version)
+        && schema == COORDINATOR_SCHEMA
     {
+        let mut command = launch.on_path(&directories)?;
+        command.args(["debug", "paths"]).current_dir(workspace);
+        run_process(command, &[], &mut cancel, Duration::from_secs(10))
+            .await
+            .ok()
+            .and_then(|output| opencode_session::v2_database_path(&output.stdout).ok())
+    } else {
+        None
+    };
+    let mut native_binding = if let NativeCoordinatorMode::Sequential { workspace, .. } = native {
         coordinator_binding(
             cli,
             choice,
@@ -902,6 +949,8 @@ async fn infer(
             instructions,
             model,
             codex_settings.as_ref(),
+            opencode_version,
+            opencode_v2_database.as_deref(),
             true,
             &mut cancel,
         )
@@ -915,8 +964,7 @@ async fn infer(
         "已取消主助手请求"
     );
     let claude_control = cli == BotCli::Claude && schema == COORDINATOR_SCHEMA;
-    let track_delivery =
-        schema == COORDINATOR_SCHEMA && matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi);
+    let track_delivery = schema == COORDINATOR_SCHEMA;
     let (prepared, images) = super::attachments::PreparedImages::prepare(
         required,
         attachment_source,
@@ -930,7 +978,11 @@ async fn infer(
         context_usage: None,
         native_thread: None,
         context_binding: String::new(),
+        history_target,
+        history_boundary: None,
+        scopes_history,
         used_account_default: false,
+        requested_model: model.map(str::to_owned),
         distribution: choice.distribution.clone(),
         remote: connection.is_some(),
     };
@@ -938,7 +990,13 @@ async fn infer(
     let mut on_reply = on_reply;
     let result = async {
         let mut history_limit = MAX_COORDINATOR_PROMPT_BYTES;
-        let resume = if let Some(binding) = &mut native_binding {
+        let resume = if let Some(binding) = &mut native_binding
+            && (!scopes_history
+                || history.is_some_and(|history| {
+                    history
+                        .room
+                        .same_history_location(engine.history_target.as_deref())
+                })) {
             binding
                 .checked_resume(cli, native, &environment, &mut cancel)
                 .await
@@ -949,6 +1007,24 @@ async fn infer(
         let mut resume = resume;
         loop {
             let native_guest = native_binding.as_ref().and_then(CoordinatorBinding::guest);
+            let history_start = if let Some(history) = history.filter(|_| scopes_history) {
+                let verified_legacy_binding = native_binding
+                    .as_ref()
+                    .and_then(|binding| binding.resume(cli, native))
+                    .is_some();
+                engine.history_boundary = history.room.history_boundary(
+                    engine.history_target.as_deref(),
+                    history.turn,
+                    verified_legacy_binding,
+                );
+                engine.history_boundary.as_ref().map(|boundary| {
+                    history
+                        .room
+                        .coordinator_history_start(boundary, history.turn)
+                })
+            } else {
+                None
+            };
             let new_claude_id = (claude_control && native_guest.is_some() && resume.is_none())
                 .then(|| uuid::Uuid::new_v4().to_string());
             let expected_session = resume
@@ -960,32 +1036,37 @@ async fn infer(
             let binding = serde_json::to_vec(&(
                 choice,
                 cli,
-                profile,
+                history.map_or("", |history| history.profile),
                 working_dir,
                 model,
                 engine.used_account_default,
                 codex_settings.as_ref().map(|s| s.model_identity()),
             ))?;
             let target = native_binding.as_ref().and_then(|binding| {
-                if matches!(cli, BotCli::Claude | BotCli::Pi) {
+                if matches!(
+                    cli,
+                    BotCli::Claude | BotCli::Pi | BotCli::OpenCode | BotCli::Dsh
+                ) {
                     Some(&binding.hash)
                 } else {
                     native_guest.map(|guest| &guest.identity)
                 }
             });
-            engine.context_binding = if let Some(target) = target {
-                let mut hash = Sha256::new();
-                hash.update(binding);
+            let mut hash = Sha256::new();
+            hash.update(binding);
+            if let Some(target) = target {
                 hash.update(target);
-                hex::encode(hash.finalize())
-            } else {
-                hex::encode(Sha256::digest(binding))
-            };
+            }
+            if let Some(location) = engine.history_target.as_deref() {
+                hash.update(location);
+            }
+            engine.context_binding = hex::encode(hash.finalize());
             let mut prompt = build_prompt(
                 &engine.context_binding,
                 prepared.len() + schema.len(),
                 history_limit,
                 resume.is_some(),
+                history_start,
             );
             prompt.push_str(attachment_suffix);
             ensure!(
@@ -1029,6 +1110,8 @@ async fn infer(
                     pi_file: resume.and_then(|thread| thread.pi_session_file.as_deref()),
                     native: native_binding.as_ref(),
                     claude_control,
+                    opencode_created_at: resume.and_then(|thread| thread.opencode_created_at),
+                    local_opencode: launch.is_some(),
                 },
             )
             .await?;
@@ -1057,6 +1140,25 @@ async fn infer(
                 }
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut model_probe = if opencode_version == Some(opencode_config::Version::V1)
+                && schema == COORDINATOR_SCHEMA
+            {
+                let mut probe = if let Some(launch) = &launch {
+                    launch.on_path(&directories)?
+                } else {
+                    Command::new(command.as_std().get_program())
+                };
+                for (key, value) in command.as_std().get_envs() {
+                    if let Some(value) = value {
+                        probe.env(key, value);
+                    } else {
+                        probe.env_remove(key);
+                    }
+                }
+                Some(probe)
+            } else {
+                None
+            };
             let result = if let Some(connection) = connection {
                 remote::run_plan(
                     connection,
@@ -1097,7 +1199,17 @@ async fn infer(
                 } else {
                     Path::new(working_dir)
                 };
-                command.current_dir(cwd);
+                if cli == BotCli::Dsh && cfg!(windows) {
+                    command.current_dir(crate::config::display_path(
+                        cwd.to_str()
+                            .context("DeepSeek Harness 工作目录不是 UTF-8")?,
+                    ));
+                } else {
+                    command.current_dir(cwd);
+                }
+                if let Some(probe) = &mut model_probe {
+                    probe.current_dir(cwd);
+                }
                 if claude_control {
                     native_local::run_claude(command, input, &mut cancel, remaining).await
                 } else {
@@ -1128,6 +1240,7 @@ async fn infer(
                         parsed,
                         expected_session.map(str::to_owned),
                         resume,
+                        model_probe,
                     ));
                 }
                 Err(error)
@@ -1136,6 +1249,12 @@ async fn infer(
                     // The launch shell checked its identity before running the CLI, so nothing was sent.
                     native_binding = None;
                     resume = None;
+                    if scopes_history {
+                        engine.history_target =
+                            coordinator_history_target(&environment, working_dir, &mut cancel)
+                                .await
+                                .ok();
+                    }
                     if cli == BotCli::Codex {
                         codex_settings = Some(codex_config::load(&environment).await?);
                     }
@@ -1181,7 +1300,7 @@ async fn infer(
     }
     .await;
     images.cleanup(connection).await;
-    let (output, plan, parsed, expected_session, resumed) = result?;
+    let (output, plan, parsed, expected_session, resumed, model_probe) = result?;
     let response = if let Some(path) = plan.output_file {
         let bytes = if connection.is_some() {
             output.stdout
@@ -1204,6 +1323,40 @@ async fn infer(
             ensure!(
                 session == Some(expected),
                 UnconfirmedCoordinatorRequest(format!("{} 未确认指定的原生会话 ID", cli.label()))
+            );
+        }
+        let opencode_window = if cli == BotCli::OpenCode {
+            if let Some(id) = session {
+                opencode_config::window_event(
+                    workspace,
+                    connection.map(|_| output.stderr.as_slice()),
+                    id,
+                )
+                .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(id) = session
+            && matches!(cli, BotCli::OpenCode | BotCli::Dsh)
+            && native_binding.is_some()
+        {
+            ensure!(
+                native_session_confirmed(cli, &output.stdout, id),
+                UnconfirmedCoordinatorRequest(format!("{} 返回的会话 ID 不一致", cli.label()))
+            );
+        }
+        if cli == BotCli::OpenCode
+            && resumed.is_some()
+            && opencode_version == Some(opencode_config::Version::V2)
+        {
+            ensure!(
+                opencode_window
+                    .as_ref()
+                    .is_some_and(|event| event["verified"] == true),
+                UnconfirmedCoordinatorRequest("OpenCode 未确认原生会话的续聊校验".into())
             );
         }
         let pi_sample = session
@@ -1230,14 +1383,75 @@ async fn infer(
                 UnconfirmedCoordinatorRequest("Pi 未确认指定的原生会话文件".into())
             );
         }
-        if let (Some(binding), Some(id), NativeCoordinatorMode::Sequential { workspace, .. }) =
-            (&native_binding, session, native)
+        let opencode_guest = if let (Some(guest), Some(version), Some(id)) = (
+            native_binding.as_ref().and_then(CoordinatorBinding::guest),
+            opencode_version,
+            session,
+        ) && cli == BotCli::OpenCode
+        {
+            guest
+                .opencode_session(&environment, version, id, true, &mut cancel)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let opencode_created_at = opencode_guest
+            .as_ref()
+            .map(|(created, _, _)| *created)
+            .or_else(|| {
+                native_binding
+                    .as_ref()
+                    .zip(session)
+                    .and_then(|(binding, id)| binding.opencode_created_at(id))
+            });
+        if let Some(previous) = resumed
+            && cli == BotCli::OpenCode
+        {
+            ensure!(
+                opencode_created_at.is_some()
+                    && previous.opencode_created_at == opencode_created_at,
+                UnconfirmedCoordinatorRequest("OpenCode 未确认原生会话数据库中的标识".into())
+            );
+        }
+        let dsh_session_binding = if let (Some(guest), Some(id)) = (
+            native_binding.as_ref().and_then(CoordinatorBinding::guest),
+            session,
+        ) && cli == BotCli::Dsh
+        {
+            guest
+                .dsh_session(&environment, id, &mut cancel)
+                .await
+                .ok()
+                .map(|(identity, _)| identity)
+        } else {
+            None
+        };
+        if cli == BotCli::Dsh
+            && let Some(previous) = resumed
+            && previous.dsh_session_binding.is_some()
+        {
+            ensure!(
+                previous.dsh_session_binding == dsh_session_binding,
+                UnconfirmedCoordinatorRequest("DeepSeek Harness 未确认指定的原生会话文件".into())
+            );
+        }
+        if (!scopes_history || engine.history_target.is_some())
+            && let (Some(binding), Some(id), NativeCoordinatorMode::Sequential { workspace, .. }) =
+                (&native_binding, session, native)
             && match cli {
                 BotCli::Claude => binding
                     .claude_file(&environment, id, &mut cancel)
                     .await
                     .is_ok(),
                 BotCli::Pi => pi_session_file.is_some(),
+                BotCli::OpenCode => {
+                    opencode_created_at.is_some()
+                        && (opencode_version != Some(opencode_config::Version::V2)
+                            || opencode_window.is_some())
+                }
+                BotCli::Dsh if binding.guest().is_some() => dsh_session_binding.is_some(),
+                BotCli::Dsh => binding.dsh_session_exists(id).await,
                 _ => true,
             }
             && async {
@@ -1256,6 +1470,8 @@ async fn infer(
                     instructions,
                     model,
                     settings.as_ref(),
+                    opencode_version,
+                    opencode_v2_database.as_deref(),
                     false,
                     &mut cancel,
                 )
@@ -1269,6 +1485,8 @@ async fn infer(
                 binding: binding.hash.clone(),
                 used_account_default: engine.used_account_default,
                 pi_session_file,
+                opencode_created_at,
+                dsh_session_binding,
             });
         }
         engine.context_usage = match (cli, session) {
@@ -1287,17 +1505,114 @@ async fn infer(
                 }),
             (BotCli::Pi, _) => pi_sample.as_ref().and_then(native_local::pi_usage),
             (BotCli::OpenCode, Some(id)) => {
-                let mut usage = parsed.context_usage;
-                if let Some(sample) = &mut usage {
-                    sample.window = opencode_config::observed_window(
-                        workspace,
-                        connection.map(|_| output.stderr.as_slice()),
-                        id,
-                    )
-                    .await
-                    .or(plan.model_window);
+                let observed_window = |event: &serde_json::Value| {
+                    event["window"].as_u64().filter(|&window| window > 0)
+                };
+                let local_database = plan
+                    .opencode_database
+                    .as_deref()
+                    .or(opencode_v2_database.as_deref());
+                let step = if launch.is_some() {
+                    local_database
+                        .zip(opencode_version)
+                        .and_then(|(database, version)| {
+                            opencode_session::latest_step(database, version, id, &output.stdout)
+                        })
+                } else {
+                    opencode_guest
+                        .and_then(|(_, stored, _)| stored)
+                        .and_then(|stored| {
+                            opencode_session::matching_step(stored, id, &output.stdout)
+                        })
+                };
+                let request = if let Some(step) = step.as_ref() {
+                    Some((
+                        step.used,
+                        Some((step.provider.as_str(), step.model.as_str())),
+                    ))
+                } else if launch.is_none()
+                    && native_binding.is_none()
+                    && native_session_confirmed(cli, &output.stdout, id)
+                {
+                    opencode_session::latest_step_part(&output.stdout, id)
+                        .and_then(|part| opencode_session::step_tokens(&part["tokens"]))
+                        .map(|used| {
+                            let route = opencode_window
+                                .as_ref()
+                                .and_then(|event| {
+                                    event["providerID"].as_str().zip(event["modelID"].as_str())
+                                })
+                                .or_else(|| plan.opencode_model.route.as_deref()?.split_once('/'));
+                            (used, route)
+                        })
+                } else {
+                    None
+                };
+                if let Some((used, route)) = request {
+                    let window = route.and_then(|(provider, model)| {
+                        opencode_window
+                            .as_ref()
+                            .filter(|event| {
+                                event["providerID"] == provider && event["modelID"] == model
+                            })
+                            .and_then(observed_window)
+                            .or_else(|| {
+                                let route = format!("{provider}/{model}");
+                                (plan.opencode_model.route.as_deref() == Some(&route))
+                                    .then_some(plan.opencode_model.window)
+                                    .flatten()
+                            })
+                    });
+                    let window = if window.is_some() {
+                        window
+                    } else if let (Some(mut probe), Some((provider, model))) = (model_probe, route)
+                    {
+                        probe.args(["models", "--verbose", "--", provider]);
+                        let deadline = Duration::from_secs(8);
+                        let output = if let Some(connection) = connection {
+                            remote::run_plan(
+                                connection,
+                                &environment,
+                                &probe,
+                                TaskInput::fixed(&[]),
+                                working_dir,
+                                None,
+                                &mut cancel,
+                                deadline,
+                                &mut |_| {},
+                                false,
+                                native_binding.as_ref().and_then(CoordinatorBinding::guest),
+                            )
+                            .await
+                        } else if let Some(guest) = &guest {
+                            environment::run_wsl_plan_stream(
+                                guest,
+                                &probe,
+                                TaskInput::fixed(&[]),
+                                working_dir,
+                                &mut cancel,
+                                deadline,
+                                &mut |_| {},
+                                false,
+                                native_binding.as_ref().and_then(CoordinatorBinding::guest),
+                            )
+                            .await
+                        } else {
+                            run_process(probe, &[], &mut cancel, deadline).await
+                        };
+                        output.ok().and_then(|output| {
+                            opencode_session::catalog_window(&output.stdout, provider, model)
+                        })
+                    } else {
+                        None
+                    };
+                    Some(super::ModelContextUsage::latest_request(Some(used), window))
+                } else {
+                    opencode_window
+                        .as_ref()
+                        .and_then(observed_window)
+                        .map(|window| super::ModelContextUsage::latest_request(None, Some(window)))
                 }
-                usage
             }
             _ => parsed.context_usage,
         };
@@ -1307,10 +1622,41 @@ async fn infer(
     Ok((engine, response))
 }
 
+async fn coordinator_history_target(
+    environment: &ConfigEnvironment<'_>,
+    working_dir: &str,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let ssh = environment
+        .remote
+        .map(|connection| {
+            connection
+                .coordinator_host_identity()
+                .context("SSH 主机密钥未持久信任")
+        })
+        .transpose()?;
+    let distro = environment.guest.map(|guest| guest.distro.as_str());
+    let source = if ssh.is_some() || distro.is_some() {
+        let location = native_guest::history_location(environment, working_dir, cancel).await?;
+        serde_json::to_vec(&(ssh, distro, location))?
+    } else {
+        let location = if working_dir.is_empty() {
+            None
+        } else {
+            Some(fs::canonicalize(working_dir).await?)
+        };
+        serde_json::to_vec(&location)?
+    };
+    Ok(hex::encode(Sha256::digest(source)))
+}
+
 struct CoordinatorBinding {
     hash: String,
     cwd: CoordinatorCwd,
     pi_directory: Option<PathBuf>,
+    opencode_database: Option<(opencode_config::Version, PathBuf)>,
+    dsh_sessions: Option<PathBuf>,
 }
 
 enum CoordinatorCwd {
@@ -1319,6 +1665,23 @@ enum CoordinatorCwd {
 }
 
 impl CoordinatorBinding {
+    fn opencode_created_at(&self, id: &str) -> Option<i64> {
+        let (version, path) = self.opencode_database.as_ref()?;
+        let CoordinatorCwd::Local(cwd) = &self.cwd else {
+            return None;
+        };
+        opencode_session::created_at(path, *version, cwd, id)
+    }
+
+    async fn dsh_session_exists(&self, id: &str) -> bool {
+        let (Some(root), CoordinatorCwd::Local(cwd)) = (&self.dsh_sessions, &self.cwd) else {
+            return false;
+        };
+        native_local::dsh_session_exists(root, cwd, id)
+            .await
+            .unwrap_or(false)
+    }
+
     async fn pi_file(
         &self,
         environment: &ConfigEnvironment<'_>,
@@ -1387,6 +1750,38 @@ impl CoordinatorBinding {
                     None
                 }
             }
+            BotCli::OpenCode => {
+                let expected = thread.opencode_created_at?;
+                if let Some(guest) = self.guest() {
+                    let (created, _, check) = guest
+                        .opencode_session(
+                            environment,
+                            guest.opencode_version?,
+                            &thread.id,
+                            false,
+                            cancel,
+                        )
+                        .await
+                        .ok()?;
+                    (created == expected).then_some(Some(check))?
+                } else {
+                    (self.opencode_created_at(&thread.id) == Some(expected)).then_some(())?;
+                    None
+                }
+            }
+            BotCli::Dsh => {
+                if let Some(guest) = self.guest() {
+                    let (identity, check) = guest
+                        .dsh_session(environment, &thread.id, cancel)
+                        .await
+                        .ok()?;
+                    (thread.dsh_session_binding.as_ref() == Some(&identity))
+                        .then_some(Some(check))?
+                } else {
+                    self.dsh_session_exists(&thread.id).await.then_some(())?;
+                    None
+                }
+            }
             _ => None,
         };
         if let CoordinatorCwd::Guest(guest) = &mut self.cwd {
@@ -1427,6 +1822,8 @@ async fn coordinator_binding(
     instructions: &str,
     model: Option<&str>,
     settings: Option<&codex_config::Settings>,
+    opencode_version: Option<opencode_config::Version>,
+    opencode_v2_database: Option<&Path>,
     create: bool,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<CoordinatorBinding> {
@@ -1438,6 +1835,8 @@ async fn coordinator_binding(
         } else {
             None
         };
+        let mut opencode_database = None;
+        let mut dsh_sessions = None;
         let hash = if cli == BotCli::Codex {
             native_coordinator_binding(
                 choice,
@@ -1447,6 +1846,59 @@ async fn coordinator_binding(
                 model,
                 settings.context("缺少 Codex 配置")?,
             )?
+        } else if matches!(cli, BotCli::OpenCode | BotCli::Dsh) {
+            use sha2::{Digest, Sha256};
+            let executable = launch_identity(launch)?;
+            let private = native_coordinator_cwd("", workspace, create).await?;
+            let (config, accounts) = if cli == BotCli::OpenCode {
+                let version = opencode_version.context("找不到 OpenCode CLI 版本")?;
+                let database = match version {
+                    opencode_config::Version::V1 => private.0.join("opencode.db"),
+                    opencode_config::Version::V2 => opencode_v2_database
+                        .context("找不到 OpenCode 2.x 会话数据库")?
+                        .to_path_buf(),
+                };
+                if version == opencode_config::Version::V1
+                    && let Ok(metadata) = fs::symlink_metadata(&database).await
+                {
+                    ensure!(metadata.is_file(), "OpenCode 续聊数据库已被重定向");
+                }
+                let accounts = if version == opencode_config::Version::V2 {
+                    opencode_session::active_accounts(&database)?
+                } else {
+                    Vec::new()
+                };
+                opencode_database = Some((version, database));
+                (
+                    Some(
+                        opencode_config::configuration_identity(version, environment, model)
+                            .await?,
+                    ),
+                    accounts,
+                )
+            } else {
+                dsh_sessions =
+                    Some(native_local::dsh_sessions_directory(&private.0, create).await?);
+                (None, Vec::new())
+            };
+            let identity = native_local::account_identity(cli, &cwd.0)?;
+            let inputs = serde_json::to_vec(&(
+                COORDINATOR_INSTRUCTIONS,
+                COORDINATOR_SCHEMA,
+                cli,
+                choice,
+                executable,
+                &cwd,
+                private,
+                instructions,
+                model,
+                identity,
+                config,
+                accounts,
+                opencode_database.as_ref().map(|(_, path)| path),
+                &dsh_sessions,
+            ))?;
+            hex::encode(Sha256::digest(inputs))
         } else {
             use sha2::{Digest, Sha256};
             let executable = launch_identity(launch)?;
@@ -1469,6 +1921,8 @@ async fn coordinator_binding(
             hash,
             cwd: CoordinatorCwd::Local(cwd.0),
             pi_directory: pi_storage.map(|(directory, _)| directory),
+            opencode_database,
+            dsh_sessions,
         });
     }
     let ssh = environment
@@ -1501,6 +1955,7 @@ async fn coordinator_binding(
         executable,
         cli,
         settings,
+        opencode_version,
         create,
         cancel,
     )
@@ -1538,8 +1993,14 @@ async fn coordinator_binding(
     };
     Ok(CoordinatorBinding {
         hash: hex::encode(Sha256::digest(binding)),
-        pi_directory: guest.session_dir.as_ref().map(PathBuf::from),
+        pi_directory: guest
+            .session_dir
+            .as_ref()
+            .filter(|_| cli == BotCli::Pi)
+            .map(PathBuf::from),
         cwd: CoordinatorCwd::Guest(guest),
+        opencode_database: None,
+        dsh_sessions: None,
     })
 }
 
@@ -1625,16 +2086,34 @@ fn native_coordinator_binding(
 fn launch_identity(
     launch: &Launch,
 ) -> std::io::Result<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>> {
-    let command = launch.command();
-    let command = command.as_std();
-    std::iter::once(command.get_program())
-        .chain(command.get_args())
+    launch
+        .files()
         .map(|path| {
-            let path = std::fs::canonicalize(Path::new(path))?;
+            let path = std::fs::canonicalize(path)?;
             let metadata = path.metadata()?;
             Ok((path, metadata.len(), metadata.modified().ok()))
         })
         .collect()
+}
+
+fn native_session_confirmed(cli: BotCli, stdout: &[u8], id: &str) -> bool {
+    let mut seen = false;
+    for event in native_local::json_lines(stdout) {
+        let observed = match cli {
+            BotCli::OpenCode => event["sessionID"].as_str(),
+            BotCli::Dsh if matches!(event["type"].as_str(), Some("session" | "final")) => {
+                event["sessionId"].as_str()
+            }
+            _ => None,
+        };
+        if let Some(observed) = observed {
+            if observed != id {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
 }
 
 fn parse_coordinator_output(
@@ -1648,6 +2127,17 @@ fn parse_coordinator_output(
     parser.stderr_to(&mut parsed, &output.stderr);
     parser.finish_to(&mut parsed);
     if track_delivery && !parser.observed_completion() {
+        if matches!(cli, BotCli::OpenCode | BotCli::Dsh)
+            && let Some(error) = parser.failure().filter(|error| context_rejected(error))
+        {
+            return Err(ProcessExitFailure {
+                status: "0".into(),
+                diagnostic: error.to_owned(),
+                model_rejected: false,
+                context_rejected: true,
+            }
+            .into());
+        }
         return Err(UnconfirmedCoordinatorRequest(parser.failure().map_or_else(
             || format!("{} 未确认本轮已完成", cli.label()),
             |error| format!("{} 任务失败：{error}", cli.label()),
@@ -1684,22 +2174,27 @@ fn context_rejected(message: &str) -> bool {
 }
 
 fn adapter_context_usage(stderr: &[u8], session: Option<&str>) -> Option<super::ModelContextUsage> {
-    stderr
+    let event = stderr
         .rsplit(|&b| b == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
         .find(|event| {
             event["type"] == "capterm.context_usage"
                 && session.is_none_or(|id| event["sessionID"] == id)
-        })
-        .and_then(|event| serde_json::from_value::<super::ModelContextUsage>(event).ok())
-        .filter(|usage| usage.used.is_some_and(|used| used > 0))
+        })?;
+    let used = event["used"].as_u64().filter(|&used| used > 0);
+    let window = event["window"].as_u64().filter(|&window| window > 0);
+    (used.is_some() || window.is_some()).then(|| super::ModelContextUsage {
+        estimated: true,
+        ..super::ModelContextUsage::latest_request(used, window)
+    })
 }
 
 #[derive(Default)]
 struct InferenceOutput {
     output_file: Option<PathBuf>,
     retry_account_default: bool,
-    model_window: Option<u64>,
+    opencode_model: opencode_config::ModelSelection,
+    opencode_database: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -1709,6 +2204,8 @@ struct CommandSession<'a> {
     pi_file: Option<&'a Path>,
     native: Option<&'a CoordinatorBinding>,
     claude_control: bool,
+    opencode_created_at: Option<i64>,
+    local_opencode: bool,
 }
 
 async fn configure_command(
@@ -1730,6 +2227,8 @@ async fn configure_command(
         pi_file,
         native,
         claude_control,
+        opencode_created_at,
+        local_opencode,
     } = session;
     let workspace = environment.workspace;
     match cli {
@@ -1843,10 +2342,25 @@ async fn configure_command(
         }
         BotCli::OpenCode => {
             command
-                .args(cli.invocation("", None, model, bypass, vec![])?.args)
+                .args(cli.invocation("", resume_id, model, bypass, vec![])?.args)
                 .args(images.args(cli));
             let version = opencode_version.context("找不到 OpenCode CLI 版本")?;
-            let model_window = opencode_config::apply(
+            let opencode_database = if version == opencode_config::Version::V1
+                && schema == COORDINATOR_SCHEMA
+            {
+                native
+                    .and_then(|binding| {
+                        binding
+                            .opencode_database
+                            .as_ref()
+                            .map(|(_, path)| path.clone())
+                            .or_else(|| binding.guest()?.session_dir.as_deref().map(PathBuf::from))
+                    })
+                    .or_else(|| local_opencode.then(|| workspace.join("opencode.db")))
+            } else {
+                None
+            };
+            let opencode_model = opencode_config::apply(
                 version,
                 command,
                 workspace,
@@ -1854,10 +2368,15 @@ async fn configure_command(
                 prompt,
                 model,
                 schema != SUMMARY_SCHEMA,
+                opencode_database.as_deref(),
+                resume_id
+                    .zip(opencode_created_at)
+                    .filter(|_| version == opencode_config::Version::V2),
             )
             .await?;
             Ok(InferenceOutput {
-                model_window,
+                opencode_model,
+                opencode_database,
                 ..Default::default()
             })
         }
@@ -1914,7 +2433,17 @@ async fn configure_command(
                 {"id":"skill-filesystem", "disabled":true},
                 {"id":"agent-preset-registry", "disabled":true}
             ]);
-            let invocation = cli.invocation("", None, model, bypass, vec![])?;
+            if let Some(root) = native.and_then(|binding| {
+                binding
+                    .guest()
+                    .and_then(|guest| guest.session_dir.as_deref())
+                    .or_else(|| binding.dsh_sessions.as_deref().and_then(Path::to_str))
+            }) {
+                patch.as_array_mut().unwrap().push(serde_json::json!({
+                    "id": "session-persistence-jsonl", "config": { "root": crate::config::display_path(root) }
+                }));
+            }
+            let invocation = cli.invocation("", resume_id, model, bypass, vec![])?;
             if let Some(model_patch) = invocation.dsh_model_patch {
                 let model_patch: Vec<serde_json::Value> = serde_json::from_str(&model_patch)?;
                 patch.as_array_mut().unwrap().extend(model_patch);
@@ -2002,7 +2531,20 @@ fn check_process_output(
                         .is_some_and(context_rejected);
                     model_error |= model_rejected(line);
                 }
-                Some("error") => model_error |= model_rejected(line),
+                Some("final") if event["reason"]["kind"] == "completed" => completed = true,
+                Some("final") => {
+                    context_error |= event["reason"]["error"]["message"]
+                        .as_str()
+                        .is_some_and(context_rejected);
+                }
+                Some("error") => {
+                    model_error |= model_rejected(line);
+                    context_error |= event["error"]["data"]["message"]
+                        .as_str()
+                        .or_else(|| event["error"]["message"].as_str())
+                        .or_else(|| event["message"].as_str())
+                        .is_some_and(context_rejected);
+                }
                 _ => {}
             }
         }
@@ -2159,9 +2701,8 @@ async fn run_process_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().context("无法启动 CLI")?;
+    let (mut child, tree) = super::worker::spawn_tree(&mut command).context("无法启动 CLI")?;
+    let mut tree = Some(tree);
     let mut stdin = child.stdin.take().context("无法打开 CLI 输入")?;
     let stdout = child.stdout.take().context("无法打开 CLI 输出")?;
     let stderr = child.stderr.take().context("无法打开 CLI 诊断输出")?;
@@ -2177,7 +2718,11 @@ async fn run_process_stream(
                 }
                 Ok(())
             };
-            let wait = async { child.wait().await.context("等待本机 Agent 退出") };
+            let wait = async {
+                let status = child.wait().await.context("等待本机 Agent 退出")?;
+                tree.take().unwrap().finish();
+                Ok(status)
+            };
             tokio::try_join!(
                 wait,
                 read_limited_stream(stdout, stdout_budget(input.len()), on_stdout),
@@ -2189,7 +2734,10 @@ async fn run_process_stream(
     let (status, stdout, stderr, ()) = match result {
         Ok(result) => result,
         Err(error) => {
-            let _ = timeout(Duration::from_secs(2), child.kill()).await;
+            if let Some(tree) = &mut tree {
+                tree.stop();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+            }
             if track_delivery {
                 return Err(UnconfirmedCoordinatorRequest(format!("{error:#}")).into());
             }
@@ -2280,6 +2828,26 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn dsh_uses_the_current_estimate_and_clears_an_invalidated_sample() {
+        let sample =
+            br#"{"type":"capterm.context_usage","sessionID":"target","used":30,"window":100}
+{"type":"capterm.context_usage","sessionID":"different","used":45,"window":100}"#;
+        let usage = adapter_context_usage(sample, Some("target")).unwrap();
+        assert!(usage.estimated);
+        assert_eq!(
+            (usage.used, usage.window, usage.remaining),
+            (Some(30), Some(100), Some(70))
+        );
+        let after_compaction = [
+            sample.as_slice(),
+            b"\n",
+            br#"{"type":"capterm.context_usage","sessionID":"target"}"#,
+        ]
+        .concat();
+        assert!(adapter_context_usage(&after_compaction, Some("target")).is_none());
+    }
+
     #[tokio::test]
     #[ignore = "runs two real coordinator requests on the selected CLI and target"]
     async fn real_codex_native_resume() -> Result<()> {
@@ -2288,6 +2856,8 @@ mod tests {
         let cli = match env::var("CAPTERM_TEST_NATIVE_CLI").as_deref() {
             Ok("claude") => BotCli::Claude,
             Ok("pi") => BotCli::Pi,
+            Ok("opencode") => BotCli::OpenCode,
+            Ok("dsh") => BotCli::Dsh,
             Ok("codex") | Err(_) => BotCli::Codex,
             Ok(name) => bail!("Unknown native coordinator: {name}"),
         };
@@ -2454,7 +3024,7 @@ mod tests {
                         .zip(sample.remaining)
                         .is_some_and(|(window, free)| window > free)
                 );
-                assert_eq!(sample.estimated, cli == BotCli::Pi);
+                assert_eq!(sample.estimated, matches!(cli, BotCli::Pi | BotCli::Dsh));
             }
             eprintln!(
                 "{} turn {turn} used thread {} with {:?}",

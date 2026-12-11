@@ -729,11 +729,31 @@ impl BotConversation {
 
     #[cfg(test)]
     pub(crate) fn board_snapshot(&self, turn: Option<&str>, focus: Option<&str>) -> String {
-        self.snapshot(turn, focus, None, MAX_SNAPSHOT_BYTES)
+        self.snapshot(turn, focus, None, MAX_SNAPSHOT_BYTES, None)
     }
 
-    pub(super) fn coordinator_board(&self, turn: Option<&str>, byte_limit: usize) -> String {
-        self.snapshot(turn, None, None, byte_limit.min(MAX_SNAPSHOT_BYTES))
+    pub(super) fn coordinator_board(
+        &self,
+        turn: Option<&str>,
+        byte_limit: usize,
+        history_start: Option<usize>,
+    ) -> String {
+        let allowed = history_start.map(|start| {
+            let end = turn
+                .and_then(|id| self.turns.iter().position(|item| item.id == id))
+                .map_or(self.turns.len(), |index| index + 1);
+            self.turns[start.min(end)..end]
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect()
+        });
+        self.snapshot(
+            turn,
+            None,
+            None,
+            byte_limit.min(MAX_SNAPSHOT_BYTES),
+            allowed.as_ref(),
+        )
     }
 
     pub(super) fn launch_snapshot(
@@ -742,7 +762,7 @@ impl BotConversation {
         task_id: &str,
         run_id: &str,
     ) -> String {
-        self.snapshot(turn, Some(task_id), Some(run_id), MAX_SNAPSHOT_BYTES)
+        self.snapshot(turn, Some(task_id), Some(run_id), MAX_SNAPSHOT_BYTES, None)
     }
 
     fn snapshot(
@@ -751,6 +771,7 @@ impl BotConversation {
         focus: Option<&str>,
         starting_run: Option<&str>,
         byte_limit: usize,
+        allowed_turns: Option<&HashSet<&str>>,
     ) -> String {
         let header = |omitted: usize| {
             serde_json::json!({
@@ -762,7 +783,11 @@ impl BotConversation {
             })
             .to_string()
         };
-        let mut bytes = header(self.tasks.len()).len();
+        let allowed = |task: &BoardTask| {
+            allowed_turns.is_none_or(|turns| turns.contains(task.turn_id.as_str()))
+        };
+        let task_count = self.tasks.iter().filter(|task| allowed(task)).count();
+        let mut bytes = header(task_count).len();
         if bytes > byte_limit {
             return String::new();
         }
@@ -791,6 +816,9 @@ impl BotConversation {
             .into_iter()
             .chain(current.chain(earlier).map(Arc::as_ref))
         {
+            if !allowed(task) {
+                continue;
+            }
             if !seen.insert(task.id.as_str()) {
                 continue;
             }
@@ -803,7 +831,7 @@ impl BotConversation {
             lines.push(line);
         }
 
-        let mut snapshot = header(self.tasks.len().saturating_sub(lines.len()));
+        let mut snapshot = header(task_count.saturating_sub(lines.len()));
         for line in lines {
             snapshot.push('\n');
             snapshot.push_str(&line);

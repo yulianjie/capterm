@@ -14,6 +14,10 @@ pub(crate) struct NativeCoordinatorThread {
     pub(super) used_account_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pi_session_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) opencode_created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dsh_session_binding: Option<String>,
 }
 
 pub(crate) struct NativeCoordinatorStart {
@@ -73,11 +77,7 @@ impl BotConversation {
             };
             (project.profile_id.clone(), &project.working_dir)
         };
-        if self
-            .coordinator
-            .cli
-            .is_some_and(|cli| !matches!(cli, BotCli::Codex | BotCli::Claude | BotCli::Pi))
-        {
+        if self.coordinator.cli == Some(BotCli::Custom) {
             return Ok(None);
         }
         let local_configuration = (

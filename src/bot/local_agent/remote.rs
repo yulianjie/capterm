@@ -55,9 +55,12 @@ pub(super) async fn resolve_cli(
         let (exit, output) = probe_version(connection, choice, cli, working_dir, cancel).await?;
         match exit {
             TaskExit::Exited(0) => {
+                if cli != BotCli::OpenCode {
+                    return Ok((cli, None));
+                }
                 let version =
                     opencode_config::Version::parse(&String::from_utf8_lossy(&output.stdout));
-                if cli != BotCli::OpenCode || version.is_some() {
+                if version.is_some() {
                     return Ok((cli, version));
                 }
             }
