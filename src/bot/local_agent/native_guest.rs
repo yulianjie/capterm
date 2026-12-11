@@ -203,10 +203,12 @@ impl GuestBinding {
         let expected = hex::encode(Sha256::digest(format!("{}\0{}\0", self.cwd, self.identity)));
         let cwd = shell_quote(&self.cwd);
         // Verify again inside the actual launch shell, before the CLI can read its prompt.
+        // macOS /bin/sh (Bash 3.2) misparses case patterns in nested command substitutions.
         format!(
             "{DIGEST}\nreject_binding() {{ printf '%s\\n' {} >&2; exit 124; }}\n\
+             probe_binding() (\ncreate=no\ncheck_resume=no\n{}\n)\n\
              CDPATH= cd -- {cwd} || reject_binding\n\
-             actual=$( (create=no\ncheck_resume=no\n{}\n) 2>/dev/null | digest) || reject_binding\n\
+             actual=$(probe_binding 2>/dev/null | digest) || reject_binding\n\
              test \"$(pwd -P)\" = {cwd} && test \"${{actual%% *}}\" = {expected} || reject_binding\n",
             self.tag, self.probe,
         )
@@ -336,7 +338,13 @@ mod tests {
             tag: "fixture-tag".to_owned(),
         };
         let launch = format!("{}printf 'run'", binding.guard());
-        assert_eq!(run(&launch, "secret A")?.stdout, b"run");
+        let unchanged = run(&launch, "secret A")?;
+        ensure!(
+            unchanged.status.success(),
+            "fixture launch rejected: {}",
+            String::from_utf8_lossy(&unchanged.stderr)
+        );
+        assert_eq!(unchanged.stdout, b"run");
         let changed = run(&launch, "secret B")?;
         assert!(binding.rejected_launch(
             &TaskExit::Exited(changed.status.code().unwrap() as u32),
