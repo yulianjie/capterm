@@ -617,7 +617,7 @@ impl Workbench {
                 format!("{id}-prompt"),
                 &turn.prompt,
                 turn.started_at,
-                self.flow_recipients(Some(room), &turn.prompt, p),
+                self.flow_recipients(&id, Some(room), &turn.prompt, p),
                 avatar_size,
                 p,
                 cx,
@@ -1025,6 +1025,7 @@ impl Workbench {
 
     pub(super) fn flow_recipients(
         &self,
+        id: &str,
         room: Option<&BotConversation>,
         text: &str,
         p: Palette,
@@ -1033,6 +1034,7 @@ impl Workbench {
             .and_then(|room| room.direct_bot_id.as_ref())
             .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
         {
+            let name = format!("@{}", bot.name);
             return row()
                 .gap(px(4.))
                 .min_w_0()
@@ -1043,7 +1045,13 @@ impl Workbench {
                     16.,
                     p,
                 ))
-                .child(muted(format!("@{}", bot.name), p).truncate());
+                .child(
+                    muted(name.clone(), p)
+                        .id(format!("{id}-recipients"))
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(bot_text_tooltip(name)),
+                );
         }
         if let Ok(addressed) = parse_message(text, None, &self.bot_store.bots) {
             if addressed.everyone {
@@ -1060,9 +1068,13 @@ impl Workbench {
                     .map(|bot| format!("@{}", bot.name))
                     .collect::<Vec<_>>()
                     .join(" ");
-                return row()
-                    .min_w_0()
-                    .child(muted(caption, p).min_w_0().truncate());
+                return row().min_w_0().child(
+                    muted(caption.clone(), p)
+                        .id(format!("{id}-recipients"))
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(bot_text_tooltip(caption)),
+                );
             }
         }
         row()
@@ -1121,12 +1133,24 @@ impl Workbench {
                                 .h(px(22.))
                                 .min_w_0()
                                 .gap(px(8.))
-                                .child(copyable_text(
-                                    format!("{id}-author"),
-                                    "复制助手名称",
-                                    task.bot_name.clone(),
-                                    |name| heading(name).text_size(ui_text(13.)).flex_shrink_0(),
-                                ))
+                                .child(
+                                    selectable_bot_text(
+                                        format!("{id}-author"),
+                                        task.bot_name.clone(),
+                                        |name| {
+                                            heading(name)
+                                                .text_size(ui_text(13.))
+                                                .max_w(relative(0.58))
+                                        },
+                                    )
+                                    .tooltip(bot_text_tooltip(task.bot_name.clone()))
+                                    .context_menu({
+                                        let name = task.bot_name.clone();
+                                        move |menu, _, _| {
+                                            menu.item(copy_text_item("复制助手名称", name.clone()))
+                                        }
+                                    }),
+                                )
                                 .child(self.flow_task_chip(room, task, kind, p, cx))
                                 .when(at != u64::MAX, |header| {
                                     header.children(flow_time(at, "%H:%M:%S").map(|time| {
@@ -1366,6 +1390,9 @@ impl Workbench {
                             .border_color(status_color.opacity(0.40))
                             .child(
                                 flow_card_header()
+                                    .flex_wrap()
+                                    .gap_y(px(2.))
+                                    .py(px(5.))
                                     .child(flow_task_status(
                                         TaskStatus::from(turn.status),
                                         false,
@@ -1373,9 +1400,10 @@ impl Workbench {
                                     ))
                                     .child(
                                         heading(format!("第 {number} 轮汇总"))
+                                            .flex_shrink_0()
                                             .text_color(status_color),
                                     )
-                                    .child(muted(summary.to_owned(), p).min_w_0().truncate()),
+                                    .child(muted(summary.to_owned(), p)),
                             )
                             .child(
                                 col()
@@ -1387,10 +1415,18 @@ impl Workbench {
                                         let room_id = room.id.clone();
                                         let task_id = task.id.clone();
                                         let bot = task.bot_id.clone();
-                                        let result = task
-                                            .progress
-                                            .as_deref()
-                                            .or_else(|| task.detail.as_deref())
+                                        let issue_color = bot_task_issue_color(task.status, p);
+                                        let progress = task.progress.as_deref();
+                                        let detail = task.detail.as_deref();
+                                        let reports = if issue_color.is_some() {
+                                            [detail, progress]
+                                        } else {
+                                            [progress, detail]
+                                        };
+                                        let result: SharedString = reports
+                                            .into_iter()
+                                            .flatten()
+                                            .find(|text| !text.trim().is_empty())
                                             .or_else(|| {
                                                 self.flow_task_run(room, task).and_then(|run| {
                                                     visible_run_reply(
@@ -1401,12 +1437,16 @@ impl Workbench {
                                                     .find(|line| !line.trim().is_empty())
                                                 })
                                             })
-                                            .unwrap_or(&task.title);
+                                            .unwrap_or(&task.title)
+                                            .to_owned()
+                                            .into();
                                         row()
+                                            .items_start()
                                             .min_h(px(20.))
                                             .gap(px(6.))
-                                            .min_w_0()
-                                            .child(flow_task_status(task.status, false, p))
+                                            .child(
+                                                flow_task_status(task.status, false, p).h(px(19.)),
+                                            )
                                             .child(
                                                 Button::new(format!("result-{task_id}"))
                                                     .ghost()
@@ -1433,52 +1473,49 @@ impl Workbench {
                                             )
                                             .child(
                                                 div()
+                                                    .id(format!("result-text-{}", task.id))
+                                                    .flex_1()
                                                     .text_size(ui_text(12.5))
+                                                    .line_height(ui_text(19.))
+                                                    .text_color(issue_color.unwrap_or(p.ink))
                                                     .min_w_0()
-                                                    .truncate()
-                                                    .child(excerpt(result, 160)),
+                                                    .line_clamp(if issue_color.is_some() {
+                                                        2
+                                                    } else {
+                                                        1
+                                                    })
+                                                    .text_ellipsis()
+                                                    .child(result.clone())
+                                                    .tooltip(bot_text_tooltip(result)),
                                             )
                                     })),
                             )
                             .when(!steps.is_empty(), |card| {
                                 card.child(
-                                    row()
-                                        .gap(px(6.))
-                                        .flex_wrap()
+                                    col()
+                                        .gap(px(5.))
                                         .border_t_1()
                                         .border_color(p.line)
                                         .px(px(12.))
-                                        .py(px(6.))
-                                        .child(muted("下一步", p))
+                                        .py(px(8.))
+                                        .child(
+                                            row()
+                                                .gap(px(8.))
+                                                .flex_wrap()
+                                                .child(heading("下一步"))
+                                                .when(!room.archived, |row| {
+                                                    row.child(muted("点击填入输入栏", p))
+                                                }),
+                                        )
                                         .children(steps.into_iter().enumerate().map(
                                             |(index, step)| {
-                                                let step = step.to_owned();
-                                                button(
+                                                self.bot_summary_step(
                                                     format!("{id}-step-{index}"),
-                                                    step.clone(),
+                                                    step,
+                                                    room.archived,
                                                     p,
+                                                    cx,
                                                 )
-                                                .h(px(22.))
-                                                .max_w(px(260.))
-                                                .tooltip("填入输入栏")
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        view.bot_ui.composer.update(
-                                                            cx,
-                                                            |input, cx| {
-                                                                let draft = input.value();
-                                                                let value =
-                                                                    if draft.trim().is_empty() {
-                                                                        step.clone()
-                                                                    } else {
-                                                                        format!("{draft}\n{step}")
-                                                                    };
-                                                                input.set_value(value, window, cx);
-                                                            },
-                                                        );
-                                                        view.focus_bot_composer(window, cx);
-                                                    },
-                                                ))
                                             },
                                         )),
                                 )
@@ -1503,6 +1540,68 @@ impl Workbench {
             )
     }
 
+    fn bot_summary_step(
+        &self,
+        id: String,
+        step: &str,
+        archived: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let step: SharedString = step.to_owned().into();
+        let label = message_text(step.clone(), p.ink).line_height(ui_text(18.));
+        let container = div().id(format!("{id}-preview")).w_full().min_w_0();
+        if archived {
+            return container.child(label.px(px(10.)).py(px(5.)));
+        }
+
+        container.tooltip(bot_text_tooltip(step.clone())).child(
+            Button::new(id)
+                .ghost()
+                .w_full()
+                .min_w_0()
+                .h_auto()
+                .min_h(px(30.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.raised)
+                .cursor_pointer()
+                .accessibility_label(format!("填入输入栏：{step}"))
+                .child(
+                    row()
+                        .w_full()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(label.flex_1())
+                        .child(div().flex_shrink_0().mt(px(2.)).child(icon(
+                            IconName::Pencil,
+                            13.,
+                            p.accent,
+                        ))),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.bot_ui.composer.update(cx, |input, cx| {
+                        let draft = input.value();
+                        let end = draft.encode_utf16().count();
+                        if draft.trim().is_empty() {
+                            input.replace_text_in_range(Some(0..end), &step, window, cx);
+                        } else {
+                            input.replace_text_in_range(
+                                Some(end..end),
+                                &format!("\n{step}"),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                    view.focus_bot_composer(window, cx);
+                })),
+        )
+    }
+
     fn bot_turn_system_event(
         &self,
         room: &BotConversation,
@@ -1515,14 +1614,19 @@ impl Workbench {
         row()
             .ml(px(inset))
             .gap(px(8.))
-            .h(px(18.))
-            .min_w_0()
-            .child(icon(IconName::Info, 14., p.muted))
+            .items_start()
+            .min_h(px(20.))
             .child(
-                muted(event.message.clone(), p)
+                div()
+                    .flex_shrink_0()
+                    .mt(px(3.))
+                    .child(icon(IconName::Info, 14., p.muted)),
+            )
+            .child(
+                message_text(event.message.clone(), p.muted)
+                    .flex_1()
                     .text_size(ui_text(12.))
-                    .min_w_0()
-                    .truncate(),
+                    .line_height(ui_text(19.)),
             )
             .when_some(
                 event

@@ -30,6 +30,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::bot::attachments::{ImageAttachment, image_message};
+use crate::bot::board::TaskStatus;
 use crate::bot::conversation::{MainTurn, mention, parse_message};
 use crate::bot::{
     ActivityKind, BotActivity, BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus,
@@ -645,6 +646,14 @@ fn bot_status_color(status: BotRunStatus, p: Palette) -> Hsla {
     }
 }
 
+fn bot_task_issue_color(status: TaskStatus, p: Palette) -> Option<Hsla> {
+    match status {
+        TaskStatus::Failed => Some(p.danger),
+        TaskStatus::Interrupted => Some(p.warn),
+        _ => None,
+    }
+}
+
 fn mention_query<'a>(text: &'a str, selection: &Range<usize>) -> Option<(Range<usize>, &'a str)> {
     if !selection.is_empty() {
         return None;
@@ -685,6 +694,25 @@ fn message_text(text: impl IntoElement, color: Hsla) -> Div {
         .line_height(ui_text(21.))
         .text_color(color)
         .child(text)
+}
+
+fn bot_text_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |window, cx| {
+        let max_width = px(440.).min(window.viewport_size().width - px(48.));
+        let text = text.clone();
+        Tooltip::element(move |_, _| {
+            div()
+                .max_w(max_width)
+                .whitespace_normal()
+                .text_size(ui_text(12.))
+                .line_height(ui_text(18.))
+                .child(text.clone())
+        })
+        .px(px(9.))
+        .py(px(5.))
+        .build(window, cx)
+    }
 }
 
 #[derive(Clone, Copy)]

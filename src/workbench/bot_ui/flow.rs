@@ -356,12 +356,16 @@ impl Workbench {
         let header = if let Some(room) = thread.filter(|room| room.archived) {
             let id = room.id.clone();
             header
-                .child(copyable_text(
-                    "bot-room-title",
-                    "复制会话名称",
-                    room.title.clone(),
-                    |title| heading(title).text_size(ui_text(14.)),
-                ))
+                .child(
+                    selectable_bot_text("bot-room-title", room.title.clone(), |title| {
+                        heading(title).text_size(ui_text(14.))
+                    })
+                    .tooltip(bot_text_tooltip(room.title.clone()))
+                    .context_menu({
+                        let title = room.title.clone();
+                        move |menu, _, _| menu.item(copy_text_item("复制会话名称", title.clone()))
+                    }),
+                )
                 .child(flow_dm_chip(IconName::Archive, "已归档".into(), p).flex_shrink_0())
                 .child(div().flex_1().min_w_0())
                 .child(
@@ -464,6 +468,7 @@ impl Workbench {
             selectable_bot_text("bot-room-title", name.clone(), |text| {
                 heading(text).text_size(ui_text(14.))
             })
+            .tooltip(bot_text_tooltip(name.clone()))
             .on_click(cx.listener(move |view, event, window, cx| {
                 if !selecting_bot_text(event, window, cx) {
                     view.rename_bot_room(&id, window, cx);
@@ -595,12 +600,18 @@ impl Workbench {
             .child(
                 col()
                     .min_w_0()
-                    .child(copyable_text(
-                        "bot-dm-name",
-                        "复制助手名称",
-                        bot.name.clone(),
-                        |name| heading(name).text_size(ui_text(14.)).truncate(),
-                    ))
+                    .child(
+                        selectable_bot_text("bot-dm-name", bot.name.clone(), |name| {
+                            heading(name).text_size(ui_text(14.))
+                        })
+                        .tooltip(bot_text_tooltip(bot.name.clone()))
+                        .context_menu({
+                            let name = bot.name.clone();
+                            move |menu, _, _| {
+                                menu.item(copy_text_item("复制助手名称", name.clone()))
+                            }
+                        }),
+                    )
                     .child(
                         row()
                             .min_w_0()
@@ -910,6 +921,7 @@ impl Workbench {
             .bg(p.hover)
             .cursor_pointer()
             .hover(|style| style.bg(p.line))
+            .tooltip(bot_text_tooltip(format!("{sequence} {title}")))
             .on_click(cx.listener(move |view, event, window, cx| {
                 if !selecting_bot_text(event, window, cx) {
                     cx.stop_propagation();

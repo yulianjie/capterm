@@ -470,14 +470,28 @@ impl Workbench {
                                 .on_click(toggle_all)
                         })
                         .child(flow_task_status(task.status, true, p))
-                        .child(muted(summary.join(" · "), p).flex_shrink_0())
-                        .when_some(detail, |head, text| {
-                            head.child(muted(text.to_owned(), p).min_w_0().truncate())
-                        })
-                        .child(div().flex_1())
+                        .child(muted(summary.join(" · "), p).flex_1().min_w_0())
                         .when(entry_count > 0, |head| {
                             head.child(flow_chevron(show_all, p))
                         }),
+                )
+                .when_some(
+                    detail.filter(|text| !text.trim().is_empty()),
+                    |card, text| {
+                        let text: SharedString = text.to_owned().into();
+                        let color = bot_task_issue_color(task.status, p).unwrap_or(p.muted);
+                        card.child(
+                            message_text(text.clone(), color)
+                                .id(format!("{card_id}-detail"))
+                                .px(px(10.))
+                                .pb(px(6.))
+                                .text_size(ui_text(12.))
+                                .line_height(ui_text(18.))
+                                .line_clamp(3)
+                                .text_ellipsis()
+                                .tooltip(bot_text_tooltip(text)),
+                        )
+                    },
                 )
                 .when(show_all && entry_count > 0, |card| {
                     card.child(flow_activity_lines(
@@ -520,13 +534,16 @@ impl Workbench {
                     .child(flow_task_status(task.status, false, p))
                     .child(
                         div()
+                            .id(format!("{card_id}-current"))
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(if waiting { p.warn } else { p.ink })
                             .when(command, |label| {
                                 label.font_family(Theme::global(cx).mono_font_family.clone())
                             })
-                            .child(now.to_owned()),
+                            .child(now.to_owned())
+                            .tooltip(bot_text_tooltip(now.to_owned())),
                     )
                     .when(waiting, |head| {
                         head.child(
@@ -541,34 +558,31 @@ impl Workbench {
                             )),
                         )
                     })
-                    .child(div().flex_1().min_w_0())
                     .when(width >= 640., |head| {
                         head.children(
                             run.filter(|run| !run.target.is_empty() || !run.working_dir.is_empty())
                                 .map(|run| {
-                                    muted(
-                                        match self
-                                            .bot_store
-                                            .bots
-                                            .iter()
-                                            .find(|bot| bot.id == task.bot_id)
-                                        {
-                                            Some(bot) => format!(
-                                                "{}:{}",
-                                                self.bot_host_label(bot),
-                                                run.working_dir
-                                            ),
-                                            None if run.target.is_empty() => {
-                                                run.working_dir.clone()
-                                            }
-                                            None => format!("{}:{}", run.target, run.working_dir),
-                                        },
-                                        p,
-                                    )
-                                    .font_family(Theme::global(cx).mono_font_family.clone())
-                                    .max_w(px(180.))
-                                    .min_w_0()
-                                    .truncate()
+                                    let target = match self
+                                        .bot_store
+                                        .bots
+                                        .iter()
+                                        .find(|bot| bot.id == task.bot_id)
+                                    {
+                                        Some(bot) => format!(
+                                            "{}:{}",
+                                            self.bot_host_label(bot),
+                                            run.working_dir
+                                        ),
+                                        None if run.target.is_empty() => run.working_dir.clone(),
+                                        None => format!("{}:{}", run.target, run.working_dir),
+                                    };
+                                    muted(target.clone(), p)
+                                        .id(format!("{card_id}-target"))
+                                        .font_family(Theme::global(cx).mono_font_family.clone())
+                                        .max_w(px(180.))
+                                        .min_w_0()
+                                        .truncate()
+                                        .tooltip(bot_text_tooltip(target))
                                 }),
                         )
                     })
@@ -742,8 +756,13 @@ impl Workbench {
             || {
                 row()
                     .gap(px(6.))
-                    .child(icon(IconName::Server, 13., p.muted))
-                    .child(muted(location.clone(), p).min_w_0().truncate())
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(IconName::Server, 13., p.muted)),
+                    )
+                    .child(muted(location.clone(), p).flex_1().whitespace_normal())
             },
             |bot| self.bot_route_line(bot, p),
         );
@@ -785,19 +804,27 @@ impl Workbench {
                 flow_card_header()
                     .min_h(px(34.))
                     .px(px(12.))
+                    .py(px(4.))
                     .child(flow_task_status(TaskStatus::WaitingUser, false, p))
-                    .child(heading(headline).text_color(p.warn))
-                    .children(
+                    .child(heading(headline).text_color(p.warn).flex_shrink_0())
+                    .child(
                         question
                             .topic
                             .as_ref()
-                            .map(|topic| muted(format!("· {topic}"), p).min_w_0().truncate()),
+                            .filter(|topic| !topic.is_empty())
+                            .map_or_else(
+                                || div().flex_1(),
+                                |topic| {
+                                    muted(topic.clone(), p)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                },
+                            ),
                     )
-                    .child(div().flex_1())
-                    .children(
-                        waiting_since
-                            .map(|at| muted(format!("等待 {}", flow_long_elapsed(at, None)), p)),
-                    ),
+                    .children(waiting_since.map(|at| {
+                        muted(format!("等待 {}", flow_long_elapsed(at, None)), p).flex_shrink_0()
+                    })),
             )
             .child(copyable_text(
                 format!("{id}-question"),
@@ -818,63 +845,76 @@ impl Workbench {
                     cx,
                 )))
             })
-            .when(!location.is_empty() || trace.is_some(), |card| {
-                card.child(
-                    flow_card(p)
-                        .mx(px(12.))
-                        .mt(px(8.))
-                        .rounded(px(6.))
-                        .bg(p.base)
-                        .when(!location.is_empty(), |context| {
-                            context.child(
-                                row()
-                                    .min_h(px(26.))
-                                    .gap(px(6.))
-                                    .py(px(3.))
-                                    .px(px(9.))
-                                    .child(route)
-                                    .child(div().flex_1())
-                                    .child(
-                                        muted(directory.to_owned(), p)
-                                            .font_family(Theme::global(cx).mono_font_family.clone())
-                                            .min_w_0()
-                                            .truncate(),
-                                    ),
-                            )
-                        })
-                        .when_some(trace, |body, trace| {
-                            body.child(
-                                col()
-                                    .px(px(9.))
-                                    .py(px(5.))
-                                    .border_t_1()
-                                    .border_color(p.line)
-                                    .when(
-                                        provided_trace.is_none() && log_excerpt.is_some(),
-                                        |trace| trace.child(muted("CLI 日志", p)),
-                                    )
-                                    .children(excerpt(trace, 900).lines().enumerate().map(
-                                        |(index, line)| {
-                                            let note = index == 0
-                                                && (line.starts_with("-- ")
-                                                    || line.starts_with("CLI 日志"));
-                                            message_text(
-                                                line.to_owned(),
-                                                if note { p.muted } else { p.ink },
-                                            )
-                                            .when(!note, |line| {
-                                                line.font_family(
-                                                    Theme::global(cx).mono_font_family.clone(),
+            .when(
+                !location.is_empty() || !directory.is_empty() || trace.is_some(),
+                |card| {
+                    card.child(
+                        flow_card(p)
+                            .mx(px(12.))
+                            .mt(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.base)
+                            .when(!location.is_empty() || !directory.is_empty(), |context| {
+                                context.child(
+                                    col()
+                                        .min_h(px(26.))
+                                        .gap(px(3.))
+                                        .py(px(5.))
+                                        .px(px(9.))
+                                        .when(!location.is_empty(), |meta| meta.child(route))
+                                        .when(!directory.is_empty(), |meta| {
+                                            meta.child(copyable_text(
+                                                format!("{id}-directory"),
+                                                "复制工作目录",
+                                                directory.to_owned(),
+                                                |text| {
+                                                    message_text(text, p.muted)
+                                                        .font_family(
+                                                            Theme::global(cx)
+                                                                .mono_font_family
+                                                                .clone(),
+                                                        )
+                                                        .text_size(ui_text(11.5))
+                                                        .line_height(ui_text(17.))
+                                                },
+                                            ))
+                                        }),
+                                )
+                            })
+                            .when_some(trace, |body, trace| {
+                                body.child(
+                                    col()
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_t_1()
+                                        .border_color(p.line)
+                                        .when(
+                                            provided_trace.is_none() && log_excerpt.is_some(),
+                                            |trace| trace.child(muted("CLI 日志", p)),
+                                        )
+                                        .children(excerpt(trace, 900).lines().enumerate().map(
+                                            |(index, line)| {
+                                                let note = index == 0
+                                                    && (line.starts_with("-- ")
+                                                        || line.starts_with("CLI 日志"));
+                                                message_text(
+                                                    line.to_owned(),
+                                                    if note { p.muted } else { p.ink },
                                                 )
-                                            })
-                                            .text_size(ui_text(if note { 11.5 } else { 12. }))
-                                            .line_height(ui_text(18.))
-                                        },
-                                    )),
-                            )
-                        }),
-                )
-            })
+                                                .when(!note, |line| {
+                                                    line.font_family(
+                                                        Theme::global(cx).mono_font_family.clone(),
+                                                    )
+                                                })
+                                                .text_size(ui_text(if note { 11.5 } else { 12. }))
+                                                .line_height(ui_text(18.))
+                                            },
+                                        )),
+                                )
+                            }),
+                    )
+                },
+            )
             .when(!archived, |card| {
                 card.child(self.bot_flow_question_options(room, task, question, p, cx))
             })
@@ -949,23 +989,21 @@ impl Workbench {
                             },
                         )),
                     )
-                    .when(!minimal || system || archived, |footer| {
-                        footer.child(
-                            flow_link(
-                                format!("{id}-logs"),
-                                "查看 CLI 日志",
-                                IconName::ScrollText,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.open_bot_task_logs(
-                                        &bot_id, &logs_room, &logs_task, window, cx,
-                                    );
-                                },
-                            )),
+                    .child(
+                        flow_link(
+                            format!("{id}-logs"),
+                            "查看 CLI 日志",
+                            IconName::ScrollText,
+                            p,
                         )
-                    })
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.open_bot_task_logs(
+                                    &bot_id, &logs_room, &logs_task, window, cx,
+                                );
+                            },
+                        )),
+                    )
                     .child(div().flex_1())
                     .when(
                         !archived
@@ -1004,39 +1042,77 @@ impl Workbench {
         row()
             .gap(px(6.))
             .px(px(12.))
-            .pt(px(8.))
+            .when(!options.is_empty() || question.system, |row| row.pt(px(8.)))
             .flex_wrap()
-            .children(options.into_iter().map(|(index, option)| {
-                let room = room.id.clone();
-                let task = task.id.clone();
-                let answer = option.clone();
-                let option_id = format!("{id}-answer-{index}");
-                let recommended = question.recommended.as_ref() == Some(option);
-                let button = if recommended {
-                    primary(option_id, option.clone(), p).child(
-                        div()
-                            .rounded(px(4.))
-                            .px(px(4.))
-                            .bg(p.primary_text.opacity(0.2))
-                            .text_size(ui_text(10.))
-                            .child("推荐"),
-                    )
-                } else if index == 0 && question.system {
-                    primary(option_id, option.clone(), p)
-                } else {
-                    button(option_id, option.clone(), p)
-                        .bg(p.raised)
-                        .border_color(p.line_strong)
-                };
-                button
-                    .h(px(30.))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Err(error) = view.answer_bot_task(&room, &task, &answer, window, cx)
-                        {
-                            view.show_bot_ui_error(error, cx);
-                        }
-                    }))
-            }))
+            .children(
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, (index, option))| {
+                        let room = room.id.clone();
+                        let task = task.id.clone();
+                        let answer = option.clone();
+                        let option_id = format!("{id}-answer-{index}");
+                        let recommended = question.recommended.as_ref() == Some(option);
+                        let emphasized = recommended || (position == 0 && question.system);
+                        Button::new(option_id)
+                            .border_1()
+                            .when(emphasized, |button| {
+                                button
+                                    .primary()
+                                    .border_color(p.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!emphasized, |button| {
+                                button.ghost().bg(p.raised).border_color(p.line_strong)
+                            })
+                            .max_w_full()
+                            .min_w_0()
+                            .min_h(px(30.))
+                            .h_auto()
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .accessibility_label(if recommended {
+                                format!("推荐：{option}")
+                            } else {
+                                option.clone()
+                            })
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_size(ui_text(12.))
+                                            .line_height(ui_text(18.))
+                                            .child(option.clone()),
+                                    )
+                                    .when(recommended, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .rounded(px(4.))
+                                                .px(px(4.))
+                                                .bg(p.primary_text.opacity(0.2))
+                                                .text_size(ui_text(10.))
+                                                .line_height(ui_text(18.))
+                                                .child("推荐"),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Err(error) =
+                                    view.answer_bot_task(&room, &task, &answer, window, cx)
+                                {
+                                    view.show_bot_ui_error(error, cx);
+                                }
+                            }))
+                    }),
+            )
             .when(question.system && !question.limit_approval, |actions| {
                 let choices: Vec<_> = room
                     .members
@@ -1240,10 +1316,14 @@ pub(super) fn flow_activity_lines(
                 text.lines().next().unwrap_or_default()
             };
             row()
+                .id(format!("{id}-entry-row-{index}"))
                 .px(px(10.))
                 .gap(px(8.))
                 .min_h(px(24.))
                 .flex_shrink_0()
+                .when(!timeline, |row| {
+                    row.tooltip(bot_text_tooltip(text.to_owned()))
+                })
                 .when(timeline, |row| {
                     row.child(
                         muted(flow_time(event.at, "%H:%M:%S").unwrap_or_default(), p)

@@ -564,15 +564,22 @@ impl Workbench {
         let room_id = room.id.clone();
         let bot_id = task.bot_id.clone();
         let title = task_title(task);
+        let issue_color = bot_task_issue_color(task.status, p);
         let detail = task
-            .question
+            .detail
             .as_ref()
-            .filter(|question| question.answer.is_none())
-            .map(|question| {
-                format!(
-                    "等待你：{}",
-                    question.topic.as_deref().unwrap_or(&question.question)
-                )
+            .filter(|detail| issue_color.is_some() && !detail.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                task.question
+                    .as_ref()
+                    .filter(|question| question.answer.is_none())
+                    .map(|question| {
+                        format!(
+                            "等待你：{}",
+                            question.topic.as_deref().unwrap_or(&question.question)
+                        )
+                    })
             })
             .or_else(|| match &task.caller {
                 TaskCaller::Assistant { bot_name, .. } => Some(format!("由 {bot_name} 转派")),
@@ -601,6 +608,7 @@ impl Workbench {
         };
         let elapsed = task_elapsed(room, task);
         let status = task.status;
+        let tooltip = format!("#{} {title}\n{label} · {}\n{detail}", task.seq, status.label());
         row()
             .id(format!("bot-panel-task-{id}"))
             .group("bot-task-row")
@@ -616,6 +624,7 @@ impl Workbench {
             .when(selected, |el| el.bg(p.tint))
             .hover(|style| style.bg(if selected { p.tint } else { p.hover }))
             .cursor_pointer()
+            .tooltip(bot_text_tooltip(tooltip))
             .when(nested > 0, |el| {
                 el.child(
                     div()
@@ -664,9 +673,9 @@ impl Workbench {
                                     row()
                                         .id(format!("bot-task-owner-{id}"))
                                         .gap(px(5.))
-                                        .flex_shrink_0()
+                                        .max_w(relative(if detail.is_empty() { 1. } else { 0.48 }))
                                         .child(self.panel_task_avatar(task, 16., p))
-                                        .child(copyable_text("bot-task-row-owner", "复制助手名称", label.clone(), |name| panel_text(name, 11.5, p.muted)))
+                                        .child(copyable_text("bot-task-row-owner", "复制助手名称", label.clone(), |name| panel_text(name, 11.5, p.muted).min_w_0().truncate()))
                                         .on_click(move |event, window, cx| {
                                             if !selecting_bot_text(event, window, cx) {
                                                 cx.stop_propagation();
@@ -684,7 +693,7 @@ impl Workbench {
                                 )
                             })
                             .when(direct, |el| {
-                                el.child(copyable_text("bot-task-row-room", "复制会话名称", label, |title| panel_text(title, 11.5, p.muted).min_w_0().truncate()))
+                                el.child(copyable_text("bot-task-row-room", "复制会话名称", label, |title| panel_text(title, 11.5, p.muted).min_w_0().max_w(relative(if detail.is_empty() { 1. } else { 0.48 })).truncate()))
                             })
                             .when(!detail.is_empty(), |el| {
                                 el.child(panel_subtle("·", p)).child(
@@ -694,7 +703,7 @@ impl Workbench {
                                         if status == TaskStatus::WaitingUser {
                                             p.warn
                                         } else {
-                                            p.dim
+                                            issue_color.unwrap_or(p.dim)
                                         },
                                     )
                                     .min_w_0()

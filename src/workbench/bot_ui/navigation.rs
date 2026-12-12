@@ -743,6 +743,11 @@ impl Workbench {
                 .is_some_and(|n| *n < room.tasks.len() + room.runs.len() + room.turns.len());
         let title = room.title.clone();
         let copy_title = title.clone();
+        let tooltip = if preview.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{preview}")
+        };
         let avatar = div().relative().flex_shrink_0().child(self.group_avatar(
             room,
             if rail { 32. } else { 28. },
@@ -837,7 +842,7 @@ impl Workbench {
                         })),
                 )
             })
-            .tooltip(move |w, c| Tooltip::new(title.clone()).build(w, c))
+            .tooltip(bot_text_tooltip(tooltip))
             .on_click(cx.listener(move |v, _, w, c| v.select_bot_thread(id.clone(), w, c)))
             .context_menu(move |m, _, _| {
                 let a = menu_id.clone();

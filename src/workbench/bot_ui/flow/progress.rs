@@ -80,7 +80,22 @@ impl Workbench {
         });
         let limit = if height >= 760. { 4 } else { 2 };
         let remaining = active.len().saturating_sub(limit);
-        let elapsed = flow_elapsed(turn.started_at, None);
+        let (phase, phase_label, phase_color) =
+            if running > 0 || (turn.status.is_running() && waiting + queued == 0) {
+                (
+                    TaskStatus::Running,
+                    format!("运行中 {}", flow_elapsed(turn.started_at, None)),
+                    p.accent,
+                )
+            } else if waiting > 0 {
+                (
+                    TaskStatus::WaitingUser,
+                    format!("{waiting} 项等待你"),
+                    p.warn,
+                )
+            } else {
+                (TaskStatus::Queued, format!("{queued} 项待执行"), p.muted)
+            };
         let header = row()
             .h(px(36.))
             .gap(px(9.))
@@ -116,17 +131,19 @@ impl Workbench {
                     row()
                         .gap(px(5.))
                         .flex_shrink_0()
-                        .child(bot_state_icon(IconName::LoaderCircle, 13., p.accent))
+                        .child(flow_task_status(phase, false, p))
                         .child(
-                            muted(format!("运行中 {elapsed}"), p)
-                                .text_color(p.accent)
+                            muted(phase_label, p)
+                                .text_color(phase_color)
                                 .text_size(ui_text(12.)),
                         ),
                 )
             })
             .children(status_counts.into_iter().filter_map(|(status, count)| {
-                (count > 0).then(|| {
+                let shown_in_heading = !parallel && phase == status && phase != TaskStatus::Running;
+                (count > 0 && !shown_in_heading).then(|| {
                     row()
+                        .id(format!("bot-progress-count-{}", status.label()))
                         .gap(px(4.))
                         .flex_shrink_0()
                         .child(flow_task_status(status, false, p))
@@ -146,6 +163,7 @@ impl Workbench {
                             })
                             .text_size(ui_text(11.5)),
                         )
+                        .tooltip(bot_text_tooltip(format!("{count} 项{}", status.label())))
                 })
             }));
         strip
@@ -277,25 +295,19 @@ impl Workbench {
             flow_running_command(run)
                 .or_else(|| visible_run_activity(run, self.settings.bot_stream_replies).next_back())
         });
+        let pending_question = task.question.as_ref().filter(|q| q.answer.is_none());
         let action = if waiting {
-            task.question
-                .as_ref()
-                .filter(|q| q.answer.is_none())
-                .map_or_else(
-                    || "等待你".to_owned(),
-                    |question| {
-                        format!(
-                            "等待你：{}",
-                            question.topic.as_deref().unwrap_or(&question.question)
-                        )
-                    },
-                )
+            pending_question.map_or_else(
+                || "等待你".to_owned(),
+                |question| {
+                    format!(
+                        "等待你：{}",
+                        question.topic.as_deref().unwrap_or(&question.question)
+                    )
+                },
+            )
         } else if let Some(action) = latest {
-            flow_activity_text(action)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+            flow_activity_text(action).to_owned()
         } else {
             deps.or_else(|| task.progress.clone())
                 .unwrap_or_else(|| task.status.label().to_owned())
@@ -305,6 +317,9 @@ impl Workbench {
         let room_id = room.id.clone();
         let task_id = task.id.clone();
         let question_id = task.id.clone();
+        let tooltip_action = pending_question
+            .filter(|_| waiting)
+            .map_or(action.as_str(), |question| question.question.as_str());
         row()
             .id(format!("bot-progress-lane-{}", task.id))
             .h(px(30.))
@@ -313,6 +328,10 @@ impl Workbench {
             .min_w_0()
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
+            .tooltip(bot_text_tooltip(format!(
+                "#{} {} · {}\n{}",
+                task.seq, task.title, task.bot_name, tooltip_action
+            )))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if right_docked {
                     view.open_bot_inspector(&bot_id, Some(&room_id), Some(&task_id), window, cx);
@@ -348,7 +367,7 @@ impl Workbench {
                     .flex_1()
                     .child(flow_task_status(task.status, false, p))
                     .child(
-                        muted(action, p)
+                        muted(action.lines().next().unwrap_or_default().to_owned(), p)
                             .text_size(ui_text(12.))
                             .min_w_0()
                             .truncate()

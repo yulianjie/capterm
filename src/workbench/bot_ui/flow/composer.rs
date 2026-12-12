@@ -59,12 +59,14 @@ impl Workbench {
             row()
                 .min_w_0()
                 .gap(px(6.))
-                .child(muted("回复", p))
+                .child(muted("回复", p).flex_shrink_0())
                 .child(
                     muted(name.clone(), p)
+                        .id("bot-composer-reply-recipient")
                         .text_color(p.ink)
                         .min_w_0()
-                        .truncate(),
+                        .truncate()
+                        .tooltip(bot_text_tooltip(name.clone())),
                 )
                 .children(selected_task.map(|task| flow_id(task.seq, p, cx)))
         } else {
@@ -83,13 +85,20 @@ impl Workbench {
                 .min_w_0()
                 .child(muted("发送给", p).flex_shrink_0())
                 .child(
-                    self.flow_recipients(thread, &value, p)
+                    self.flow_recipients("bot-composer", thread, &value, p)
                         .px(px(5.))
                         .h(px(20.))
                         .rounded_full()
                         .bg(p.hover),
                 )
-                .child(muted(suffix, p).min_w_0().truncate())
+                .child(
+                    muted(suffix, p)
+                        .id("bot-composer-routing")
+                        .min_w_0()
+                        .max_w(relative(0.45))
+                        .truncate()
+                        .tooltip(bot_text_tooltip(suffix)),
+                )
         };
         let model_value = self.bot_ui.model.read(cx).value();
         let model_bot = direct.cloned().or_else(|| {
@@ -255,7 +264,12 @@ impl Workbench {
                             })
                             .child(div().flex_1())
                             .when(!minimal && height >= 600., |row| {
-                                row.child(muted("Enter 发送 · Shift+Enter 换行", p).truncate())
+                                row.child(
+                                    muted("Enter 发送 · Shift+Enter 换行", p)
+                                        .max_w(relative(0.36))
+                                        .min_w_0()
+                                        .truncate(),
+                                )
                             }),
                     )
                     .child(

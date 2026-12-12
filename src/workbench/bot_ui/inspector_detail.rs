@@ -36,11 +36,18 @@ impl Workbench {
         let avatar_owner = cx.weak_entity();
         let selected_avatar = task.avatar.clone();
         let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
+        let issue_color = bot_task_issue_color(task.status, p);
         let description = task
-            .question
+            .detail
             .as_ref()
-            .filter(|question| question.answer.is_none())
-            .map(|question| question.question.clone())
+            .filter(|detail| issue_color.is_some() && !detail.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                task.question
+                    .as_ref()
+                    .filter(|question| question.answer.is_none())
+                    .map(|question| question.question.clone())
+            })
             .or_else(|| panel_task_report(task))
             .or_else(|| task.progress.clone())
             .or_else(|| task.detail.clone());
@@ -87,6 +94,7 @@ impl Workbench {
         let (stop_room, stop_task, stop_run) =
             (room.id.clone(), task.id.clone(), task.run_id.clone());
         let run_id = run.and_then(|run| run.native_session_id());
+        let title = task_title(task);
         let default_source =
             model.is_some() && bot.is_some_and(|bot| model == Some(bot.default_model.as_str()));
         col()
@@ -103,14 +111,16 @@ impl Workbench {
                     .child(self.bot_task_back(p, cx))
                     .child(
                         row()
+                            .id("bot-detail-heading")
                             .gap(px(6.))
                             .flex_1()
                             .min_w_0()
+                            .tooltip(bot_text_tooltip(title.clone()))
                             .child(status_glyph(task.status, 14., p))
                             .child(copyable_text("bot-detail-sequence", "复制任务编号", format!("#{}", task.seq), |text| {
                                 panel_mono(text, 12., p.dim).flex_shrink_0()
                             }))
-                            .child(copyable_text("bot-detail-title", "复制任务标题", task_title(task), |title| {
+                            .child(copyable_text("bot-detail-title", "复制任务标题", title, |title| {
                                 panel_text(title, 13.5, p.ink).font_weight(FontWeight::SEMIBOLD).truncate()
                             })),
                     )
@@ -205,10 +215,16 @@ impl Workbench {
                         row()
                             .gap(px(6.))
                             .flex_wrap()
-                            .child(self.panel_task_avatar(task, 16., p))
-                            .child(copyable_text("bot-detail-owner", "复制助手名称", task.bot_name.clone(), |name| {
-                                panel_text(name, 12., p.ink)
-                            }))
+                            .child(
+                                row()
+                                    .items_start()
+                                    .gap(px(6.))
+                                    .max_w_full()
+                                    .child(self.panel_task_avatar(task, 16., p).flex_shrink_0())
+                                    .child(copyable_text("bot-detail-owner", "复制助手名称", task.bot_name.clone(), |name| {
+                                        panel_text(name, 12., p.ink).min_w_0().whitespace_normal()
+                                    })),
+                            )
                             .child(panel_action("task-avatar-picker", IconName::Pencil, "更换头像", true, p)
                                 .dropdown_menu(move |menu, _, _| {
                                     super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
@@ -236,7 +252,9 @@ impl Workbench {
                             .min_w_0()
                             .flex_wrap()
                             .gap(px(6.))
-                            .child(copyable_text("bot-detail-model", "复制 CLI 与模型", model_label, |text| panel_text(text, 12., p.ink)))
+                            .child(copyable_text("bot-detail-model", "复制 CLI 与模型", model_label, |text| {
+                                panel_text(text, 12., p.ink).min_w_0().max_w_full().whitespace_normal()
+                            }))
                             .when(default_source, |el| el.child(panel_subtle("助手默认", p))),
                         52.,
                         p,
@@ -292,7 +310,9 @@ impl Workbench {
                     .gap(px(5.))
                     .flex_wrap()
                     .child(self.saved_assistant_avatar(bot_id, bot_name, 16., p))
-                    .child(copyable_text("bot-detail-caller", "复制助手名称", bot_name.clone(), |name| panel_text(name, 12., p.ink)))
+                    .child(copyable_text("bot-detail-caller", "复制助手名称", bot_name.clone(), |name| {
+                        panel_text(name, 12., p.ink).min_w_0().max_w_full().whitespace_normal()
+                    }))
                     .when_some(room.task(task_id), |el, parent| {
                         let id = parent.id.clone();
                         el.child(panel_subtle("转派自", p)).child(
