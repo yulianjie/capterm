@@ -5,7 +5,7 @@
 | 想看什么 | 打开 |
 | --- | --- |
 | 可点击的 Bot 原型（可拖动分隔线、折叠面板、切换主题） | [`prototype/bot.html`](prototype/bot.html) |
-| 导出的 Bot 画板（12–23、25–27，2 倍图） | [`exports/`](exports/) · 见[第 14 节](#14-画板) |
+| 导出的 Bot 画板（12–23、25–34，2 倍图） | [`exports/`](exports/) · 见[第 14 节](#14-画板) |
 | 画板总览中的 Bot 部分 | [`index.html#bot`](index.html#bot) |
 | 现有实现与任务板协议 | [`docs/design/bot-mode.md`](../docs/design/bot-mode.md) |
 
@@ -206,6 +206,7 @@ Grok Bot 把 AI 助手当作「队友」：每个 Bot 有自己的角色和计�
 
 - **执行顺序**：同一计划中，声明的依赖都完成后，任务就可以开始。没有依赖的任务同时启动，即使分配给同一助手，也使用各自的原生会话。多个 SSH 主机可以同时连接；单个主机等待连接、密码或失败时，其余已就绪任务继续。调用图只用虚线表达显式执行依赖，进度条允许同时显示多个运行中的任务。
 - **标题行**（36px）：折叠箭头和「第 3 轮」、状态和用时（「运行中 03:12」）、按状态计数（⏸ 1 等待你 · ◔ 2 运行中 · ○ 2 待执行 · ✓ 1 已完成；窄档以下只留图标和数字）。「停止本轮」只放在输入栏，进度条里不重复。
+- 当前没有运行任务时，标题优先显示等待你的任务数，其次显示待执行的任务数。悬停进度条目可查看完整任务标题、负责人和当前动作或问题。
 - **进度条目**（每条 30px）：20px 头像、助手名、`#26` 任务标题、当前动作、用时。动作是命令时用等宽字体（例如 `trivy image registry.example.test/shop/api:0.2.2`），是中文说明时用界面字体，避免等宽字体把中文排得过宽。等待你的条目用注意色写出问题，并带「去处理」按钮。顺序：等待你 → 运行中 → 待执行；已完成只计数。超出条数上限时，下面再加一行「另有 n 项 · 打开任务板」，这一行不占条数。
 - **点击条目**：右栏停靠时在右栏打开任务详情；否则滚动消息流到该助手的工作卡并高亮 2 秒。
 - **默认展开或收起**：右栏停靠且停在「任务」页时默认收起为单行，避免和任务板重复；其他情况默认展开。手动切换后，本会话记住你的选择。矮档（H < 600）只显示标题行，不能展开。
@@ -238,6 +239,10 @@ Grok Bot 把 AI 助手当作「队友」：每个 Bot 有自己的角色和计�
 | 等待你 | 助手或 CapTerm | 注意色底和左边框；问题、背景（命令、主机航线）、选项按钮（推荐项在前）、补充说明输入框、次要按钮「在终端中接管」 | 回答后收成一行「你选择了：改为分批回填 · 09:19」 |
 | 汇总 | 主助手，每轮结束 | 结论、各任务结果链接、建议的下一步（点击填入输入栏） | 不折叠 |
 | 系统行 | CapTerm | 用界面字体和图标：「文档助手加入了会话（由 @ 邀请）」「qa-01 连接中断，#26 已中断　重新运行」「你在终端中接管了 #26」 | — |
+
+汇总里的「下一步」逐条换行显示。悬停可查看全文，点击把整条候选追加到输入栏，光标停在末尾，Ctrl+Z 可撤销该次插入。归档会话以只读文本展示候选。
+
+失败和中断任务在汇总、工作卡、任务列表和详情里优先展示故障原因。汇总的普通结果预览保留一行，故障结果可显示两行，悬停可查看全文。会话标题、任务标题、当前命令和输入栏收件人也可悬停查看。长审批选项、工作目录、系统通知和详情里的负责人姓名按可用宽度换行。审批推荐项靠前并使用强调色，窄窗保留 CLI 日志入口。
 
 「等待你」卡片的四种来源：
 
@@ -495,6 +500,10 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@验�
 | 28 | Bot 图片附件 · 浅色 | 1280 × 820 | `scene=done&theme=light&project=capterm&attachment=1` | 草稿和已发送消息中的实际图片、移除与放大入口 |
 | 29 | 命令预览 | 1024 × 720 | `scene=group&commands=preview&strip=closed` | 五条命令中预览最近三条 |
 | 30 | 命令详情 | 1024 × 720 | `scene=group&commands=open&strip=closed` | 时间、多行命令和列表末尾的收起按钮 |
+| 31 | 中断汇总 · 深色 | 1200 × 820 | `scene=done&review=interrupted&theme=dark&right=closed` | 故障原因、长系统通知和完整下一步候选 |
+| 32 | 窄窗审批 · 浅色 | 520 × 760 | `scene=group&review=approval&theme=light&strip=open` | 等待你、长审批选项与路径换行、CLI 日志入口 |
+| 33 | 中断任务详情 · 深色 | 1200 × 800 | `scene=done&review=interrupted&theme=dark&tab=detail&right=docked` | 中断原因、长负责人姓名和任务详情 |
+| 34 | 窄窗悬停预览 · 浅色 | 520 × 760 | `scene=done&review=interrupted&theme=light&hover=result` | 任务结果全文和逐条换行的候选 |
 
 ![12 协作会话](exports/12-bot-group-light.png)
 ![13 任务详情](exports/13-bot-task-dark.png)
@@ -512,6 +521,10 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@验�
 ![26 已归档会话](exports/26-bot-archive-light.png)
 ![27 项目文件夹](exports/27-bot-project-folders-light.png)
 ![28 Bot 图片附件](exports/28-bot-image-attachments-light.png)
+![31 中断汇总](exports/31-bot-interrupted-summary-dark.png)
+![32 窄窗审批](exports/32-bot-approval-narrow-light.png)
+![33 中断任务详情](exports/33-bot-interrupted-task-dark.png)
+![34 窄窗悬停预览](exports/34-bot-summary-hover-light.png)
 
 ## 15. 待确认
 

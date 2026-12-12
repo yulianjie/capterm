@@ -29,7 +29,7 @@ design/
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
 │                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
-├── exports/               27 张 PNG 画板（12–23、25–27 为 Bot，24 为首次启动）
+├── exports/               PNG 画板（12–23、25–34 为 Bot，24 为首次启动）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
 └── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标

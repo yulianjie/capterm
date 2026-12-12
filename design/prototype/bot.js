@@ -13,11 +13,15 @@
   if (STATIC) root.setAttribute('data-static', '');
   let SCENE = ['group', 'task', 'dm', 'done', 'new'].includes(P.get('scene')) ? P.get('scene') : 'group';
   const LIVE = SCENE === 'group' || SCENE === 'task' || SCENE === 'new';
+  const review = P.get('review');
+  const interrupted = SCENE === 'done' && review === 'interrupted';
+  const approvalReview = SCENE === 'group' && review === 'approval';
 
   /* ============ 小工具 ============ */
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const ic = (n, c) => `<svg class="i${c ? ' ' + c : ''}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const preview = (text) => `data-text-preview="${esc(text)}"`;
 
   /* ============ 场景数据 ============ */
   const bots = JSON.parse(JSON.stringify(D.bots));
@@ -64,6 +68,13 @@
 
   if (LIVE) {
     waits = [{ task: 21, bot: 'db', text: '确认迁移方式', where: '发布 shop-api v0.2.2', since: '22 秒' }];
+    if (approvalReview) {
+      tasks = tasks.map((t) => [21, 23, 24].includes(t.id) ? t : { ...t, ...D.doneTasks[t.id], activity: '', dep: '' });
+      waits[0].text = '确认迁移窗口、写入队列和分批回填的检查点';
+      featuredConversation.title = '发布 shop-api v0.2.2 · 迁移与分批回填验收';
+      waits[0].where = featuredConversation.title;
+      bots.db.dir = '/opt/shop/migrations/staging/validation/batched-backfill/release-v0.2.2/checkpoints';
+    }
   } else {
     // 第 3 轮已于 09:29:08 结束
     tasks = tasks.map((t) => Object.assign({}, t, D.doneTasks[t.id], { activity: '', dep: '' }));
@@ -71,6 +82,21 @@
       if (!b.coordinator && b.state !== 'offline') { b.state = 'idle'; b.stateText = '待命 · ' + b.where; }
     }
     Object.assign(featuredConversation, { status: 'done', time: '09:29', preview: '主助手：v0.2.2 已部署到 staging，冒烟测试 24 项通过' });
+    if (interrupted) {
+      Object.assign(featuredConversation, {
+        title: '发布 shop-api v0.2.2 · 核对远端进程与复测记录',
+        status: 'failed',
+        preview: '主助手：冒烟测试已通过，安全扫描因 SSH 中断需要确认',
+        archived: P.has('archive')
+      });
+      bots.verify.name = '负责发布验证与复核异常日志的远程执行助手';
+      Object.assign(tasks.find((t) => t.id === 26), {
+        title: '完成镜像扫描，核对远端进程、任务锁和已经落盘的扫描结果',
+        status: 'interrupted',
+        report: '助手报告：正在扫描镜像',
+        detail: 'SSH 通道已关闭，远端进程的退出状态未知。请核对任务锁和远端进程状态，确认可以从哪个检查点继续扫描。'
+      });
+    }
     if (SCENE === 'dm') {
       Object.assign(bots.opsdev, { state: 'waiting', stateText: '等待你 · 技能加载失败' });
       waits = [{ task: 30, bot: 'opsdev', text: '技能加载失败', where: '私聊', since: '刚刚' }];
@@ -145,7 +171,7 @@
     navW: null, panelW: null, graphH: null, cmpH: null, cmpBig: false, // 拖动得到的偏好尺寸（全局）
     navOverlay: false, panelOverlay: false,
     tab: P.get('tab') || (SCENE === 'task' || SCENE === 'dm' ? 'detail' : 'tasks'),
-    sel: SCENE === 'task' ? { kind: 'task', id: 26 } : SCENE === 'dm' ? { kind: 'bot', id: 'opsdev' } : null,
+    sel: SCENE === 'task' || (interrupted && P.get('tab') === 'detail') ? { kind: 'task', id: 26 } : SCENE === 'dm' ? { kind: 'bot', id: 'opsdev' } : null,
     dtab: 'activity',
     strip: P.get('strip') ? P.get('strip') === 'open' : null, // null = 按 6.4 的默认规则
     stripGone: false,
@@ -306,7 +332,7 @@
       </div>`).join('');
     const convRow = (c) => `
       <div class="project-conversation">
-        <button class="nrow conv${selConv(c.id) ? ' sel' : ''}${c.unread ? ' unread' : ''}" data-act="conv" data-conv="${c.id}" title="${esc(c.title)}">
+        <button class="nrow conv${selConv(c.id) ? ' sel' : ''}${c.unread ? ' unread' : ''}" data-act="conv" data-conv="${c.id}" ${preview([c.title, c.preview].filter(Boolean).join('\n'))}>
           ${gav(c.members, 28)}
           <span class="nb">
             <span class="l1"><span class="nm">${esc(c.title)}</span>${c.pinned ? ic('pin', 'pin') : ''}<span class="tm">${c.time}</span></span>
@@ -376,7 +402,7 @@
     if (SCENE === 'dm') {
       const b = bots.opsdev;
       h.innerHTML = `${menuBtn}${av('opsdev', 32, { pres: true })}
-        <div class="dm-name"><b>${esc(b.name)}</b><span>${esc(b.role)} · <span class="${b.state === 'waiting' ? 'caution-text' : ''}">${esc(b.stateText)}</span></span></div>
+        <div class="dm-name"><b ${preview(b.name)}>${esc(b.name)}</b><span>${esc(b.role)} · <span class="${b.state === 'waiting' ? 'caution-text' : ''}">${esc(b.stateText)}</span></span></div>
         <div class="dm-meta">
           <span class="chip" title="执行位置">${ic('server')}<span class="tx">${esc(b.where)}</span></span>
           <span class="chip mono" title="工作目录">${ic('folder')}<span class="tx">${esc(b.dir)}</span></span>
@@ -405,10 +431,10 @@
     const board = docked ? '' : `<button class="btn ghost board-btn" data-act="board" title="任务板 (Ctrl+Shift+B)">${ic('list-checks', 'sm')}<span class="lbl">任务板</span>${projectWaits().length ? `<span class="cnt">${waits.length}</span>` : ''}</button>`;
     const settings = `<button class="icon-btn" data-act="room-settings" title="会话设置" aria-label="会话设置">${ic('settings')}</button>`;
     if (conv.archived) {
-      h.innerHTML = `${menuBtn}<div class="ttl">${esc(conv.title)}</div><span class="chip">${ic('archive', 'sm')}已归档</span><span class="sp"></span><button class="btn" data-act="restore" data-conv="${conv.id}">${ic('archive-restore', 'sm')}恢复会话</button>`;
+      h.innerHTML = `${menuBtn}<div class="ttl" ${preview(conv.title)}>${esc(conv.title)}</div><span class="chip">${ic('archive', 'sm')}已归档</span><span class="sp"></span><button class="btn" data-act="restore" data-conv="${conv.id}">${ic('archive-restore', 'sm')}恢复会话</button>`;
       return;
     }
-    h.innerHTML = `${menuBtn}<div class="ttl" title="单击改名">${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${settings}${board}${more}`;
+    h.innerHTML = `${menuBtn}<div class="ttl" ${preview(conv.title)}>${esc(conv.title)}</div>${avg}<span class="sp"></span>${coord}${settings}${board}${more}`;
   }
 
   /* ============ 协作进度条（6.4） ============ */
@@ -422,15 +448,19 @@
     if (SCENE === 'dm' || S.stripGone || room().created || room().archived) { el.className = 'strip'; el.innerHTML = ''; return; }
     if (SCENE === 'done') {
       el.className = 'strip';
-      el.innerHTML = `<div class="strip-h"><span class="run done">${ic('circle-check')}第 3 轮已完成</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
+      const status = interrupted ? 'failed' : 'done';
+      el.innerHTML = `<div class="strip-h"><span class="run ${status}">${ic(ST[status][0])}第 3 轮${ST[status][1]}</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
       return;
     }
     const open = stripOpen();
     const short = S.htier === 'short';
     el.className = 'strip' + (open ? ' open' : '');
+    const statusCount = (status) => tasks.filter((t) => t.status === status).length;
+    const phase = statusCount('running') ? 'running' : statusCount('waiting') ? 'waiting' : statusCount('queued') ? 'queued' : 'running';
+    const phaseText = phase === 'running' ? '运行中 03:12' : `${statusCount(phase)} 项${ST[phase][1]}`;
     const counts = ['waiting', 'running', 'queued', 'done'].map((s) => {
-      const n = tasks.filter((t) => t.status === s).length;
-      return n ? `<span class="st ${s}" title="${n} 项${ST[s][1]}">${ic(ST[s][0])}<b>${n}</b><span class="lbl">${ST[s][1]}</span></span>` : '';
+      const n = statusCount(s);
+      return n && (phase === 'running' || s !== phase) ? `<span class="st ${s}" ${preview(`${n} 项${ST[s][1]}`)}>${ic(ST[s][0])}<b>${n}</b><span class="lbl">${ST[s][1]}</span></span>` : '';
     }).join('');
     const tog = short ? `<span class="tog">第 3 轮</span>` : `<button class="tog" data-act="strip" aria-expanded="${open}" title="${open ? '收起为一行' : '展开每位助手的进度'}">${ic('chevron-right', 'chev')}第 3 轮</button>`;
     let lanes = '';
@@ -440,46 +470,55 @@
       const shown = items.slice(0, max), rest = items.length - shown.length;
       lanes = `<div class="lanes">${shown.map(lane).join('')}${rest > 0 ? `<button class="lane-more" data-act="board">另有 ${rest} 项 · 打开任务板 ${ic('arrow-right', 'xs')}</button>` : ''}</div>`;
     }
-    el.innerHTML = `<div class="strip-h">${tog}<span class="run">${ic('loader-circle')}运行中 03:12</span><span class="counts">${counts}</span><span class="sp"></span></div>${lanes}`;
+    el.innerHTML = `<div class="strip-h">${tog}<span class="run ${phase}">${ic(ST[phase][0])}${phaseText}</span><span class="counts">${counts}</span><span class="sp"></span></div>${lanes}`;
   }
+  const askQuestion = '迁移 0042 预计锁表 35–40 秒，是否现在执行？';
   function lane(t) {
     const b = bots[t.owner];
+    const action = t.status === 'waiting' ? askQuestion : t.activity || t.dep || ST[t.status][1];
     let act;
-    if (t.status === 'waiting') act = `<span class="act waiting">${ic('circle-pause')}<span class="tx">等待你：确认迁移方式</span><button class="btn xs" data-act="goto-ask">去处理</button></span>`;
+    if (t.status === 'waiting') act = `<span class="act waiting">${ic('circle-pause')}<span class="tx">等待你：${esc(waits[0]?.text || '确认迁移方式')}</span><button class="btn xs" data-act="goto-ask">去处理</button></span>`;
     else if (t.status === 'running') act = `<span class="act running${/[㐀-鿿]/.test(t.activity) ? ' ui' : ''}">${ic('loader-circle')}<span class="tx">${esc(t.activity)}</span></span>`;
     else act = `<span class="act queued">${ic('circle')}<span class="tx">${esc(t.activity || t.dep)}</span></span>`;
-    return `<div class="lane" data-act="lane" data-task="${t.id}" title="#${t.id} ${esc(t.title)}">${taskAvatar(t, 20)}<span class="who">${esc(b.name)}</span><span class="task"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></span>${act}<span class="tm${t.status === 'waiting' ? ' caution' : ''}">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
+    return `<div class="lane" data-act="lane" data-task="${t.id}" ${preview(`#${t.id} ${t.title} · ${b.name}\n${action}`)}>${taskAvatar(t, 20)}<span class="who">${esc(b.name)}</span><span class="task"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></span>${act}<span class="tm${t.status === 'waiting' ? ' caution' : ''}">${t.status === 'queued' ? '—' : t.elapsed}</span></div>`;
   }
 
   /* ============ 消息流（6.5） ============ */
   const toCoord = () => `→ ${av('coord', 16)}<b>主助手</b>`;
-  const tchip = (id) => `<button class="tchip" data-act="open-task" data-task="${id}" title="打开任务详情"><span class="id">#${id}</span><span class="tx">${esc(T(id).title)}</span></button>`;
+  const tchip = (id) => `<button class="tchip" data-act="open-task" data-task="${id}" ${preview(`#${id} ${T(id).title}`)}><span class="id">#${id}</span><span class="tx">${esc(T(id).title)}</span></button>`;
   function msg(key, author, o) {
     o = o || {};
     const name = author === 'me' ? '你' : bots[author].name;
-    const hdr = `<div class="msg-h"><span class="who">${esc(name)}</span>${o.to ? `<span class="to">${o.to}</span>` : ''}${o.chip || ''}<span class="tm">${o.time}</span></div>`;
+    const hdr = `<div class="msg-h"><span class="who" ${preview(name)}>${esc(name)}</span>${o.to ? `<span class="to">${o.to}</span>` : ''}${o.chip || ''}<span class="tm">${o.time}</span></div>`;
     const acts = author === 'me' ? '' : `<div class="acts">${[['reply', '回复'], ['copy', '复制'], ['scroll-text', '查看日志'], ['ellipsis', '更多']].map(([i, t]) => `<button class="icon-btn sm" title="${t}">${ic(i, 'sm')}</button>`).join('')}</div>`;
     return `<div class="msg${author === 'me' ? ' me' : ''}${o.cls ? ' ' + o.cls : ''}" data-key="${key}"${o.id ? ` id="${o.id}"` : ''}>${av(author, 28)}<div class="msg-c">${hdr}${o.body ? `<div class="msg-b">${o.body}</div>` : ''}${o.cards || ''}</div>${acts}</div>`;
   }
   const TURNS = {
     1: { time: '09:02', ask: '整理 v0.2.1..HEAD 的变更范围，评估这次发布的风险', bots: ['docs', 'verify'], tasks: [18, 19], meta: '2 项任务全部完成 · 用时 2 分 10 秒',
       synth: '变更 17 个提交，包含 1 个数据库迁移（0042）。风险集中在迁移锁表，建议先在本地演练。',
-      rows: [[18, '变更范围已整理到 <code>notes/v0.2.2-scope.md</code>'], [19, '风险 3 项：迁移锁表（高）、依赖升级（中）、配置项改名（低）']] },
+      rows: [[18, '变更范围已整理到 notes/v0.2.2-scope.md'], [19, '风险 3 项：迁移锁表（高）、依赖升级（中）、配置项改名（低）']] },
     2: { time: '09:08', ask: '准备迁移 0042 并在本地演练', bots: ['db'], tasks: [20], meta: '1 项任务完成 · 用时 3 分 20 秒',
       synth: '迁移脚本已在本地演练通过：回填 1.2 万行用时 1.4 秒，回滚脚本可用。',
-      rows: [[20, '演练通过，脚本 <code>migrations/0042_region_code.py</code>']] },
+      rows: [[20, '演练通过，脚本 migrations/0042_region_code.py']] },
     3: { time: '09:15', ask: 'v0.2.2 发 staging：先跑数据库迁移 0042，镜像构建好以后部署并做冒烟测试；同时起草发布说明', bots: ['db', 'deploy', 'docs', 'verify'] }
   };
   function turnSum(n) {
     const t = TURNS[n];
-    const meta = n === 3 ? (LIVE ? (S.answered ? '运行中 03:12' : '运行中 03:12 · 1 项等待你') : '6 项任务全部完成 · 用时 14 分 08 秒') : t.meta;
+    const meta = n === 3 ? (LIVE ? (approvalReview && !S.answered ? '1 项等待你' : S.answered ? '运行中 03:12' : '运行中 03:12 · 1 项等待你') : interrupted ? '5 项任务完成 · 用时 14 分 08 秒' : '6 项任务全部完成 · 用时 14 分 08 秒') : t.meta;
     return `<button class="turn-sum" data-key="turn${n}" data-act="turn" data-turn="${n}" title="展开第 ${n} 轮">${ic('chevron-right', 'chev')}<b>第 ${n} 轮</b><span class="tx">你：${esc(t.ask)}</span><span class="avg">${t.bots.map((id) => av(id, 16)).join('')}</span><span class="meta">${meta}</span></button>`;
   }
   const turnSep = (n) => `<div class="turn-sep" data-key="sep${n}"><button data-act="turn" data-turn="${n}" title="收起第 ${n} 轮">${ic('chevron-right', 'chev')}第 ${n} 轮 · ${TURNS[n].time}</button></div>`;
   function synthCard(o) {
-    return `<div class="card synth"${o.id ? ` id="${o.id}"` : ''}><div class="card-h">${ic('circle-check', 'sm ok-text')}<span class="ttl">${o.title}</span><span class="muted">${o.meta}</span></div>
-      <div class="synth-b"><p>${o.conclusion}</p>${o.rows.map(([id, tx]) => `<div class="res-row">${st('done', false)}<button class="id" data-act="open-task" data-task="${id}">#${id}</button><span>${tx}</span></div>`).join('')}</div>
-      ${o.next ? `<div class="next"><span class="lbl">下一步</span>${o.next.map(([l, v]) => `<button class="btn xs" data-act="fill" data-v="${esc(v)}">${l}</button>`).join('')}</div>` : ''}</div>`;
+    const readOnly = room().archived;
+    return `<div class="card synth ${o.status || 'done'}"${o.id ? ` id="${o.id}"` : ''}><div class="card-h">${st(o.status || 'done', false)}<span class="ttl">${o.title}</span><span class="muted">${o.meta}</span></div>
+      <div class="synth-b"><p>${o.conclusion}</p>${o.rows.map(([id, tx]) => {
+        const task = T(id);
+        const result = task.detail || tx;
+        return `<div class="res-row ${task.status}">${st(task.status, false)}<button class="id" data-act="open-task" data-task="${id}" ${preview(task.title)}>#${id}</button><span class="res-text" tabindex="0" ${preview(result)}>${esc(result)}</span></div>`;
+      }).join('')}</div>
+      ${o.next ? `<div class="next"><div class="next-head"><b>下一步</b>${readOnly ? '' : '<span class="muted">点击填入输入栏</span>'}</div>${o.next.map((text) => readOnly
+        ? `<div class="next-readonly">${esc(text)}</div>`
+        : `<button class="btn next-step" data-act="fill" data-v="${esc(text)}" ${preview(text)} aria-label="填入输入栏：${esc(text)}"><span>${esc(text)}</span>${ic('pencil', 'sm')}</button>`).join('')}</div>` : ''}</div>`;
   }
   function procFold(n) {
     const t = TURNS[n];
@@ -512,12 +551,12 @@
   }
   const KIND_ICON = { cmd: 'terminal', read: 'file-text', edit: 'pencil', note: 'info', report: 'message-square-text', handoff: 'arrow-right-left' };
   function wlines(lines, timeline) {
-    return `<div class="wlines">${lines.map((l) => `<div class="wline ${l.st} ${l.k}${timeline ? ' tline' : ''}">${timeline ? `<span class="time">${l.time || ''}</span>` : ''}${ic(l.st === 'run' ? 'loader-circle' : KIND_ICON[l.k] || 'info', 'ic')}<span class="tx">${esc(l.text)}</span><span class="dur">${esc(l.dur || '')}</span></div>`).join('')}</div>`;
+    return `<div class="wlines">${lines.map((l) => `<div class="wline ${l.st} ${l.k}${timeline ? ' tline' : ''}" ${timeline ? '' : preview(l.text)}>${timeline ? `<span class="time">${l.time || ''}</span>` : ''}${ic(l.st === 'run' ? 'loader-circle' : KIND_ICON[l.k] || 'info', 'ic')}<span class="tx">${esc(timeline ? l.text : l.text.split('\n')[0])}</span><span class="dur">${esc(l.dur || '')}</span></div>`).join('')}</div>`;
   }
   function buildCommandGroup() {
     const open = S.buildCommandsOpen, lines = D.buildCommands;
     const count = !open && lines.length > 3 ? `最近 3 / ${lines.length} 条命令` : `${lines.length} 条命令`;
-    const visible = open ? lines : lines.slice(-3).map((line) => ({ ...line, text: line.text.split('\n')[0] }));
+    const visible = open ? lines : lines.slice(-3);
     return `<section class="inline-commands">
       <button class="command-head" data-act="build-commands" aria-expanded="${open}" aria-controls="build-command-lines">
         ${ic('terminal', 'sm')}<span>${count}</span><span class="command-action">${open ? '收起详情' : '展开详情'} ${ic('chevron-right', 'xs')}</span>
@@ -528,17 +567,17 @@
   }
   function workCard(id) {
     const t = T(id), w = D.work[id] || {}, b = bots[t.owner];
-    if (t.status === 'done' || t.status === 'cancelled') {
+    if (['done', 'failed', 'cancelled', 'interrupted'].includes(t.status)) {
       const open = !!S.workDone[id];
-      return `<div class="card work done${open ? ' open' : ''}"><div class="card-h" data-act="work-done" data-task="${id}" title="${open ? '收起' : '展开动态'}">${st(t.status)}<span class="muted ellipsis">${esc(w.summary || '用时 ' + t.elapsed)}</span><span class="sp"></span>${ic('chevron-right', 'chev')}</div>${open && w.lines ? wlines(w.lines) : ''}</div>`;
+      return `<div class="card work done ${t.status}${open ? ' open' : ''}"><div class="card-h"${w.lines ? ` data-act="work-done" data-task="${id}" title="${open ? '收起' : '展开动态'}"` : ''}>${st(t.status)}<span class="muted">${esc(w.summary || '用时 ' + t.elapsed)}</span><span class="sp"></span>${w.lines ? ic('chevron-right', 'chev') : ''}</div>${t.detail ? `<div class="work-detail" ${preview(t.detail)}>${esc(t.detail)}</div>` : ''}${open && w.lines ? wlines(w.lines, true) : ''}</div>`;
     }
     const all = !!S.work[id] && w.all;
     const sel = S.sel && S.sel.kind === 'task' && S.sel.id === id;
     const head = t.status === 'waiting'
       ? `${st('waiting', false)}<span class="now caution-text">等待你回答</span><button class="linkbtn" data-act="goto-ask">跳到问题 ${ic('arrow-down', 'xs')}</button>`
-      : `${st('running', false)}<span class="now">${esc(w.now)}</span>`;
+      : `${st('running', false)}<span class="now" ${preview(w.now)}>${esc(w.now)}</span>`;
     return `<div class="card work ${t.status}${sel ? ' sel' : ''}${all ? ' all' : ''}">
-      <div class="card-h">${head}<span class="sp"></span><span class="loc" title="${esc(fullLoc(b))}">${esc(locOf(b))}</span><span class="tm">${t.elapsed}</span></div>
+      <div class="card-h">${head}<span class="sp"></span><span class="loc" ${preview(fullLoc(b))}>${esc(locOf(b))}</span><span class="tm">${t.elapsed}</span></div>
       ${wlines(all ? w.all : w.lines, all)}
       <div class="card-f">
         ${w.all ? `<button class="btn xs ghost" data-act="work-all" data-task="${id}">${ic('chevron-right', 'xs chev')}${all ? '只看最近 3 条' : `展开全部动态（${w.total} 条）`}</button>` : `<span class="muted cnt-note">最近 3 条 · 共 ${w.total} 条</span>`}
@@ -562,19 +601,22 @@
   }
   function askCard() {
     if (S.answered) return `<div class="ask-done">${ic('circle-check', 'sm ok-text')}<span>你选择了：<b>${esc(S.answered)}</b></span><span class="muted">· 09:19</span></div>`;
+    const preferred = approvalReview
+      ? '改为分批回填。先记录当前迁移检查点、设备锁和数据库连接数，再核对写入队列、上一轮验证结果及预计耗时，选择一个可以安全恢复的窗口。'
+      : '改为分批回填';
     return `<div class="card ask" id="ask-21">
-      <div class="card-h">${st('waiting', false)}<span class="ttl">等待你决定</span><span class="muted">· 迁移方式</span><span class="sp"></span><span class="muted">等待 22 秒</span></div>
-      <div class="ask-q">迁移 0042 预计锁表 35–40 秒，是否现在执行？</div>
+      <div class="card-h">${st('waiting', false)}<span class="ttl">等待你决定</span><span class="muted ask-topic">${esc(waits[0]?.text || '迁移方式')}</span><span class="muted ask-time">等待 22 秒</span></div>
+      <div class="ask-q">${askQuestion}</div>
       <div class="ask-b"><code>orders</code> 表有 1,204,331 行，新增的 <code>NOT NULL</code> 列需要回填默认值；staging 正在跑 QA 冒烟流量，锁表期间的写入会排队。</div>
-      <div class="ask-ctx"><div class="rt">${route(bots.db)}<span class="sp"></span><span class="mono">/opt/shop/migrations</span></div><pre><span class="p">-- alembic upgrade 0041:0042 --sql（节选）</span>
+      <div class="ask-ctx"><div class="rt">${route(bots.db)}<span class="mono ask-path">${esc(bots.db.dir)}</span></div><pre><span class="p">-- alembic upgrade 0041:0042 --sql（节选）</span>
 ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div>
       <div class="ask-opts">
-        <button class="btn primary" data-act="answer" data-v="改为分批回填">改为分批回填<span class="tag">推荐</span></button>
+        <button class="btn primary" data-act="answer" data-v="${esc(preferred)}" aria-label="推荐：${esc(preferred)}"><span>${esc(preferred)}</span><span class="tag">推荐</span></button>
         <button class="btn" data-act="answer" data-v="现在执行">现在执行</button>
         <button class="btn" data-act="answer" data-v="跳过迁移">跳过迁移</button>
       </div>
-      <div class="ask-reply"><label class="field">${ic('message-square-text', 'sm')}<input placeholder="补充说明（可选），例如：每批 5000 行，夜间执行"></label><button class="btn" data-act="answer" data-v="按补充说明处理">回复</button></div>
-      <div class="ask-sec">${takeoverButton(T(21), 'linkbtn')}<button class="linkbtn secondary">${ic('scroll-text')}查看 CLI 日志</button><span class="sp"></span><span class="muted">回答后 #21 在同一原生会话中继续</span></div>
+      <div class="ask-reply"><label class="field">${ic('message-square-text', 'sm')}<input aria-label="补充说明（可选）" placeholder="补充说明（可选）"></label><button class="btn" data-act="answer-text" disabled>回复</button></div>
+      <div class="ask-sec">${takeoverButton(T(21), 'linkbtn')}<button class="linkbtn" data-act="task-logs" data-task="21">${ic('scroll-text')}查看 CLI 日志</button><span class="sp"></span><span class="muted">回答后 #21 在同一原生会话中继续</span></div>
     </div>`;
   }
 
@@ -604,26 +646,38 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
       h += msg('m4', 'deploy', { chip: tchip(22), time: '09:15:25', body: '镜像已推送：<code>registry.example.test/shop/api:0.2.2</code>，容器内 128 项单测通过。', cards: workCard(22) });
       h += msg('m5', 'docs', { chip: tchip(25), time: '09:15:30', body: '发布说明草稿已写入 <code>docs/releases/v0.2.2.md</code>，有 2 处描述需要你确认。', cards: workCard(25) });
       h += msg('m6', 'deploy', { chip: tchip(22), time: '09:17:13', cards: handoffCard() });
-      h += msg('m7', 'verify', { chip: tchip(26), time: '09:17:31', body: '没有高危漏洞；2 个中危（openssl、urllib3）已记入 <code>docs/security/v0.2.2.md</code>。', cards: workCard(26) });
+      h += msg('m7', 'verify', { chip: tchip(26), time: '09:17:31', body: interrupted ? '' : '没有高危漏洞；2 个中危（openssl、urllib3）已记入 <code>docs/security/v0.2.2.md</code>。', cards: workCard(26) });
       h += msg('m8', 'deploy', { chip: tchip(23), time: '09:24:05', body: 'staging 已更新到 0.2.2，3/3 副本健康。', cards: workCard(23) });
       h += msg('m9', 'verify', { chip: tchip(24), time: '09:26:40', body: '冒烟测试 24 项全部通过。', cards: workCard(24) });
+    }
+    if (interrupted) {
+      h += `<div class="sysline" data-key="ssh-closed">${ic('info')}<span class="tx">SSH 通道意外关闭。请核对任务锁和远端进程的退出状态，并在确认没有未完成的写入后检查扫描目录。日志和已有扫描结果可在任务详情中查看。</span>${room().archived ? '' : `<button class="linkbtn" data-act="retry-task" data-task="26">${ic('rotate-ccw')}重新运行</button>`}</div>`;
     }
     h += msg('syn', 'coord', {
       time: '09:29:08',
       cards: synthCard({
-        id: 'synth', title: '第 3 轮汇总', meta: '6 项任务全部完成 · 用时 14 分 08 秒',
-        conclusion: 'v0.2.2 已部署到 staging，冒烟测试 24 项通过，可以安排上线。',
+        id: 'synth', title: '第 3 轮汇总', status: interrupted ? 'failed' : 'done',
+        meta: `${interrupted ? '5 项任务完成' : '6 项任务全部完成'} · 用时 14 分 08 秒`,
+        conclusion: interrupted ? 'staging 已更新，24 项冒烟测试通过。镜像扫描因连接中断，需要确认远端状态后继续。' : 'v0.2.2 已部署到 staging，冒烟测试 24 项通过，可以安排上线。',
         rows: [
           [21, '迁移 0042 改为分批回填，6 分 12 秒完成，未锁表'],
-          [22, '镜像 <code>registry.example.test/shop/api:0.2.2</code>，128 项单测通过'],
-          [26, '没有高危漏洞，2 个中危已记入 <code>docs/security/v0.2.2.md</code>'],
+          [22, '镜像 registry.example.test/shop/api:0.2.2，128 项单测通过'],
+          [26, '没有高危漏洞，2 个中危已记入 docs/security/v0.2.2.md'],
           [23, 'staging 部署完成，3/3 副本健康'],
           [24, '冒烟测试 24 项通过'],
-          [25, '发布说明草稿 <code>docs/releases/v0.2.2.md</code>，2 处待确认']
+          [25, interrupted ? '已核对发布说明和本轮的落盘结果，补齐了镜像构建、测试设备队列和上线验证的记录。完整文件在 docs/releases/v0.2.2.md，仍有两处描述待审阅。' : '发布说明草稿 docs/releases/v0.2.2.md，2 处待确认']
         ],
-        next: [['发布到生产', '把 v0.2.2 发布到生产，流程同 staging'], ['审阅发布说明', '审阅 docs/releases/v0.2.2.md，标出需要改的描述'], ['处理 2 个中危漏洞', '处理安全扫描发现的 2 个中危漏洞']]
+        next: interrupted ? [
+          '恢复 SSH 后，先核对远端进程、任务锁和已经落盘的结果，再检查恢复点。确认远端状态后从最后一次有效记录继续，并把完整复测结果附在本轮任务中。',
+          '复核已完成的冒烟测试，逐项核对设备记录、运行参数和历史基线。补齐尚未确认的扫描结果后，再更新发布说明里的验收结论。'
+        ] : [
+          '把 v0.2.2 发布到生产，流程同 staging',
+          '审阅 docs/releases/v0.2.2.md，标出需要改的描述',
+          '处理安全扫描发现的 2 个中危漏洞'
+        ]
       })
     });
+    if (interrupted) h += `<div class="sysline round-note" data-key="round-note">${ic('info')}<span class="tx">主助手复盘后结束本轮，任务未全部完成。</span></div>`;
     return h;
   }
   function threadDm() {
@@ -642,13 +696,13 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
       + msg('p4', 'opsdev', {
         chip: tchip(30), time: '10:05:20', id: 'ask-30',
         cards: `<div class="card ask">
-          <div class="card-h">${st('waiting', false)}<span class="ttl">等待你处理</span><span class="muted">· 技能加载失败</span><span class="sp"></span><span class="muted">刚刚</span></div>
+          <div class="card-h">${st('waiting', false)}<span class="ttl">等待你处理</span><span class="muted ask-topic">技能加载失败</span><span class="muted ask-time">刚刚</span></div>
           <div class="ask-q">无法加载技能 ops-registry-invoke-workflow，#30 已暂停</div>
           <div class="ask-b">npu-01 上的 Codex CLI 找不到这个技能。可以在终端里检查安装后重试，也可以让 ops-dev 不用这个技能、按 agent.md 的说明继续。</div>
-          <div class="ask-ctx"><div class="rt">${route(bots.opsdev)}<span class="sp"></span><span class="mono">/home/dev/ops-registry</span></div><pre><span class="p">CLI 日志 · 第 214 行</span>
+          <div class="ask-ctx"><div class="rt">${route(bots.opsdev)}<span class="mono ask-path">${esc(bots.opsdev.dir)}</span></div><pre><span class="p">CLI 日志 · 第 214 行</span>
 skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.codex/skills)</pre></div>
           <div class="ask-opts"><button class="btn primary">${ic('rotate-ccw', 'sm')}重试</button><button class="btn">不用技能继续</button><button class="btn ghost">取消任务</button></div>
-          <div class="ask-sec"><button class="linkbtn">${ic('scroll-text')}查看 CLI 日志</button><button class="linkbtn">${ic('folder-open')}在终端中打开目录</button><span class="sp"></span><span class="muted">重试会在同一原生会话中继续</span></div>
+          <div class="ask-sec"><button class="linkbtn" data-act="task-logs" data-task="30">${ic('scroll-text')}查看 CLI 日志</button><button class="linkbtn">${ic('folder-open')}在终端中打开目录</button><span class="sp"></span><span class="muted">重试会在同一原生会话中继续</span></div>
         </div>`
       });
   }
@@ -730,13 +784,15 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function cmpTo(text) {
     const usage = P.get('context');
     const hint = `<span class="sp"></span><span class="hint">Enter 发送 · Shift+Enter 换行</span>`;
-    if (['low', 'unknown', 'loading'].includes(usage)) return `<div class="cmp-destination"><span>回复</span><span class="rc">${av('verify', 16)}<b>验证助手 · #26</b></span></div>${hint}`;
-    if (SCENE === 'dm') return `<div class="cmp-destination"><span>发送给</span><span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span><span class="cmp-route">（直接执行，不经过主助手）</span></div>${hint}`;
+    const destination = (label, recipients, who, suffix = '') => `<div class="cmp-destination"><span>${label}</span><span class="cmp-recipients" ${preview(recipients)}>${who}</span>${suffix ? `<span class="cmp-route" ${preview(suffix)}>${suffix}</span>` : ''}</div>${hint}`;
+    if (['low', 'unknown', 'loading'].includes(usage)) return destination('回复', `${bots.verify.name} · #26`, `<span class="rc">${av('verify', 16)}<b>${esc(bots.verify.name)} · #26</b></span>`);
+    if (SCENE === 'dm') return destination('发送给', '@ops-dev', `<span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span>`, '（直接执行，不经过主助手）');
     const m = mentions(text);
-    const who = m.length
-      ? m.map((id) => (id === 'all' ? '<span class="rc"><b>@全体</b></span>' : `<span class="rc">${av(id, 16)}<b>@${esc(bots[id].name)}</b></span>`)).join('') + `<span class="cmp-route">· ${m.length > 1 || m[0] === 'all' ? '各自执行' : '直接执行'}</span>`
-      : `<span class="rc">${av('coord', 16)}<b>主助手</b></span><span class="cmp-route">（自动分派）</span>`;
-    return `<div class="cmp-destination"><span>发送给</span>${who}</div>${hint}`;
+    if (m.length) {
+      const names = m.map((id) => id === 'all' ? '@全体' : `@${bots[id].name}`).join(' ');
+      return destination('发送给', names, `<span class="rc"><b>${esc(names)}</b></span>`, '· 各自执行');
+    }
+    return destination('发送给', '主助手', `<span class="rc">${av('coord', 16)}<b>主助手</b></span>`, '（自动分派）');
   }
   function updateComposerRouting(text) {
     $('#cmp-to').innerHTML = cmpTo(text);
@@ -763,7 +819,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const val = old ? old.value : S.drafts.get(S.room) || '';
     const focused = old && document.activeElement === old;
     const xs = S.tier === 'xs';
-    const running = LIVE && !room().created;
+    const running = LIVE && !room().created && tasks.some((task) => task.status === 'running');
     el.innerHTML = `<div class="cmp-grip" data-split="cmp" role="separator" aria-orientation="horizontal" aria-label="调整输入框高度" tabindex="0" title="拖动调整输入框高度，双击恢复自动"></div>
       <div class="cmp">
         <div class="cmp-to" id="cmp-to">${cmpTo(val)}</div>
@@ -797,6 +853,65 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     ta.style.maxHeight = max + 'px';
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight + 2, max) + 'px';
+  }
+  function fillDraft(text) {
+    const field = $('#cmp-input');
+    if (!field) return;
+    field.focus();
+    const end = field.value.length;
+    const append = Boolean(field.value.trim());
+    field.setSelectionRange(append ? end : 0, end);
+    const inserted = append ? '\n' + text : text;
+    // Chromium's editing command preserves the textarea's native undo history.
+    if (!document.execCommand('insertText', false, inserted)) {
+      field.setRangeText(inserted, field.selectionStart, field.selectionEnd, 'end');
+      updateComposerRouting(field.value);
+      sizeTextarea();
+    }
+  }
+
+  let previewAnchor, previewTimer;
+  function hidePreview() {
+    clearTimeout(previewTimer);
+    if (previewAnchor?.getAttribute('aria-describedby') === 'text-preview') {
+      previewAnchor.removeAttribute('aria-describedby');
+    }
+    previewAnchor = null;
+    $('#text-preview').hidden = true;
+  }
+  function showPreview(anchor, x, y) {
+    if (!anchor?.isConnected || !anchor.dataset.textPreview) return;
+    const popover = $('#text-preview');
+    const rect = anchor.getBoundingClientRect();
+    popover.textContent = anchor.dataset.textPreview;
+    popover.hidden = false;
+    anchor.setAttribute('aria-describedby', popover.id);
+    const left = x ?? rect.left;
+    const bottom = y ?? rect.bottom;
+    const top = bottom + 8 + popover.offsetHeight <= innerHeight - 8
+      ? bottom + 8 : (y ?? rect.top) - popover.offsetHeight - 8;
+    popover.style.left = clamp(left, 8, innerWidth - popover.offsetWidth - 8) + 'px';
+    popover.style.top = clamp(top, 8, innerHeight - popover.offsetHeight - 8) + 'px';
+  }
+  function queuePreview(event) {
+    const anchor = event.target.closest('[data-text-preview]');
+    if (anchor === previewAnchor) return;
+    hidePreview();
+    if (!anchor) return;
+    previewAnchor = anchor;
+    previewTimer = setTimeout(() => showPreview(anchor, event.clientX, event.clientY), 500);
+  }
+  if (!STATIC) {
+    document.addEventListener('pointerover', queuePreview);
+    document.addEventListener('focusin', queuePreview);
+    document.addEventListener('focusout', (e) => {
+      if (e.target === previewAnchor) hidePreview();
+    });
+    document.addEventListener('scroll', hidePreview, true);
+  }
+  function previewResult() {
+    previewAnchor = $('#synth .res-row:last-child .res-text');
+    showPreview(previewAnchor);
   }
 
   /* ============ 右栏：协作面板（6.7） ============ */
@@ -857,14 +972,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
   function trow(t, child) {
     const b = bots[t.owner];
-    let l2;
-    if (t.status === 'waiting') l2 = `<span class="tx caution">${SCENE === 'dm' ? '等待你：技能加载失败' : '等待你：确认迁移方式'}</span>`;
-    else if (t.caller !== 'coord' && t.caller !== 'me') l2 = `<span class="tx">由 ${esc(bots[t.caller].name)} 转派</span>`;
-    else if (t.status === 'queued') l2 = `<span class="tx">${esc(t.dep)}</span>`;
-    else l2 = `<span class="tx">${esc(t.report || '')}</span>`;
-    const who = SCENE === 'dm' ? `<span class="own">${esc(t.conv)}</span><span>·</span>` : `${taskAvatar(t, 16)}<span class="own">${esc(b.name)}</span><span>·</span>`;
+    const issue = ['failed', 'interrupted'].includes(t.status);
+    const detail = (issue && t.detail) || (t.status === 'waiting'
+      ? `等待你：${SCENE === 'dm' ? '技能加载失败' : waits[0]?.text || '确认迁移方式'}`
+      : t.caller !== 'coord' && t.caller !== 'me' ? `由 ${bots[t.caller].name} 转派`
+      : t.status === 'queued' ? t.dep : t.report || '');
+    const owner = SCENE === 'dm' ? t.conv : b.name;
+    const who = `${SCENE === 'dm' ? '' : taskAvatar(t, 16)}<span class="own">${esc(owner)}</span>`;
+    const l2 = detail ? `<span>·</span><span class="tx ${t.status}">${esc(detail)}</span>` : '';
     const sel = S.sel && S.sel.kind === 'task' && S.sel.id === t.id;
-    return `<div class="trow${child ? ' child' : ''}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}">${st(t.status, false)}<div class="tb"><div class="l1"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><div class="l2">${who}${l2}</div></div><span class="tm">${t.status === 'queued' ? '' : t.elapsed || ''}</span></div>`;
+    return `<div class="trow${child ? ' child' : ''}${sel ? ' sel' : ''}" data-act="open-task" data-task="${t.id}" ${preview([`#${t.id} ${t.title}`, `${owner} · ${ST[t.status][1]}`, detail].filter(Boolean).join('\n'))}>${st(t.status, false)}<div class="tb"><div class="l1"><span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><div class="l2${detail ? ' has-detail' : ''}">${who}${l2}</div></div><span class="tm">${t.status === 'queued' ? '' : t.elapsed || ''}</span></div>`;
   }
   function membersTab() {
     const ids = ['coord'].concat(room().members);
@@ -909,10 +1026,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const live = t.status === 'running' || t.status === 'waiting';
     const time = t.start ? `${t.start} 开始 · ${live ? '已用' : '用时'} ${t.elapsed}` : t.status === 'queued' ? `尚未开始 · ${esc(t.dep)}` : `用时 ${t.elapsed}`;
     const tabs = [['activity', '动态'], ['reply', '回复'], ['req', '请求'], ['log', 'CLI 日志']];
-    return `<div class="dhead"><button class="icon-btn" data-act="detail-back" title="返回任务列表">${ic('chevron-left')}</button><div class="ttl">${st(t.status, false)}<span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><span class="sp"></span>${live ? `<button class="icon-btn" title="停止">${ic('circle-stop')}</button>` : `<button class="icon-btn" title="重试">${ic('rotate-ccw')}</button>`}<button class="icon-btn" title="更多：复制任务 ID、改派、在终端中打开">${ic('ellipsis')}</button></div>
+    const description = t.detail || t.report;
+    return `<div class="dhead"><button class="icon-btn" data-act="detail-back" title="返回任务列表">${ic('chevron-left')}</button><div class="ttl" ${preview(t.title)}>${st(t.status, false)}<span class="id">#${t.id}</span><span class="tx">${esc(t.title)}</span></div><span class="sp"></span>${live ? `<button class="icon-btn" title="停止">${ic('circle-stop')}</button>` : `<button class="icon-btn" title="重试" data-act="retry-task" data-task="${id}">${ic('rotate-ccw')}</button>`}<button class="icon-btn" title="更多：复制任务 ID、改派、在终端中打开">${ic('ellipsis')}</button></div>
       <dl class="dmeta">
-        <dt>状态</dt><dd>${st(t.status)}${t.report ? `<span class="muted">${esc(t.report)}</span>` : ''}</dd>
-        <dt>负责</dt><dd>${taskAvatar(t, 16)}${esc(b.name)}<button class="linkbtn" data-act="task-avatar-menu" data-task="${id}">更换任务头像</button></dd>
+        <dt>状态</dt><dd>${st(t.status)}${description ? `<span class="muted detail-status">${esc(description)}</span>` : ''}</dd>
+        <dt>负责</dt><dd><span class="detail-owner">${taskAvatar(t, 16)}<span>${esc(b.name)}</span></span><button class="linkbtn" data-act="task-avatar-menu" data-task="${id}">更换头像</button></dd>
         <dt>发起</dt><dd>${caller}</dd>
         <dt>位置</dt><dd class="mono">${esc(fullLoc(b))}</dd>
         <dt>模型</dt><dd>${esc(b.cli)} · ${esc(b.model)}<span class="muted">助手默认</span></dd>
@@ -927,6 +1045,12 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (S.dtab === 'activity') {
       if (!w) return `<div class="dempty">${t.status === 'queued' ? '任务开始后，这里实时显示命令、文件修改和工具调用。' : '没有记录到动态。'}</div>`;
       const lines = w.all || w.lines;
+      if (t.status === 'interrupted' && t.detail) {
+        return wlines([
+          ...lines.map((line) => line.st === 'run' ? { ...line, st: 'interrupted' } : line),
+          { time: '09:19:23', k: 'note', text: t.detail, st: 'interrupted' }
+        ], true);
+      }
       const sample = { st: 'run', k: 'cmd', time: '09:17:12', dur: '1.2 秒', text: '正在核对镜像摘要并记录验收结果\nregistry.example.test/shop/api@sha256:8ffe9c3912ea79c84080c942710afba6972e99097af083c91e5e328c69d43d4b' };
       return wlines(t.id === 26 ? [sample, ...lines] : lines, true);
     }
@@ -1459,6 +1583,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'work-done': (a) => { const id = +a.dataset.task; S.workDone[id] = !S.workDone[id]; renderThread({ anchor: anchorOf(a) }); },
     handoff: (a) => { S.handoff = !S.handoff; renderThread({ anchor: anchorOf(a) }); },
     answer: (a) => answer(a.dataset.v),
+    'answer-text': (a) => {
+      const text = $('input', a.closest('.ask-reply')).value.trim();
+      if (text) answer(text);
+    },
+    'task-logs': (a) => {
+      S.sel = { kind: 'task', id: +a.dataset.task };
+      S.dtab = 'log';
+      openPanel('detail');
+    },
+    'retry-task': (a) => toast(`重新运行任务 #${a.dataset.task}`),
     'open-task': (a) => {
       S.sel = { kind: 'task', id: +a.dataset.task };
       S.dtab = 'activity';
@@ -1520,7 +1654,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'jump-latest': jumpLatest,
     'fold-all': () => { const any = Object.values(S.turns).some(Boolean); [1, 2, 3].forEach((n) => (S.turns[n] = !any)); renderThread(); },
     mention: (a) => { closeMenu(); mention(a.dataset.v); },
-    fill: (a) => { const ta = $('#cmp-input'); ta.value = a.dataset.v; ta.focus(); updateComposerRouting(ta.value); sizeTextarea(); },
+    fill: (a) => fillDraft(a.dataset.v),
     send: () => send(),
     new: (a) => {
       closeMenu();
@@ -1628,6 +1762,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     renderComposer();
   });
   document.addEventListener('click', (e) => {
+    hidePreview();
     const menuHit = S.menu && S.menu.contains(e.target) ? S.menu : null;
     if (S.menu && !menuHit && !e.target.closest('[data-act$="menu"]')) closeMenu();
     const a = e.target.closest('[data-act]');
@@ -1646,6 +1781,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       : archiveAction(conversation));
   });
   document.addEventListener('input', (e) => {
+    const answerField = e.target.closest('.ask-reply input');
+    if (answerField) {
+      $('[data-act="answer-text"]', answerField.closest('.ask-reply')).disabled = !answerField.value.trim();
+    }
     if (e.target.id === 'nav-query') {
       S.search = e.target.value;
       $('.nav-scroll', $('#nav')).innerHTML = navSections();
@@ -1689,7 +1828,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (e.ctrlKey && e.shiftKey && k === 'l') { e.preventDefault(); toggleTheme(); }
     else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); ACT.new(); }
     else if (e.ctrlKey && e.shiftKey && k === 'i') { e.preventDefault(); $('#cmp-input')?.focus(); }
-    else if (e.key === 'Escape' && !$('.image-preview[open]')) closeTop();
+    else if (e.key === 'Escape' && !$('.image-preview[open]')) {
+      if (previewAnchor) hidePreview();
+      else closeTop();
+    }
     else if (e.target.id === 'cmp-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
     else if (e.target.matches && e.target.matches('[data-split]')) splitKey(e);
     else if (k === '0' && !/INPUT|TEXTAREA/.test(e.target.tagName) && $('.gbody')) { S.zoom = null; S.pan = { x: 0, y: 0 }; $$('.gbody').forEach(fitGraph); }
@@ -1834,6 +1976,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
 
   /* ============ 窗口尺寸 ============ */
   function renderAll() {
+    hidePreview();
     root.dataset.theme = S.theme;
     applyLayout();
     renderTitlebar();
@@ -1846,6 +1989,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     renderThread();
     renderGfull();
     renderLayer();
+    if (STATIC && P.get('hover') === 'result') previewResult();
   }
   window.addEventListener('resize', () => {
     const t = stepTier(TIERS, TMIN, S.tier, innerWidth);
@@ -1880,6 +2024,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     }
     if (P.get('position') === 'history') sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 180);
     if (P.has('commands')) $('#thread > [data-key="m4"]')?.scrollIntoView({ block: 'start' });
+    if (approvalReview) $('#ask-21')?.scrollIntoView({ block: 'start' });
+    if (P.get('hover') === 'result') {
+      if (STATIC) previewResult();
+      else setTimeout(previewResult, 500);
+    }
     syncLatest();
   }
   init();

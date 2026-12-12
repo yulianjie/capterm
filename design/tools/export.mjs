@@ -42,7 +42,11 @@ export const boards = [
   { file: '27-bot-project-folders-light', page: 'bot.html', query: 'scene=done&theme=light&projects=expanded', size: [1280, 820] },
   { file: '28-bot-image-attachments-light', page: 'bot.html', query: 'scene=done&theme=light&project=capterm&attachment=1', size: [1280, 820] },
   { file: '29-bot-command-preview', page: 'bot.html', query: 'scene=group&commands=preview&strip=closed', size: [1024, 720] },
-  { file: '30-bot-command-details', page: 'bot.html', query: 'scene=group&commands=open&strip=closed', size: [1024, 720] }
+  { file: '30-bot-command-details', page: 'bot.html', query: 'scene=group&commands=open&strip=closed', size: [1024, 720] },
+  { file: '31-bot-interrupted-summary-dark', page: 'bot.html', query: 'scene=done&review=interrupted&theme=dark&right=closed', size: [1200, 820] },
+  { file: '32-bot-approval-narrow-light', page: 'bot.html', query: 'scene=group&review=approval&theme=light&strip=open', size: [520, 760] },
+  { file: '33-bot-interrupted-task-dark', page: 'bot.html', query: 'scene=done&review=interrupted&theme=dark&tab=detail&right=docked', size: [1200, 800] },
+  { file: '34-bot-summary-hover-light', page: 'bot.html', query: 'scene=done&review=interrupted&theme=light&hover=result', size: [520, 760] }
 ];
 
 const candidates = [
