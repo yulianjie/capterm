@@ -1,3 +1,4 @@
+mod reader;
 #[cfg(windows)]
 mod text;
 
@@ -17,13 +18,61 @@ pub(super) use text::{open_text, read_tail, save_text};
 use crate::file_text::{FileText, SaveTextResult, TextEncoding};
 
 #[cfg(not(windows))]
-pub(super) async fn open_text(_: &str, _: TextEncoding, _: u64) -> Result<Option<FileText>> {
-    anyhow::bail!("本地文件编辑仅适用于 Windows")
+fn preview_file(path: &str) -> Result<Option<(fs::File, fs::Metadata)>> {
+    ensure!(std::path::Path::new(path).is_absolute(), "本地文件路径无效");
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file().then_some((file, metadata)))
 }
 
 #[cfg(not(windows))]
-pub(super) async fn read_tail(_: &str, _: TextEncoding) -> Result<Option<String>> {
-    anyhow::bail!("本地文件编辑仅适用于 Windows")
+pub(super) async fn open_text(
+    path: &str,
+    encoding: TextEncoding,
+    limit_mb: u64,
+) -> Result<Option<FileText>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Some((mut file, metadata)) = preview_file(&path)? else {
+            return Ok(None);
+        };
+        let limit = limit_mb.clamp(1, 50) * crate::file_text::MEBIBYTE;
+        let mut text = reader::read_text(&mut file, &metadata, encoding, limit)?;
+        if let Some(text) = &mut text {
+            text.readonly = true;
+        }
+        Ok(text)
+    })
+    .await
+    .context("本地文件读取任务中断")?
+}
+
+#[cfg(not(windows))]
+pub(super) async fn read_tail(path: &str, encoding: TextEncoding) -> Result<Option<String>> {
+    use crate::file_text::{decode_tail, tail_offset};
+    use std::io::{Read, Seek, SeekFrom};
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Some((mut file, metadata)) = preview_file(&path)? else {
+            return Ok(None);
+        };
+        let start = tail_offset(metadata.len(), encoding);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        file.take(metadata.len() - start).read_to_end(&mut data)?;
+        Ok(decode_tail(&data, start, encoding).filter(|s| reader::is_local_text(s)))
+    })
+    .await
+    .context("本地文件读取任务中断")?
 }
 
 #[cfg(not(windows))]

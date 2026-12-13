@@ -23,7 +23,7 @@ trap cleanup EXIT
 copy_licenses() {
     mkdir -p "$1"
     install -m 644 LICENSE "$1/CapTerm-Apache-2.0.txt"
-    install -m 644 assets/fonts/*-OFL.txt assets/licenses/Lucide-Feather.txt "$1/"
+    install -m 644 assets/fonts/*-OFL.txt assets/licenses/*.txt "$1/"
 }
 
 case "$platform" in

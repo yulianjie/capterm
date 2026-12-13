@@ -318,13 +318,7 @@ impl Workbench {
             .bots
             .iter()
             .filter(|b| thread.members.contains(&b.id))
-            .filter(|b| {
-                if live.mentions.is_empty() {
-                    !b.description.is_empty()
-                } else {
-                    live.mentions.contains(&b.id)
-                }
-            })
+            .filter(|b| live.mentions.is_empty() || live.mentions.contains(&b.id))
             .filter_map(|b| {
                 let host = if b.profile_id == LOCAL_PROFILE {
                     "本机".to_owned()
@@ -336,6 +330,7 @@ impl Workbench {
                 };
                 bindings.insert(b.id.clone(), self.assistant_binding(b).ok()?);
                 Some(CoordinatorBot {
+                    needs_project_rule: live.mentions.is_empty() && b.description.trim().is_empty(),
                     id: b.id.clone(),
                     name: b.name.clone(),
                     profile: format!(

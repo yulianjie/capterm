@@ -278,7 +278,7 @@ impl Workbench {
                     .child(Scrollbar::vertical(&state.metadata_scroll).mode(ScrollbarMode::Always))
             })
             .child(detail_tabs(state, &TASK_DETAIL_TABS, p))
-            .child(self.bot_task_detail_body(state, record, p))
+            .child(self.bot_task_detail_body(state, record, p, cx))
             .child(self.bot_task_detail_footer(room, task, p, cx))
     }
 
@@ -344,6 +344,7 @@ impl Workbench {
         state: &Rc<InspectorState>,
         record: HistoryRecord<'_>,
         p: Palette,
+        cx: &Context<Self>,
     ) -> Div {
         let tab = state.tab.get();
         let body = col()
@@ -460,7 +461,7 @@ impl Workbench {
                         div()
                             .px(px(14.))
                             .py(px(4.))
-                            .child(markdown::render_bot("bot-inspector-markdown", output)),
+                            .child(markdown::render_bot_linked("bot-inspector-markdown", output, cx.weak_entity(), run.and_then(|run| self.bot_run_link_origin(run)))),
                     )
                     .child(
                         row().px(px(10.)).justify_end().child(
@@ -611,6 +612,7 @@ impl Workbench {
                     kind: HistoryKind::Legacy(run),
                 },
                 p,
+                cx,
             ))
     }
 }

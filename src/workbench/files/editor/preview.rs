@@ -84,7 +84,11 @@ impl MarkdownPreview {
 fn source_prefix(source: &Rope) -> (String, bool) {
     let limit = PREVIEW_BYTES as usize;
     let end = source.floor_char_boundary(source.len().min(limit));
-    (source.slice(..end).to_string(), end < source.len())
+    let text = source.slice(..end).to_string();
+    (
+        markdown::normalize_math_delimiters(&text),
+        end < source.len(),
+    )
 }
 
 #[cfg(test)]

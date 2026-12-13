@@ -947,7 +947,11 @@ impl Workbench {
                 this.open_entry(
                     id,
                     clicked.clone(),
-                    event.click_count() > 1,
+                    if event.click_count() > 1 {
+                        OpenMode::Explicit
+                    } else {
+                        OpenMode::Select
+                    },
                     TextEncoding::Utf8,
                     window,
                     cx,
@@ -1107,7 +1111,14 @@ impl Workbench {
                         },
                         &view,
                         move |this, window, cx| {
-                            this.open_entry(id, open.clone(), true, TextEncoding::Utf8, window, cx);
+                            this.open_entry(
+                                id,
+                                open.clone(),
+                                OpenMode::Explicit,
+                                TextEncoding::Utf8,
+                                window,
+                                cx,
+                            );
                         },
                     ));
                     let menu = if entry.is_dir {
@@ -1122,7 +1133,7 @@ impl Workbench {
                                 this.open_entry(
                                     id,
                                     gbk.clone(),
-                                    true,
+                                    OpenMode::Explicit,
                                     TextEncoding::Gbk,
                                     window,
                                     cx,
@@ -1161,7 +1172,14 @@ impl Workbench {
                     },
                     &view,
                     move |this, window, cx| {
-                        this.open_entry(id, open.clone(), true, TextEncoding::Utf8, window, cx);
+                        this.open_entry(
+                            id,
+                            open.clone(),
+                            OpenMode::Explicit,
+                            TextEncoding::Utf8,
+                            window,
+                            cx,
+                        );
                     },
                 ));
                 let menu = if entry.is_dir {
@@ -1171,7 +1189,14 @@ impl Workbench {
                         "用 GBK 编码打开",
                         &view,
                         move |this, window, cx| {
-                            this.open_entry(id, gbk.clone(), true, TextEncoding::Gbk, window, cx)
+                            this.open_entry(
+                                id,
+                                gbk.clone(),
+                                OpenMode::Explicit,
+                                TextEncoding::Gbk,
+                                window,
+                                cx,
+                            )
                         },
                     ))
                 };

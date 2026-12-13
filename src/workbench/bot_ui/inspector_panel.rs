@@ -581,6 +581,8 @@ impl Workbench {
                         text,
                         (viewport.height - px(170.)).max(px(100.)),
                         p,
+                        cx.weak_entity(),
+                        self.bot_room_link_origin(room),
                     ));
             }
         }

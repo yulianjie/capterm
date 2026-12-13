@@ -323,6 +323,8 @@ impl Workbench {
     ) {
         let next_project = &self.bot_store.active_project_id;
         if self.bot_ui.active != id || previous_project != next_project {
+            self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
+            self.pending_local_link = None;
             let ui = &mut self.bot_ui;
             let previous = std::mem::replace(&mut ui.active, id);
             let next_panel = ui

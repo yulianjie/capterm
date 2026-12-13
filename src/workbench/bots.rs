@@ -31,6 +31,8 @@ impl Workbench {
             return;
         }
         self.release_active_vnc_input(cx);
+        self.pending_local_link = None;
+        self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
         self.bot_mode = bot;
         self.drawer = None;
         self.notifications_open = false;

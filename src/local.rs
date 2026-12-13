@@ -45,6 +45,10 @@ pub struct WslPaths {
 }
 
 impl WslPaths {
+    pub(crate) fn distribution(&self) -> &str {
+        &self.distribution
+    }
+
     pub fn home(&self) -> &str {
         &self.home
     }
@@ -160,7 +164,7 @@ pub use windows_pty::{open, wsl_paths};
 mod windows_console;
 
 #[cfg(not(windows))]
-pub async fn wsl_paths() -> Result<WslPaths> {
+pub async fn wsl_paths(_: Option<&str>) -> Result<WslPaths> {
     anyhow::bail!("WSL 需要 Windows")
 }
 
@@ -331,8 +335,11 @@ mod windows_pty {
         Ok(code)
     }
 
-    pub async fn wsl_paths() -> Result<WslPaths> {
+    pub async fn wsl_paths(requested: Option<&str>) -> Result<WslPaths> {
         let mut command = tokio::process::Command::new(system_directory()?.join("wsl.exe"));
+        if let Some(name) = requested {
+            command.args(["--distribution", name]);
+        }
         command
             .args([
                 "--cd",
@@ -359,7 +366,8 @@ mod windows_pty {
         let distribution = std::str::from_utf8(distribution)?;
         let home = std::str::from_utf8(home)?;
         ensure!(
-            !distribution.is_empty()
+            requested.is_none_or(|name| name.eq_ignore_ascii_case(distribution))
+                && !distribution.is_empty()
                 && !matches!(distribution, "." | "..")
                 && !distribution.contains(['\\', '/', ':'])
                 && !distribution.chars().any(char::is_control),
@@ -491,7 +499,7 @@ mod tests {
         let mut received = Vec::new();
         timeout(Duration::from_secs(30), async {
             let wsl = if shell == LocalShell::Wsl {
-                let paths = wsl_paths().await?;
+                let paths = wsl_paths(None).await?;
                 let home = paths
                     .windows_directory(paths.home())
                     .context("WSL home path")?;

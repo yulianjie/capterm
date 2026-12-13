@@ -1196,6 +1196,14 @@ fn summary_steps(reply: &str) -> (&str, Vec<&str>) {
         offset += line.len();
     }
     if let Some((start, end)) = section {
+        // Keep rich next steps in the Markdown view so their links remain
+        // clickable and their formulas are typeset instead of copied as labels.
+        if reply[end..].contains(['[', '$'])
+            || reply[end..].contains("://")
+            || reply[end..].contains(r"\(")
+        {
+            return (reply, Vec::new());
+        }
         let steps = reply[end..]
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -1217,6 +1225,12 @@ fn summary_steps(reply: &str) -> (&str, Vec<&str>) {
 #[cfg(test)]
 mod tests {
     use super::summary_steps;
+
+    #[test]
+    fn rich_next_steps_keep_their_markdown_actions() {
+        let reply = "完成。\n\n### 下一步\n- [查看报告](docs/result.md)";
+        assert_eq!(summary_steps(reply), (reply, Vec::new()));
+    }
 
     #[test]
     fn summary_turns_trailing_suggestions_into_actions_once() {

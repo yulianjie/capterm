@@ -123,6 +123,8 @@ pub(super) struct FilePane {
     error: Option<String>,
     listing: u64,
     navigation: Option<String>,
+    link_to_open: Option<(u64, String)>,
+    ignore_initial_prompt: bool,
     pending_editors: HashMap<String, PendingEditor>,
     follow_disabled: bool,
     hide_hidden: bool,
@@ -153,6 +155,12 @@ enum PathTarget {
 }
 
 impl FilePane {
+    pub(super) fn matches_wsl(&self, name: &str) -> bool {
+        self.wsl
+            .as_ref()
+            .is_some_and(|paths| paths.distribution().eq_ignore_ascii_case(name))
+    }
+
     pub(super) fn bot_directory(&self) -> Option<&str> {
         self.insertion_path(PathTarget::Folder)
             .or(self.terminal_directory.as_deref())
@@ -176,10 +184,17 @@ impl FilePane {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Select,
+    Explicit,
+    ReplyLink,
+}
+
 struct PendingEditor {
     id: u64,
     encoding: TextEncoding,
-    open_external: bool,
+    mode: OpenMode,
     task: AbortHandle,
 }
 
@@ -333,6 +348,41 @@ fn report_error(error: anyhow::Error) -> String {
 }
 
 impl Workbench {
+    pub(super) fn open_link_file(
+        &mut self,
+        id: u64,
+        directory: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab(id) else { return };
+        let directory = if matches!(tab.session, Session::Local(LocalShell::Wsl)) {
+            let Some(mapped) = tab.files.wsl.as_ref().and_then(|w| {
+                if directory == "~" || directory.starts_with("~/") {
+                    w.windows_directory(&format!("{}{}", w.home(), &directory[1..]))
+                } else {
+                    w.windows_directory(&directory)
+                }
+            }) else {
+                self.announce("无法转换 WSL 文件路径。", cx);
+                return;
+            };
+            mapped
+        } else if !tab.is_local() && (directory == "~" || directory.starts_with("~/")) {
+            // SFTP resolves relative paths against the login directory.
+            format!(".{}", &directory[1..])
+        } else {
+            directory
+        };
+        self.list(id, directory, cx);
+        let generation = self.bot_link_generation;
+        if let Some(tab) = self.tab_mut(id) {
+            tab.files.link_to_open = Some((generation, name));
+            tab.files.ignore_initial_prompt =
+                !tab.files.osc_directory && tab.files.terminal_directory.is_none();
+        }
+    }
+
     pub(super) fn list(&mut self, id: u64, mut directory: String, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
         let Some(source) = FileSource::for_tab(tab) else {
@@ -349,6 +399,7 @@ impl Workbench {
             };
             directory = home;
         }
+        tab.files.link_to_open = None;
         tab.files.listing += 1;
         tab.files.loading = true;
         tab.files.error = None;
@@ -466,6 +517,11 @@ impl Workbench {
             .navigation
             .as_deref()
             .unwrap_or(&tab.files.directory);
+        // The first shell prompt may arrive after a link opened its folder.
+        if std::mem::take(&mut tab.files.ignore_initial_prompt) || tab.files.link_to_open.is_some()
+        {
+            return;
+        }
         if changed && !tab.files.follow_disabled && current != directory {
             self.list(id, directory, cx);
         }
@@ -563,14 +619,14 @@ impl Workbench {
         &mut self,
         id: u64,
         entry: RemoteEntry,
-        explicit: bool,
+        mode: OpenMode,
         encoding: TextEncoding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if entry.is_dir {
             self.file_editor_to_activate = None;
-            if explicit {
+            if mode != OpenMode::Select {
                 self.list(id, entry.path, cx);
             } else {
                 self.toggle_directory(id, entry, cx);
@@ -590,7 +646,9 @@ impl Workbench {
         if let Some(pending) = tab.files.pending_editors.get_mut(&entry.path)
             && pending.encoding == encoding
         {
-            pending.open_external |= explicit;
+            if mode != OpenMode::Select {
+                pending.mode = mode;
+            }
             self.file_editor_to_activate = Some(pending.id);
             cx.notify();
             return;
@@ -621,7 +679,7 @@ impl Workbench {
                 PendingEditor {
                     id: request,
                     encoding,
-                    open_external: explicit,
+                    mode,
                     task,
                 },
             );
@@ -1304,6 +1362,8 @@ impl Workbench {
             self.finish_editor_save(editor, edited, result, window, cx);
             return;
         }
+        let active = self.active.filter(|_| !self.bot_mode);
+        let generation = self.bot_link_generation;
         let Some(tab) = self
             .tab_mut_for_operation(operation_id)
             .filter(|tab| tab.phase == Phase::Connected)
@@ -1315,6 +1375,11 @@ impl Workbench {
             FileEvent::List(request, result) if request == tab.files.listing => {
                 tab.files.loading = false;
                 let navigation = tab.files.navigation.take();
+                let linked = tab
+                    .files
+                    .link_to_open
+                    .take()
+                    .filter(|(request, _)| *request == generation && active == Some(id));
                 match result {
                     Ok((directory, entries)) => {
                         if navigation.as_deref() == Some(".") {
@@ -1339,12 +1404,46 @@ impl Workbench {
                         tab.files.entries = entries;
                         *tab.files.visible_rows.get_mut() = None;
                         tab.files.error = None;
+                        if let Some((_, name)) = linked {
+                            let insensitive =
+                                cfg!(windows) && tab.is_local() && tab.files.wsl.is_none();
+                            let entry =
+                                tab.files
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.name == name)
+                                    .or_else(|| {
+                                        tab.files.entries.iter().find(|e| {
+                                            insensitive && e.name.eq_ignore_ascii_case(&name)
+                                        })
+                                    })
+                                    .cloned();
+                            if let Some(entry) = entry {
+                                tab.files.filter_open = false;
+                                if entry.hidden {
+                                    tab.files.hide_hidden = false;
+                                }
+                                self.open_entry(
+                                    id,
+                                    entry,
+                                    OpenMode::ReplyLink,
+                                    TextEncoding::Utf8,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                self.announce(format!("找不到文件：{name}"), cx);
+                            }
+                        }
                     }
                     Err(error) => {
                         if let Some(address) = &mut tab.files.address {
                             address.submitted = None;
                         }
-                        tab.files.error = Some(error);
+                        tab.files.error = Some(error.clone());
+                        if linked.is_some() {
+                            self.announce(format!("无法打开文件目录 · {error}"), cx);
+                        }
                     }
                 }
             }
@@ -1391,7 +1490,8 @@ impl Workbench {
                 if pending.get().id != request {
                     return;
                 }
-                let open_external = pending.remove().open_external;
+                let mode = pending.remove().mode;
+                let open_external = mode == OpenMode::Explicit;
                 let local = tab.is_local();
                 let activate =
                     self.active == Some(id) && self.file_editor_to_activate == Some(request);
@@ -1403,6 +1503,12 @@ impl Workbench {
                         self.open_system_entry(&entry, cx);
                     }
                     Ok(None) if activate && open_external => self.download_and_open(id, entry, cx),
+                    Ok(None) if activate && mode == OpenMode::ReplyLink => {
+                        self.announce(
+                            format!("已选中 {}，此文件无法在文本编辑器中预览。", entry.name),
+                            cx,
+                        );
+                    }
                     Err(error) if self.active == Some(id) => {
                         self.announce(format!("无法打开 {} · {error}", entry.name), cx);
                     }

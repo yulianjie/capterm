@@ -203,6 +203,95 @@ fn compile_fixture(directory: &Path) -> Result<PathBuf> {
 }
 
 #[tokio::test]
+async fn project_rules_follow_the_folder_and_refresh_on_native_resume() -> Result<()> {
+    use local_agent::{CoordinatorBot, CoordinatorHistory, NativeCoordinatorMode};
+
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("selected folder");
+    fs::create_dir(&project)?;
+    let rules = project.join("BOTS.md");
+    let choice = CoordinatorChoice {
+        cli: Some(BotCli::Codex),
+        executable: compile_fixture(dir.path())?.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let room: BotConversation = serde_json::from_value(serde_json::json!({
+        "id":"room", "project_id":"folder", "title":"Rules", "turns":[
+            {"id":"one","prompt":"Check","status":"running","started_at":1}
+        ]
+    }))?;
+    let bots = [CoordinatorBot {
+        id: "review-id".into(),
+        name: "校对员".into(),
+        profile: "Host: local".into(),
+        needs_project_rule: true,
+    }];
+    let workspace = dir.path().join("workspace");
+    let (room, bots, choice, cwd) = (&room, &bots, &choice, project.to_str().unwrap());
+    let run = |native| async move {
+        let (_keep, cancel) = tokio::sync::oneshot::channel();
+        coordinate(
+            choice,
+            None,
+            "Check",
+            "Default instruction",
+            cwd,
+            None,
+            bots,
+            Some(CoordinatorHistory {
+                room,
+                turn: "one",
+                profile: LOCAL_PROFILE,
+                native,
+            }),
+            1,
+            None,
+            |_| {},
+            cancel,
+        )
+        .await
+    };
+    fs::write(dir.path().join("mode"), "codex")?;
+    fs::write(&rules, "先让校对员检查文档")?;
+    let first = run(NativeCoordinatorMode::Sequential {
+        previous: None,
+        workspace: &workspace,
+    })
+    .await?
+    .0;
+    let prompt = |n| fs::read_to_string(dir.path().join(format!("prompt-{n}")));
+    let initial = prompt(1)?;
+    assert!(initial.contains("Default instruction") && initial.contains("先让校对员检查文档"));
+    assert!(initial.contains("review-id"));
+    let previous = first.native_thread.context("native coordinator thread")?;
+    let resume = NativeCoordinatorMode::Sequential {
+        previous: Some(&previous),
+        workspace: &workspace,
+    };
+    run(resume).await?;
+    assert!(fs::read_to_string(dir.path().join("args-2"))?.contains("\nresume\n"));
+    assert!(prompt(2)?.contains("先让校对员检查文档"));
+    fs::write(&rules, "仅由主助手处理")?;
+    run(resume).await?;
+    assert!(!fs::read_to_string(dir.path().join("args-3"))?.contains("\nresume\n"));
+    assert!(prompt(3)?.contains("仅由主助手处理") && !prompt(3)?.contains("review-id"));
+    fs::remove_file(&rules)?;
+    run(resume).await?;
+    assert!(!prompt(4)?.contains("BOTS.md") && !prompt(4)?.contains("review-id"));
+    // Check the dispatch validator as well as the prompt supplied to the CLI.
+    fs::write(dir.path().join("mode"), "codex-decision")?;
+    fs::write(
+        dir.path().join("decision"),
+        r#"{"action":"assign","bot_id":"review-id","task":"Check docs"}"#,
+    )?;
+    assert!(run(resume).await.is_err());
+    fs::write(&rules, "先让校对员检查文档")?;
+    assert!(matches!(run(resume).await?.1,
+        CoordinatorDecision::Assign { bot_id, .. } if bot_id == "review-id"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_native_resume_sends_only_new_input_and_requires_the_same_thread() -> Result<()> {
     use local_agent::{CoordinatorHistory, NativeCoordinatorMode};
 

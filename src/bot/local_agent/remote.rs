@@ -42,6 +42,40 @@ pub(super) async fn read_config(
     }
 }
 
+pub(super) async fn read_project_file(
+    connection: &Connection,
+    directory: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let directory = shell_quote(directory);
+    let path = shell_quote(path);
+    let script = format!(
+        "test -x {directory} || exit 45; test ! -L {path} || exit 46; test -e {path} || exit 44; test -f {path} || exit 46; exec head -c {} < {path}",
+        limit + 1
+    );
+    let (_keep, mut cancel) = oneshot::channel();
+    let (exit, output) = capture(
+        connection,
+        &script,
+        &[],
+        &mut cancel,
+        QUERY_TIMEOUT,
+        limit + 1,
+    )
+    .await?;
+    match exit {
+        TaskExit::Exited(0) => {
+            ensure!(output.stdout.len() <= limit, "项目 BOTS.md 超过 24 KiB");
+            Ok(Some(output.stdout))
+        }
+        TaskExit::Exited(44) => Ok(None),
+        TaskExit::Exited(45) => bail!("无法访问项目目录"),
+        TaskExit::Exited(46) => bail!("项目 BOTS.md 必须是普通文件"),
+        other => bail!("读取 BOTS.md 失败（{other:?}）"),
+    }
+}
+
 pub(super) async fn resolve_cli(
     connection: &Connection,
     choice: &CoordinatorChoice,

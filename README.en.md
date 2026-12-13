@@ -28,6 +28,8 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 To assign a task directly, send `@TestCheck List the test commands to run before release` in the collaboration conversation. Use `@全体` to send the same request to every member assistant. Select an assistant in the left sidebar to open a direct conversation, assign it work, or see its tasks from other conversations.
 
+**Save project rules.** Create `BOTS.md` in the folder selected under **Add Project (添加项目…)**. Describe who handles each task, which tasks can run in parallel, and how to combine the results. The lead assistant reads the file before each scheduling decision. Its delegation rules take precedence over conflicting conversation defaults. See the [writing guide (Chinese)](docs/bots-md.md) and [sample BOTS.md](docs/examples/BOTS.md). Replace the sample names with your conversation’s member names.
+
 To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant, then choose the project directory in that environment. Each member uses the CLI credentials, permissions, and model settings of its own environment. The SSH login shell must support POSIX syntax.
 
 **You can usually leave CLI Executable (CLI 可执行文件) blank.** If CapTerm cannot find the command or the project needs a launcher, enter its full path on the machine that runs the assistant. Clear or replace that path when switching CLIs. See the [Pi, OpenCode, and DeepSeek Harness (DSH) setup guide (Chinese)](docs/bot-cli-setup.md) for project skills, subagents, and startup errors. The [Bot workspace guide](docs/design/bot-mode.md) covers model selection and history storage.

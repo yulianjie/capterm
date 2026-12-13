@@ -319,6 +319,8 @@ fn detail_content(
     text: &str,
     max_height: Pixels,
     p: Palette,
+    owner: WeakEntity<Workbench>,
+    origin: Option<crate::workbench::bot_links::LinkOrigin>,
 ) -> Div {
     let kind = match state.tab.get() {
         DetailTab::Message => "prompt",
@@ -339,7 +341,8 @@ fn detail_content(
             if source.is_empty() {
                 muted("暂无内容。", p).into_any_element()
             } else {
-                markdown::render_bot("bot-inspector-markdown", text).into_any_element()
+                markdown::render_bot_linked("bot-inspector-markdown", text, owner, origin)
+                    .into_any_element()
             },
         ))
         .when(!source.is_empty(), |el| {

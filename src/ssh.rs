@@ -2763,7 +2763,7 @@ mod tests {
         };
         let (_cancel, cancellation) = oneshot::channel();
         let room = serde_json::from_value(serde_json::json!({
-            "id":"room", "title":"SSH", "turns":[{"id":"turn","prompt":"Earlier chat in this folder","status":"running","started_at":0}]
+            "id":"room", "project_id":"ssh-project", "title":"SSH", "turns":[{"id":"turn","prompt":"Earlier chat in this folder","status":"running","started_at":0}]
         }))?;
         let (engine, decision) = local_agent::coordinate(
             &choice,
@@ -3149,6 +3149,13 @@ mod tests {
                 return Ok(());
             }
             let script = std::str::from_utf8(command)?;
+            if script.contains("/fixture/Selected Folder/BOTS.md") && script.contains("head -c") {
+                session.data(channel, b"Delegate SSH checks to the reviewer".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             if script.contains("/fixture/capterm-coordinator-pi") {
                 ensure!(
                     has_team
@@ -3176,6 +3183,7 @@ mod tests {
                         && input.contains("'--no-tools'")
                         && input.contains("Inspect the project fixture")
                         && input.contains("Always use project context")
+                        && input.contains("Delegate SSH checks to the reviewer")
                         && input.contains("Earlier chat in this folder");
                     if valid {
                         let reply = serde_json::json!({

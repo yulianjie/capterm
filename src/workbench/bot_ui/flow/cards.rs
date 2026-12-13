@@ -169,7 +169,13 @@ impl Workbench {
                 p,
             ))
             .children(plan.map(|event| {
-                self.bot_markdown(format!("plan-{}-narrative", turn.id), &event.message, p, cx)
+                self.bot_markdown(
+                    format!("plan-{}-narrative", turn.id),
+                    &event.message,
+                    p,
+                    cx,
+                    self.bot_room_link_origin(room),
+                )
             }))
             .child(
                 flow_card(p)
@@ -850,6 +856,7 @@ impl Workbench {
                     text,
                     p,
                     cx,
+                    run.and_then(|run| self.bot_run_link_origin(run)),
                 )))
             })
             .when(

@@ -1,5 +1,6 @@
 mod bot_chat;
 mod bot_discovery;
+mod bot_links;
 mod bot_profiles;
 mod bot_ui;
 mod bots;
@@ -7,6 +8,7 @@ mod commands;
 mod dialogs;
 mod files;
 mod markdown;
+mod math;
 mod monitor;
 mod sender;
 mod sessions;
@@ -407,6 +409,8 @@ struct Workbench {
     file_editors: Vec<files::FileEditor>,
     active_file_editor: Option<u64>,
     file_editor_to_activate: Option<u64>,
+    bot_link_generation: u64,
+    pending_local_link: Option<(u64, bot_links::FileLink)>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
     runtime: tokio::runtime::Runtime,
@@ -527,6 +531,8 @@ impl Workbench {
             file_editors: Vec::new(),
             active_file_editor: None,
             file_editor_to_activate: None,
+            bot_link_generation: 0,
+            pending_local_link: None,
             _pump: pump,
             _subscriptions: vec![
                 filter_subscription,
@@ -1195,6 +1201,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.start_local_tab_for(shell, None, window, cx)
+    }
+
+    fn start_local_tab_for(
+        &mut self,
+        shell: LocalShell,
+        distribution: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.start_tab(
             Session::Local(shell),
             false,
@@ -1202,13 +1218,19 @@ impl Workbench {
             cx,
             move |id, initial, events| async move {
                 let paths = if shell == LocalShell::Wsl {
-                    local::wsl_paths()
+                    local::wsl_paths(distribution.as_deref())
                         .await
                         .map(Some)
                         .map_err(|error| format!("{error:#}"))
                 } else {
                     Ok(None)
                 };
+                if distribution.is_some()
+                    && let Err(error) = &paths
+                {
+                    let _ = events.send(Event::StartFailed(id, error.clone())).await;
+                    return;
+                }
                 let wsl = paths.as_ref().ok().and_then(Option::as_ref);
                 let (commands, output) =
                     match local::open(shell, initial.cols, initial.rows, wsl).await {
@@ -1717,10 +1739,20 @@ impl Workbench {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.bind_shell(ShellInput::Local(commands));
                     self.start_local_files(id, paths, cx);
+                    if let Some((_, file)) = self.pending_local_link.take_if(|link| link.0 == id) {
+                        self.show_link_file(id, self.bot_link_generation, file, window, cx);
+                    }
                     cx.notify();
                 }
             }
             Event::StartFailed(operation_id, error) => {
+                if self
+                    .pending_local_link
+                    .take_if(|link| link.0 == operation_id)
+                    .is_some()
+                {
+                    self.bot_link_error(format!("无法打开文件所在终端 · {error}"), cx);
+                }
                 self.finish_tab(operation_id, Phase::Failed, &error, window, cx);
             }
             Event::PasswordRejected(operation_id, error) => {

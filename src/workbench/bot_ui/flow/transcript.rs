@@ -929,9 +929,11 @@ impl Workbench {
                                     turn.started_at,
                                     p,
                                 ))
-                                .child(markdown::render_bot(
+                                .child(markdown::render_bot_linked(
                                     format!("synth-{}-block-0", turn.id),
                                     text,
+                                    cx.weak_entity(),
+                                    self.bot_room_link_origin(room),
                                 )),
                         ),
                 ),
@@ -1054,7 +1056,17 @@ impl Workbench {
                                 cx,
                             ))
                             .when(!text.trim().is_empty(), |bubble| {
-                                bubble.child(self.flow_markdown(id, text.trim_end(), false, p, cx))
+                                bubble.child(
+                                    self.flow_markdown(
+                                        id,
+                                        text.trim_end(),
+                                        false,
+                                        p,
+                                        cx,
+                                        self.active_bot_conversation()
+                                            .and_then(|room| self.bot_room_link_origin(room)),
+                                    ),
+                                )
                             }),
                     ),
             )
@@ -1380,7 +1392,7 @@ impl Workbench {
         } else {
             summary_steps(&turn.reply)
         };
-        let inside = self.bot_markdown(id.clone(), text, p, cx);
+        let inside = self.bot_markdown(id.clone(), text, p, cx, self.bot_room_link_origin(room));
         let raw_reply = turn.reply.clone();
         let mut ordered_tasks = tasks.to_vec();
         ordered_tasks.sort_by_key(|task| task.created_at);
@@ -1831,9 +1843,15 @@ impl Workbench {
             _ => format!("run-{}-reply-{index}", run.id),
         };
         if run.status.is_running() {
-            markdown::render_bot(format!("{id}-block-0"), text).into_any_element()
+            markdown::render_bot_linked(
+                format!("{id}-block-0"),
+                text,
+                cx.weak_entity(),
+                self.bot_run_link_origin(run),
+            )
+            .into_any_element()
         } else {
-            self.bot_markdown(id, text, p, cx)
+            self.bot_markdown(id, text, p, cx, self.bot_run_link_origin(run))
         }
     }
 
@@ -1843,8 +1861,16 @@ impl Workbench {
         text: &str,
         p: Palette,
         cx: &Context<Self>,
+        origin: Option<crate::workbench::bot_links::LinkOrigin>,
     ) -> AnyElement {
-        self.flow_markdown(id, text, self.settings.bot_expand_replies_by_default, p, cx)
+        self.flow_markdown(
+            id,
+            text,
+            self.settings.bot_expand_replies_by_default,
+            p,
+            cx,
+            origin,
+        )
     }
 
     fn flow_markdown(
@@ -1854,6 +1880,7 @@ impl Workbench {
         expanded_by_default: bool,
         p: Palette,
         cx: &Context<Self>,
+        origin: Option<crate::workbench::bot_links::LinkOrigin>,
     ) -> AnyElement {
         let line_count = text.lines().count();
         let long = text.len() > LONG_MESSAGE_BYTES || line_count > 24;
@@ -1871,7 +1898,12 @@ impl Workbench {
         };
         let mut content = col().min_w_0().gap(px(3.));
         if long && !expanded {
-            content = content.child(markdown::render_bot(id.clone(), display));
+            content = content.child(markdown::render_bot_linked(
+                id.clone(),
+                display,
+                cx.weak_entity(),
+                origin.clone(),
+            ));
         } else {
             for (index, (segment, fold)) in flow_markdown_blocks(display).into_iter().enumerate() {
                 let block_id = format!("{id}-block-{index}");
@@ -1881,14 +1913,21 @@ impl Workbench {
                     content = content.child(
                         col()
                             .min_w_0()
-                            .child(markdown::render_bot(
+                            .child(markdown::render_bot_linked(
                                 block_id.clone(),
                                 if open { segment } else { &preview },
+                                cx.weak_entity(),
+                                origin.clone(),
                             ))
                             .child(self.flow_expand_link(block_id, open, remaining, p, cx)),
                     );
                 } else if !segment.trim().is_empty() {
-                    content = content.child(markdown::render_bot(block_id, segment));
+                    content = content.child(markdown::render_bot_linked(
+                        block_id,
+                        segment,
+                        cx.weak_entity(),
+                        origin.clone(),
+                    ));
                 }
             }
         }

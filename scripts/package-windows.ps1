@@ -88,6 +88,8 @@ try {
         'assets/windows/conpty/LICENSE' = 'Microsoft-ConPTY-MIT.txt'
         'assets/fonts/MapleMono-OFL.txt' = 'Maple-Mono-OFL.txt'
         'assets/fonts/NotoSansSC-OFL.txt' = 'Noto-Sans-SC-OFL.txt'
+        'assets/fonts/STIXTwoMath-OFL.txt' = 'STIXTwoMath-OFL.txt'
+        'assets/licenses/LaTeX-Rust.txt' = 'LaTeX-Rust.txt'
         'assets/licenses/Lucide-Feather.txt' = 'Lucide-Feather.txt'
     }
     foreach ($license in $licenses.GetEnumerator()) {
