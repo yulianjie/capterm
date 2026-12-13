@@ -13,6 +13,10 @@ on:
         description: Build Linux packages and use the macOS packages already on this release
         type: boolean
         default: false
+      verify_only:
+        description: Test packaging on all runners without creating or modifying a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,6 +28,8 @@ concurrency:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       unix: ${{ steps.tag.outputs.unix }}
@@ -37,29 +43,54 @@ jobs:
           UNIX_MATRIX: >-
             [
               {"runner":"macos-15","platform":"macos","arch":"arm64"},
-              {"runner":"macos-15-intel","platform":"macos","arch":"x86_64"},
+              {"runner":"macos-15","platform":"macos","arch":"x86_64","target":"x86_64-apple-darwin"},
               {"runner":"ubuntu-24.04","platform":"linux","arch":"amd64"},
               {"runner":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}
             ]
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent
-          fi
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=refs/tags/$TAG" |
+            python3 -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+          [[ "$TAG" == "v$version" ]]
           matrix=$(jq -c --arg reuse "$REUSE_MACOS" '
             if $reuse == "true" then map(select(.platform == "linux")) else . end
           ' <<< "$UNIX_MATRIX")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "unix=$matrix" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare a visible prerelease for independent uploads
+        if: ${{ !inputs.verify_only }}
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            [[ "$draft" == false ]]
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --prerelease --latest=false --title "CapTerm $TAG" \
+              --notes 'Windows x64 · macOS (Apple Silicon and Intel) · Linux (amd64 and arm64). Packages appear as each platform passes verification. See the SHA256SUMS files to verify downloads.'
+          else
+            echo 'Manual backfills require an existing release.' >&2
+            exit 1
+          fi
+
   windows:
     needs: version
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.verify_only
+    permissions:
+      contents: write
     uses: ./.github/workflows/windows-package.yml
+    with:
+      verify_only: ${{ inputs.verify_only || false }}
+      source_tag: ${{ needs.version.outputs.tag }}
 
   unix:
     name: Package ${{ matrix.platform }} ${{ matrix.arch }}
     needs: version
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +105,7 @@ jobs:
       TAG: ${{ needs.version.outputs.tag }}
       PLATFORM: ${{ matrix.platform }}
       ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: bash
@@ -99,7 +131,15 @@ jobs:
             libvulkan1 mesa-vulkan-drivers xvfb xdotool
 
       - name: Set up Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          if [[ -n "$RUST_TARGET" ]]; then
+            [[ "$(uname -m)" == arm64 ]]
+            rustup target add "$RUST_TARGET" --toolchain "$RUSTUP_TOOLCHAIN"
+            # Check Rosetta before building. Only the test executables need it.
+            arch -x86_64 /usr/bin/true
+            echo "CARGO_BUILD_TARGET=$RUST_TARGET" >> "$GITHUB_ENV"
+          fi
 
       - name: Check version, test, and build
         run: |
@@ -113,69 +153,91 @@ jobs:
           cargo build --release --locked
 
       - name: Package and verify
-        run: bash ../scripts/package-unix.sh "${TAG#v}" "$PLATFORM" "$ARCH"
+        run: |
+          binary="$PWD/target/${RUST_TARGET:+$RUST_TARGET/}release/capterm"
+          bash ../scripts/package-unix.sh "${TAG#v}" "$PLATFORM" "$ARCH" "$binary"
+
+      - name: Upload verified package to the release
+        if: ${{ !inputs.verify_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$PLATFORM" in
+            macos) ext=dmg ;;
+            linux) ext=deb ;;
+          esac
+          python3 ../scripts/release_assets.py upload "$TAG" "dist/CapTerm-${TAG#v}-$PLATFORM-$ARCH.$ext"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: inputs.verify_only
         with:
           name: capterm-${{ matrix.platform }}-${{ matrix.arch }}
+          retention-days: 1
           path: |
             source/dist/*.dmg
             source/dist/*.deb
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    needs: [version, windows, unix]
-    if: >-
-      !cancelled() && needs.unix.result == 'success' &&
-      (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+  # This job only writes the combined checksum file. Packages are already public.
+  unix-checksums:
+    needs: [version, unix]
+    if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate Unix checksums from published asset digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/release_assets.py unix-checksums "$TAG"
+
+  promote:
+    needs: [version, windows, unix-checksums]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify both manifests and promote the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/release_assets.py promote "$TAG"
+
+  # Verification runs also open the cross-built DMG on real Intel hardware.
+  verify-intel:
+    needs: [version, unix]
+    if: inputs.verify_only && !inputs.reuse_macos
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: capterm-*
+          name: capterm-macos-x86_64
           path: dist
-          merge-multiple: true
-
-      - name: Verify and publish packages
-        working-directory: dist
+      - name: Open the cross-built Intel app
         env:
           TAG: ${{ needs.version.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-          REUSE_MACOS: ${{ inputs.reuse_macos }}
         run: |
-          base="CapTerm-${TAG#v}"
-          if [[ "$REUSE_MACOS" == true ]]; then
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$base-macos-*.dmg"
-          fi
-          unix=("$base-linux-amd64.deb" "$base-linux-arm64.deb" \
-                "$base-macos-arm64.dmg" "$base-macos-x86_64.dmg")
-          sha256sum "${unix[@]}" > SHA256SUMS-unix.txt
-          assets=("${unix[@]}" SHA256SUMS-unix.txt)
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            sha256sum -c SHA256SUMS.txt
-            assets+=("$base-windows-x64-setup.exe" "$base-windows-x64-portable.zip" SHA256SUMS.txt)
-          fi
-
-          if [[ "$GITHUB_EVENT_NAME" == push ]] && ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "CapTerm $TAG" --notes 'Windows x64 · macOS (Apple Silicon and Intel) · Linux (amd64 and arm64). See the SHA256SUMS files to verify downloads.'
-            exit 0
-          fi
-
-          existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)
-          missing=()
-          for asset in "${assets[@]}"; do
-            digest=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest' <<< "$existing")
-            if [[ -z "$digest" ]]; then
-              missing+=("$asset")
-            elif [[ "$digest" != "sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)" ]]; then
-              echo "Release already contains a different $asset" >&2
-              exit 1
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
-          fi
+          [[ "$(uname -m)" == x86_64 ]]
+          mount=$(mktemp -d)
+          hdiutil attach "dist/CapTerm-${TAG#v}-macos-x86_64.dmg" -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          app=/Applications/CapTerm.app
+          [[ ! -e "$app" ]]
+          sudo ditto "$mount/CapTerm.app" "$app"
+          codesign --verify --deep --strict --verbose "$app"
+          lipo "$app/Contents/MacOS/capterm" -verify_arch x86_64
+          open -n -a "$app"
+          swift scripts/verify-macos-window.swift "$app"

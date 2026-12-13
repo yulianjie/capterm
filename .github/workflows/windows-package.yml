@@ -2,6 +2,14 @@ name: Package Windows x64
 
 on:
   workflow_call:
+    inputs:
+      verify_only:
+        description: Exercise release packaging without publishing
+        type: boolean
+        default: false
+      source_tag:
+        type: string
+        default: ''
 
 jobs:
   package:
@@ -13,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source_tag && format('refs/tags/{0}', inputs.source_tag) || github.sha }}
           persist-credentials: false
 
       - name: Set up Rust
@@ -69,7 +78,7 @@ jobs:
           }
 
       - name: Verify package checksums
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || inputs.verify_only
         working-directory: dist
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -84,10 +93,21 @@ jobs:
             throw 'Package checksums do not match SHA256SUMS.txt'
           }
 
+      - name: Upload verified Windows packages to the release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $base = "dist/CapTerm-$env:VERSION-windows-x64"
+          python scripts/release_assets.py upload "$env:TAG" "$base-setup.exe" "$base-portable.zip" dist/SHA256SUMS.txt
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.ref_type == 'tag'
+        if: inputs.verify_only
         with:
           name: capterm-windows-x64
+          retention-days: 1
           path: |
             dist/CapTerm-*-windows-x64-setup.exe
             dist/CapTerm-*-windows-x64-portable.zip

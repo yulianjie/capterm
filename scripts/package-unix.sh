@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run from the source checkout after cargo build --release.
+# Pass the target binary explicitly when cross-compiling.
 version=$1
 platform=$2
 arch=$3
-binary="$(pwd)/target/release/capterm"
+binary="${4:-$(pwd)/target/release/capterm}"
+test -x "$binary"
 mkdir -p dist
 dist="$(pwd)/dist"
 work=$(mktemp -d)
@@ -27,7 +28,7 @@ copy_licenses() {
 
 case "$platform" in
     macos)
-        lipo "$binary" -verify_arch "$arch"
+        [[ "$(lipo -archs "$binary")" == "$arch" ]]
         app="$work/image/CapTerm.app"
         mkdir -p "$app/Contents/"{MacOS,Resources}
         install -m 755 "$binary" "$app/Contents/MacOS/capterm"
