@@ -12,7 +12,7 @@ struct BotHostOption {
 }
 
 struct BotForm {
-    editing: Option<String>,
+    editing: Option<BotDefinition>,
     hosts: RefCell<Vec<BotHostOption>>,
     host: Cell<usize>,
     cli: Cell<BotCli>,
@@ -21,7 +21,6 @@ struct BotForm {
     role: Entity<InputState>,
     color: RefCell<String>,
     avatar: Rc<Lookup<Arc<Image>>>,
-    hidden: bool,
     description: Entity<TextareaState>,
     default_model: Entity<InputState>,
     directory: RefCell<Option<String>>,
@@ -197,7 +196,7 @@ impl Workbench {
             .and_then(|bot| hosts.iter().position(|host| host.id == bot.profile_id))
             .unwrap_or(default_host);
         let form = Rc::new(BotForm {
-            editing: definition.map(|bot| bot.id.clone()),
+            editing: definition.cloned(),
             hosts: RefCell::new(hosts),
             host: Cell::new(host),
             cli: Cell::new(definition.map_or(BotCli::Codex, |bot| bot.cli)),
@@ -217,7 +216,6 @@ impl Workbench {
                 value: RefCell::new(definition.and_then(|bot| bot.avatar.clone())),
                 ..Lookup::default()
             }),
-            hidden: definition.is_some_and(|b| b.hidden),
             description: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 4)
@@ -239,12 +237,31 @@ impl Workbench {
         });
         let p = Palette::new(self.settings.light);
         let view = cx.weak_entity();
-        let refresh_name =
-            cx.subscribe_in(&form.name, window, |_, _, _: &InputEvent, w, _| w.refresh());
-        let refresh_role =
-            cx.subscribe_in(&form.role, window, |_, _, _: &InputEvent, w, _| w.refresh());
+        let changes = [
+            &form.name,
+            &form.role,
+            &form.default_model,
+            &form.executable,
+        ]
+        .map(|field| {
+            let form = form.clone();
+            cx.subscribe_in(field, window, move |_, _, event, window, _| {
+                if matches!(event, InputEvent::Change) {
+                    form.error.take();
+                    window.refresh();
+                }
+            })
+        });
+        let description_change = cx.subscribe_in(&form.description, window, {
+            let form = form.clone();
+            move |_, _, event, window, _| {
+                if matches!(event, InputEvent::Change) && form.error.take().is_some() {
+                    window.refresh();
+                }
+            }
+        });
         window.open_dialog(cx, move |dialog, window, cx| {
-            let _keep = (&refresh_name, &refresh_role);
+            let _keep = (&changes, &description_change);
             let editing = form.editing.is_some();
             let cli = form.cli.get();
             let mono = Theme::global(cx).mono_font_family.clone();
@@ -566,13 +583,16 @@ impl Workbench {
                         .when(!editing, |el| {
                             el.child(muted("留空后会尝试根据工作目录里的 agent.md 生成介绍。", p))
                         }),
-                )
-                .children(
-                    form.error
-                        .borrow()
-                        .as_ref()
-                        .map(|error| muted(error.clone(), p).text_color(p.warn)),
                 );
+            let message = form.error.borrow().clone().or_else(|| {
+                if form.avatar.pending.get() {
+                    Some("正在读取头像图片…".to_owned())
+                } else if cwd.is_none() {
+                    Some("请先浏览并确认工作目录。".to_owned())
+                } else {
+                    None
+                }
+            });
             let submit_form = form.clone();
             let submit_view = view.clone();
             let on_created = on_created.clone();
@@ -593,13 +613,14 @@ impl Workbench {
                     window.refresh();
                     return;
                 }
+                let original = submit_form.editing.as_ref();
                 let definition = BotDefinition {
-                    id: submit_form.editing.clone().unwrap_or_default(),
+                    id: original.map(|bot| bot.id.clone()).unwrap_or_default(),
                     name,
                     role: submit_form.role.read(cx).value().trim().to_owned(),
                     color: submit_form.color.borrow().clone(),
                     avatar: submit_form.avatar.value.borrow().clone(),
-                    hidden: submit_form.hidden,
+                    hidden: original.is_some_and(|bot| bot.hidden),
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
                     cli: submit_form.cli.get(),
@@ -609,7 +630,7 @@ impl Workbench {
                     default_model: submit_form.default_model.read(cx).value().trim().to_owned(),
                 };
                 let _ = submit_view.update(cx, |view, cx| {
-                    match view.save_bot_definition(definition, window, cx) {
+                    match view.save_bot_definition(original, definition, window, cx) {
                         Ok(id) => {
                             window.close_dialog(cx);
                             if let Some(on_created) = &on_created {
@@ -672,7 +693,24 @@ impl Workbench {
                         ),
                 )
             }))
-            .footer(dialog_buttons(p).child(cancel_button(p)).child(submit))
+            .footer(
+                dialog_buttons(p)
+                    .when_some(message, |row, message| {
+                        row.child(
+                            muted(message.clone(), p)
+                                .id("bot-form-message")
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(p.warn)
+                                .line_clamp(2)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(message.clone()).build(window, cx)
+                                }),
+                        )
+                    })
+                    .child(cancel_button(p))
+                    .child(submit),
+            )
         });
     }
 

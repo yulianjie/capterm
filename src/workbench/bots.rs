@@ -352,16 +352,12 @@ impl Workbench {
 
     pub(super) fn save_bot_definition(
         &mut self,
+        original: Option<&BotDefinition>,
         definition: BotDefinition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<String> {
-        let old_avatar = self
-            .bot_store
-            .bots
-            .iter()
-            .find(|bot| bot.id == definition.id)
-            .and_then(|bot| bot.avatar.clone());
+        let old_avatar = original.and_then(|bot| bot.avatar.clone());
         let quick = if crate::bot::on_device(&definition.profile_id) {
             None
         } else {
@@ -375,19 +371,13 @@ impl Workbench {
                 .any(|saved| saved.id == profile.id))
             .then(|| profile.clone())
         };
-        let summarize = definition.description.trim().is_empty();
-        let id = self.change_bot_store(
-            move |store| {
-                let id = store.save_definition(definition)?;
-                if let Some(profile) = quick {
-                    store.quick_hosts.retain(|p| p.id != profile.id);
-                    store.quick_hosts.push(profile);
-                }
-                prune_quick_hosts(store);
-                Ok(id)
-            },
-            cx,
-        )?;
+        let summarize = original.is_none() && definition.description.trim().is_empty();
+        let saved = self
+            .bot_store
+            .persist_definition(original, definition, quick);
+        // This save did not flush pending task output or resolve a task error.
+        cx.notify();
+        let id = saved?;
         if let Some(image) = old_avatar {
             self.release_unused_avatar(image, cx);
         }
@@ -413,14 +403,7 @@ impl Workbench {
             .iter()
             .find(|bot| bot.id == id)
             .and_then(|bot| bot.avatar.clone());
-        self.change_bot_store(
-            |store| {
-                store.delete_definition(id)?;
-                prune_quick_hosts(store);
-                Ok(())
-            },
-            cx,
-        )?;
+        self.change_bot_store(|store| store.delete_definition(id), cx)?;
         if let Some(image) = old_avatar {
             self.release_unused_avatar(image, cx);
         }
@@ -1218,12 +1201,6 @@ fn matches_bot_route(connected: &ConnectionProfile, selected: &ConnectionProfile
         && connected.ssh == selected.ssh
         && connected.auth == selected.auth
         && connected.identity_files == selected.identity_files
-}
-
-fn prune_quick_hosts(store: &mut BotStore) {
-    store
-        .quick_hosts
-        .retain(|host| store.bots.iter().any(|bot| bot.profile_id == host.id));
 }
 
 #[cfg(test)]

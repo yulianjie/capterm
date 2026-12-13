@@ -184,13 +184,15 @@ impl Workbench {
                 return;
             }
         };
-        if self
+        let Some(job) = self
             .bot_summaries
             .get(&id)
-            .is_none_or(|job| job.ticket != ticket)
-        {
+            .filter(|job| job.ticket == ticket)
+        else {
             return;
-        }
+        };
+        let profile = job.profile.clone();
+        let directory = job.directory.clone();
         let saved = result.and_then(|description| {
             self.change_bot_store(
                 |store| {
@@ -199,6 +201,13 @@ impl Workbench {
                         .iter_mut()
                         .find(|b| b.id == id)
                         .context("助手已删除。")?;
+                    // The transaction may have picked up an edit from another window.
+                    if !bot.description.is_empty()
+                        || bot.profile_id != profile
+                        || bot.working_dir != directory
+                    {
+                        return Ok(());
+                    }
                     ensure!(!description.trim().is_empty(), "本地主助手返回了空简介。");
                     bot.description = description;
                     Ok(())

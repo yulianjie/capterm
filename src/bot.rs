@@ -122,7 +122,7 @@ fn same_project_directory(profile: &str, lhs: &str, rhs: &str) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BotDefinition {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -1415,6 +1415,77 @@ impl BotStore {
         Ok(result)
     }
 
+    /// The editor only owns the assistant definitions and their saved SSH hosts.
+    /// Pending task output stays in memory, even if it currently conflicts with
+    /// a checkpoint in another window.
+    pub(crate) fn persist_definition(
+        &mut self,
+        original: Option<&BotDefinition>,
+        bot: BotDefinition,
+        quick_host: Option<ConnectionProfile>,
+    ) -> Result<String> {
+        let persistence = self.persistence.as_mut().context("Bot 工作台尚未打开")?;
+        let directory = &persistence.directory;
+        let _lock = store_write_lock(directory)?;
+        let stamp = store_stamp(directory);
+        let path = directory.join(STATE_FILE);
+        let mut disk: serde_json::Value = match File::open(&path) {
+            Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
+                .with_context(|| format!("读取 {}", path.display()))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                serde_json::to_value(Self::default())?
+            }
+            Err(error) => return Err(error).with_context(|| format!("打开 {}", path.display())),
+        };
+        ensure!(disk.is_object(), "Bot 工作台数据格式错误");
+        let mut registry = Self::default();
+        if let Some(bots) = disk.get_mut("bots") {
+            registry.bots = serde_json::from_value(bots.take())?;
+        }
+        if let Some(hosts) = disk.get_mut("quick_hosts") {
+            registry.quick_hosts = serde_json::from_value(hosts.take())?;
+        }
+        let current = registry.bots.iter().find(|b| b.id == bot.id);
+        let result = match (original, current) {
+            (Some(_), None) => Err(anyhow!("助手已被删除。")),
+            (Some(original), Some(current)) if current != original => {
+                Err(anyhow!("此助手的配置已更改，请重新打开编辑窗口后再试。"))
+            }
+            _ => {
+                let id = registry.save_definition(bot)?;
+                if let Some(host) = quick_host {
+                    registry.quick_hosts.retain(|p| p.id != host.id);
+                    registry.quick_hosts.push(host);
+                }
+                registry.prune_quick_hosts();
+                Ok(id)
+            }
+        };
+        disk["bots"] = serde_json::to_value(&registry.bots)?;
+        disk["quick_hosts"] = serde_json::to_value(&registry.quick_hosts)?;
+        if result.is_ok() {
+            write_store(directory, &disk).context("保存助手配置")?;
+            if stamp == persistence.stamp {
+                persistence.stamp = store_stamp(directory);
+            }
+        }
+
+        // Adopt the current definitions even on a stale edit: live runs suspend
+        // full refresh, but reopening the form must show the new configuration.
+        // Keep the previous baseline for all uncommitted conversation changes.
+        let baseline = Arc::make_mut(&mut persistence.baseline);
+        baseline["bots"] = disk["bots"].take();
+        baseline["quick_hosts"] = disk["quick_hosts"].take();
+        self.bots = registry.bots;
+        self.quick_hosts = registry.quick_hosts;
+        result
+    }
+
+    fn prune_quick_hosts(&mut self) {
+        self.quick_hosts
+            .retain(|host| self.bots.iter().any(|bot| bot.profile_id == host.id));
+    }
+
     pub(crate) fn save_definition(&mut self, mut bot: BotDefinition) -> Result<String> {
         bot.name = bot.name.trim().to_owned();
         bot.role = bot.role.trim().to_owned();
@@ -1491,6 +1562,7 @@ impl BotStore {
             .position(|bot| bot.id == bot_id)
             .context("机器人已不存在")?;
         self.bots.remove(index);
+        self.prune_quick_hosts();
         for room in &mut self.conversations {
             room.members.retain(|member| member != bot_id);
             if room.direct_bot_id.as_deref() == Some(bot_id) {

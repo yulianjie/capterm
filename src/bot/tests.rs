@@ -623,6 +623,134 @@ fn multiple_windows_merge_and_protect_concurrent_edits() -> Result<()> {
 }
 
 #[test]
+fn editing_bot_during_a_task_conflict_preserves_both_copies_of_the_run() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut editor, _lease) = BotStore::open_in(dir.path())?;
+    let id = local_bot(&mut editor, "Runner")?;
+    let room = editor.create_conversation("Work")?;
+    let (_, active) = start_local_task(&mut editor, &room, &id, "Check")?;
+    editor.save()?;
+    let (mut other, _other_lease) = BotStore::open_in(dir.path())?;
+    editor.run_mut(&room, &active.run_id).unwrap().output = "pending output".into();
+    other.run_mut(&room, &active.run_id).unwrap().output = "saved output".into();
+    other.save()?;
+    assert!(editor.save().is_err());
+
+    let original = editor.bots[0].clone();
+    let mut edited = original.clone();
+    edited.name = "Updated".into();
+    edited.role = "Reviewer".into();
+    edited.description = "Check changes".into();
+    edited.cli = BotCli::Pi;
+    edited.executable = "/opt/bin/pi".into();
+    edited.default_model = "test/model".into();
+    edited.working_dir = "/workspace".into();
+    edited.bypass_permissions = true;
+    let saved_id = editor.persist_definition(Some(&original), edited.clone(), None)?;
+    assert_eq!(saved_id, id);
+    assert_eq!(editor.bots[0], edited);
+    assert_eq!(
+        editor.run_mut(&room, &active.run_id).unwrap().output,
+        "pending output"
+    );
+    assert!(
+        editor.save().is_err(),
+        "the task conflict must still be detected"
+    );
+
+    let (mut reopened, _reopened_lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(reopened.bots.len(), 1);
+    assert_eq!(reopened.bots[0], edited);
+    let run = reopened.run_mut(&room, &active.run_id).unwrap();
+    assert_eq!(run.output, "saved output");
+    assert_eq!(run.bot_name, "Runner");
+    assert!(run.status.is_running());
+    Ok(())
+}
+
+#[test]
+fn assistant_edit_survives_later_checkpoints_and_refreshes_other_windows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut editor, _lease) = BotStore::open_in(dir.path())?;
+    let id = editor.persist_definition(None, definition(BotCli::Codex), Some(profile()))?;
+    let original = editor.bots[0].clone();
+    let (mut other, _other_lease) = BotStore::open_in(dir.path())?;
+    other.transaction(|store| store.create_conversation("Another room"))?;
+    let mut changed = original.clone();
+    changed.profile_id = LOCAL_PROFILE.into();
+    changed.working_dir = dir.path().to_string_lossy().into_owned();
+    changed.name = "Local".into();
+    editor.persist_definition(Some(&original), changed.clone(), None)?;
+    assert!(editor.quick_hosts.is_empty());
+    assert!(editor.refresh_if_changed()?);
+    assert_eq!(editor.conversations[0].members, std::slice::from_ref(&id));
+    assert!(other.refresh_if_changed()?);
+    assert_eq!(other.bots, [changed.clone()]);
+    assert!(other.quick_hosts.is_empty());
+
+    let room = other.conversations[0].id.clone();
+    let (_, run) = start_local_task(&mut other, &room, &id, "Check")?;
+    other.save()?;
+    let mut updated = changed.clone();
+    updated.default_model = "test/updated".into();
+    editor.persist_definition(Some(&changed), updated.clone(), None)?;
+    other.run_mut(&room, &run.run_id).unwrap().output = "new output".into();
+    other.save()?;
+    editor.save()?;
+    let (mut reopened, _lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(reopened.bots, [updated]);
+    assert_eq!(
+        reopened.run_mut(&room, &run.run_id).unwrap().output,
+        "new output"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_or_invalid_assistant_edits_leave_the_saved_configuration_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut editor, _lease) = BotStore::open_in(dir.path())?;
+    let id = editor.persist_definition(None, definition(BotCli::Pi), Some(profile()))?;
+    let original = editor.bots[0].clone();
+    let mut invalid = original.clone();
+    invalid.default_model = "invalid model".into();
+    assert!(
+        editor
+            .persist_definition(Some(&original), invalid, None)
+            .is_err()
+    );
+    assert_eq!(editor.bots[0], original);
+
+    let (mut other, _other_lease) = BotStore::open_in(dir.path())?;
+    let mut updated = original.clone();
+    updated.name = "Already saved".into();
+    other.persist_definition(Some(&original), updated.clone(), None)?;
+    // A running task can keep the editor from refreshing the full store.
+    let mut stale = original.clone();
+    stale.name = "Stale form".into();
+    assert!(
+        editor
+            .persist_definition(Some(&original), stale.clone(), None)
+            .is_err()
+    );
+    assert_eq!(editor.bots[0], updated);
+    assert_eq!(editor.quick_hosts[0].id, original.profile_id);
+    let mut retry = updated.clone();
+    retry.role = "Reviewer".into();
+    editor.persist_definition(Some(&updated), retry, None)?;
+    other.transaction(|store| store.delete_definition(&id))?;
+    assert!(
+        editor
+            .persist_definition(Some(&original), stale, None)
+            .is_err()
+    );
+    assert!(editor.bots.is_empty());
+    let (reopened, _lease) = BotStore::open_in(dir.path())?;
+    assert!(reopened.bots.is_empty() && reopened.quick_hosts.is_empty());
+    Ok(())
+}
+
+#[test]
 fn same_bot_in_two_windows_resumes_only_the_matching_task_session() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut first, _first_lease) = BotStore::open_in(dir.path())?;
