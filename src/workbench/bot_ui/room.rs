@@ -188,6 +188,16 @@ impl Workbench {
         }
         for (i, t) in r.turns.iter().enumerate() {
             let _ = writeln!(md, "\n## 第 {} 轮\n\n{}\n", i + 1, t.prompt);
+            for event in &t.events {
+                use crate::bot::conversation::TurnEventKind;
+                let label = match event.kind {
+                    TurnEventKind::Steering => "你 · 插话",
+                    TurnEventKind::Revision => "主助手 · 调整计划",
+                    TurnEventKind::Plan => "主助手 · 派工",
+                    TurnEventKind::System | TurnEventKind::Stop => "系统",
+                };
+                let _ = writeln!(md, "**{label}**  {}\n", event.message);
+            }
             for task in r.tasks.iter().filter(|task| task.turn_id == t.id) {
                 let _ = writeln!(
                     md,

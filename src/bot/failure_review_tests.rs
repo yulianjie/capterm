@@ -1151,3 +1151,77 @@ async fn coordinator_sizes_the_delivered_request_using_the_matching_window() -> 
     assert!(fs::metadata(dir.path().join("received"))?.len() < 8192);
     Ok(())
 }
+
+#[tokio::test]
+async fn offline_cli_revision_sees_all_work_and_only_latest_user_scope_can_dispatch() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let executable = compile_fixture(dir)?;
+    fs::write(dir.join("mode"), "codex-decision")?;
+    let (mut store, room, turn, task, dependent) = scenario(&executable, dir)?;
+    let running = store.begin_task(&room, &task, None)?;
+    let bot = store.bots[0].id.clone();
+    for i in 2..64 {
+        store.enqueue_task(
+            &room,
+            &turn,
+            &bot,
+            &format!("Already planned work {i}"),
+            None,
+            TaskCaller::Coordinator,
+        )?;
+    }
+    let thread = &mut store.conversations[0];
+    let main = thread.turn_mut(&turn).unwrap();
+    main.steer("pause build")?;
+    let request = main.steer("keep independent checks")?;
+    let choice = CoordinatorChoice {
+        cli: Some(BotCli::Codex),
+        executable: executable.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    fs::write(dir.join("decision"), serde_json::json!({
+        "action":"revise", "text":"Stop build, wait for checks.", "stop_task_ids":[task], "assignments":[]
+    }).to_string())?;
+    let (_keep, cancel) = tokio::sync::oneshot::channel();
+    let (engine, decision) = coordinate(
+        &choice,
+        None,
+        &request,
+        "",
+        dir.to_str().unwrap(),
+        None,
+        &[],
+        Some(local_agent::CoordinatorHistory {
+            room: thread,
+            turn: &turn,
+            profile: LOCAL_PROFILE,
+            native: local_agent::NativeCoordinatorMode::Independent,
+        }),
+        0,
+        None,
+        |_| panic!("revision must not preview a final answer"),
+        cancel,
+    )
+    .await?;
+    assert!(engine.native_thread.is_none());
+    let CoordinatorDecision::Revise {
+        stop_task_ids,
+        assignments,
+        ..
+    } = decision
+    else {
+        panic!("revision expected")
+    };
+    assert_eq!(stop_task_ids, vec![task.clone()]);
+    assert!(assignments.is_empty());
+    let prompt = fs::read_to_string(dir.join("prompt-1"))?;
+    assert!(prompt.contains("pause build") && prompt.contains("keep independent checks"));
+    assert!(prompt.contains(&running.run_id) && prompt.contains(&dependent));
+    assert!(thread.tasks.iter().all(|t| prompt.contains(&t.id)));
+    thread.withdraw_tasks(&turn, &stop_task_ids, "replaced")?;
+    assert!(thread.task(&dependent).unwrap().withdrawn.is_some());
+    assert_eq!(thread.task(&task).unwrap().status, TaskStatus::Running);
+    Ok(())
+}

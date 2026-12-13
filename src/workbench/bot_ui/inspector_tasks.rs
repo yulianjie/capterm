@@ -41,19 +41,6 @@ fn panel_duration(seconds: u64) -> String {
 }
 
 impl Workbench {
-    fn bot_task_focus<'a>(
-        &self,
-        room: &'a BotConversation,
-        turns: &[(usize, &'a MainTurn)],
-        page: usize,
-    ) -> Option<&'a MainTurn> {
-        if page == 0 {
-            room.turns.last().map(|turn| turn.as_ref())
-        } else {
-            turns.get(page).map(|(_, turn)| *turn)
-        }
-    }
-
     fn bot_panel_tasks(
         &self,
         room: &BotConversation,
@@ -69,7 +56,10 @@ impl Workbench {
             .get("graph")
             .copied()
             .unwrap_or(viewport.height < px(560.));
-        let default_graph_height = if viewport.height >= px(720.) {
+        let scope = GraphScope::new(room, state.graph_turn.as_deref());
+        let default_graph_height = if scope.visible.len() > 1 {
+            304.
+        } else if viewport.height >= px(720.) {
             180.
         } else {
             160.
@@ -83,16 +73,12 @@ impl Workbench {
                 .unwrap_or(default_graph_height)
                 .clamp(120., (f32::from(viewport.height) * 0.6).max(120.))
         };
-        let turns = self.bot_graph_turns(room);
-        let graph_page = self.bot_graph_page(room, turns.len());
-        let graph_turn = turns.get(graph_page).copied();
-        let focus = self.bot_task_focus(room, &turns, graph_page);
         let visible = room
             .tasks
             .iter()
             .map(|task| task.as_ref())
             .filter(|task| {
-                (state.all_turns || focus.is_some_and(|turn| task.turn_id == turn.id))
+                (state.all_turns || scope.contains(task))
                     && (state.status_filter == 0
                         || task_group(task.status) + 1 == state.status_filter)
                     && state
@@ -104,7 +90,7 @@ impl Workbench {
         col()
             .flex_1()
             .min_h_0()
-            .child(self.bot_task_toolbar(room, p, cx))
+            .child(self.bot_task_toolbar(room, scope.visible.len() > 1, p, cx))
             .child(
                 row()
                     .h(px(30.))
@@ -134,21 +120,6 @@ impl Workbench {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex_shrink_0(),
                             )
-                            .child(
-                                panel_subtle(
-                                    if graph_page == 0 {
-                                        "实线派工 · 虚线依赖".to_owned()
-                                    } else {
-                                        format!(
-                                            "第 {} 轮 · 实线派工 · 虚线依赖",
-                                            graph_turn.map_or(0, |(index, _)| index + 1)
-                                        )
-                                    },
-                                    p,
-                                )
-                                .min_w_0()
-                                .truncate(),
-                            )
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.settings
                                     .bot_layout
@@ -157,7 +128,7 @@ impl Workbench {
                                 view.schedule_bot_layout_save(cx);
                             })),
                     )
-                    .child(self.bot_graph_pager(room, graph_page, turns.len(), p, cx))
+                    .child(self.bot_graph_pager(&scope, p, cx))
                     .when(!state.zoomed, |el| {
                         el.child(
                             panel_icon(
@@ -176,9 +147,9 @@ impl Workbench {
                     }),
             )
             .when(graph_open && !state.graph_expanded, |el| {
-                el.child(self.bot_call_graph(
+                el.child(self.bot_graph_view(
                     room,
-                    graph_turn.map(|(_, turn)| turn),
+                    &scope,
                     size((viewport.width - px(19.)).max(px(1.)), px(graph_height)),
                     p,
                     cx,
@@ -266,9 +237,16 @@ impl Workbench {
             )
     }
 
-    fn bot_task_toolbar(&self, room: &BotConversation, p: Palette, cx: &Context<Self>) -> Div {
+    fn bot_task_toolbar(
+        &self,
+        room: &BotConversation,
+        parallel: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let state = &self.bot_ui.panel;
         let scoped = state.all_turns;
+        let focused = if parallel { "进行中" } else { "本轮" };
         let status = state.status_filter;
         let owner = state.owner_filter.clone();
         let filters_active = status > 0 || owner.is_some();
@@ -304,11 +282,11 @@ impl Workbench {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(if scoped { "全部轮次" } else { "本轮" })
+                            .child(if scoped { "全部轮次" } else { focused })
                             .child(icon(IconName::ChevronDown, 12., p.dim)),
                     )
                     .dropdown_menu(move |mut menu, _, _| {
-                        for (all, name) in [(false, "本轮"), (true, "全部轮次")] {
+                        for (all, name) in [(false, focused), (true, "全部轮次")] {
                             menu = menu.item(
                                 menu_action(name, &weak, move |view, _, cx| {
                                     view.bot_ui.panel.all_turns = all;
@@ -582,6 +560,7 @@ impl Workbench {
                     })
             })
             .or_else(|| match &task.caller {
+                TaskCaller::Assistant { bot_name, .. } if task.parallel => Some(format!("由 {bot_name} 并行派工")),
                 TaskCaller::Assistant { bot_name, .. } => Some(format!("由 {bot_name} 转派")),
                 _ => None,
             })
@@ -839,6 +818,9 @@ impl Workbench {
         } else {
             Vec::new()
         };
+        let acknowledge = (!room.archived && task.status == TaskStatus::Interrupted
+            && room.turns.iter().any(|t| t.id == task.turn_id && !t.status.is_running()))
+            .then(|| task.run_id.clone());
         let selected_avatar = task.avatar.clone();
         let (room, task) = (room.id.clone(), task.id.clone());
         panel_icon(
@@ -874,6 +856,18 @@ impl Workbench {
             let menu = menu.submenu("更换任务头像", window, cx, move |menu, _, _| {
                 super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
             });
+            let menu = if let Some(run_id) = acknowledge.clone() {
+                let room = destination_room.clone();
+                let task = destination_task.clone();
+                menu.item(menu_action("已核实未在运行，撤下此项及后续依赖", &weak, move |view, _, cx| {
+                    let result = view.change_bot_store(|store| {
+                        let thread = store.conversations.iter_mut().find(|r| r.id == room)
+                            .context("会话已不存在。")?;
+                        thread.acknowledge_interruption(&task, run_id.as_deref())
+                    }, cx);
+                    if let Err(error) = result { view.show_bot_ui_error(error, cx); }
+                }))
+            } else { menu };
             if alternatives.is_empty() {
                 menu
             } else {
@@ -912,8 +906,10 @@ fn panel_waiting_dependencies(room: &BotConversation, task: &BoardTask) -> Optio
     }
     let ids = task
         .depends_on
-        .iter()
-        .filter_map(|id| room.tasks.iter().find(|task| &task.id == id))
+        .iter().map(String::as_str)
+        .chain(task.parent_task_id().filter(|_| !task.parallel))
+        .filter_map(|id| room.task(id))
+        .filter(|task| task.status != TaskStatus::Succeeded)
         .map(|dependency| format!("#{}", dependency.seq))
         .collect::<Vec<_>>();
     (!ids.is_empty()).then(|| format!("等待 {}", ids.join("、")))

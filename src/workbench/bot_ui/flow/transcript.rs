@@ -529,6 +529,28 @@ impl Workbench {
                 )
             });
         let key = TurnKey::new(&room.id, &turn.id);
+        let resume_label = if self.revision_held(&key) {
+            Some("重试调整")
+        } else if !room.archived && tasks.iter().any(|t| t.restorable()) {
+            Some("恢复队列")
+        } else if !room.archived
+            && turn.revision_pending()
+            && turn.status == BotRunStatus::Interrupted
+        {
+            Some("恢复调整")
+        } else {
+            None
+        };
+        let resume = resume_label.map(|label| {
+            let key = key.clone();
+            flow_link(format!("{id}-resume"), label, IconName::RotateCcw, p).on_click(cx.listener(
+                move |view, _, window, cx| {
+                    if let Err(error) = view.resume_bot_schedule(&key, window, cx) {
+                        view.show_bot_ui_error(format!("恢复失败 · {error:#}"), cx);
+                    }
+                },
+            ))
+        });
         let stop = self.can_stop_bot_round(&key).then(|| {
             flow_link(format!("{id}-stop"), "停止本轮", IconName::CircleStop, p)
                 .on_click(cx.listener(move |view, _, _, cx| view.cancel_main_turn(&key, cx)))
@@ -569,6 +591,7 @@ impl Workbench {
                                 .max_w(px(if width < 640. { 112. } else { 240. }))
                                 .truncate(),
                         )
+                        .children(resume)
                         .children(stop),
                 ),
             );
@@ -723,7 +746,7 @@ impl Workbench {
         for event in turn
             .events
             .iter()
-            .filter(|event| event.kind == TurnEventKind::System)
+            .filter(|event| event.kind != TurnEventKind::Plan)
         {
             events.push((event.at, TurnEntry::System(event)));
         }
@@ -755,7 +778,7 @@ impl Workbench {
             .find(|task| task.handoff.is_some())
             .map(|task| task.id.as_str());
         let mut previous: Option<(&str, u64)> = None;
-        for (at, event) in events {
+        for (entry_index, (at, event)) in events.into_iter().enumerate() {
             let author = match event {
                 TurnEntry::Work(task, _) | TurnEntry::Question(task, _) => {
                     Some(task.bot_id.as_str())
@@ -876,6 +899,17 @@ impl Workbench {
                 TurnEntry::Run(run) => {
                     entry.child(self.bot_transcript_run(room, run, avatar_size, p, cx))
                 }
+                TurnEntry::System(event) if event.kind == TurnEventKind::Steering => {
+                    entry.child(self.bot_user_message(
+                        format!("{id}-steering-{entry_index}"),
+                        &event.message,
+                        event.at,
+                        muted("插话 · 主助手", p),
+                        avatar_size,
+                        p,
+                        cx,
+                    ))
+                }
                 TurnEntry::System(event) => {
                     entry.child(self.bot_turn_system_event(room, event, inset, p, cx))
                 }
@@ -920,9 +954,11 @@ impl Workbench {
             && turn.status != BotRunStatus::Succeeded
             && (turn.status.is_running()
                 || turn.events.is_empty()
-                || (turn.status == BotRunStatus::Failed
-                    && !turn.events.iter().any(|event| event.message == turn.detail)));
-        entry.when(show_detail || stop.is_some(), |entry| {
+                || (matches!(
+                    turn.status,
+                    BotRunStatus::Failed | BotRunStatus::Interrupted
+                ) && !turn.events.iter().any(|event| event.message == turn.detail)));
+        entry.when(show_detail || stop.is_some() || resume.is_some(), |entry| {
             entry.child(
                 row()
                     .ml(px(inset))
@@ -934,6 +970,7 @@ impl Workbench {
                                 bot_status_color(turn.status, p),
                             ))
                     })
+                    .children(resume)
                     .children(stop),
             )
         })
@@ -1623,10 +1660,17 @@ impl Workbench {
                     .child(icon(IconName::Info, 14., p.muted)),
             )
             .child(
-                message_text(event.message.clone(), p.muted)
-                    .flex_1()
-                    .text_size(ui_text(12.))
-                    .line_height(ui_text(19.)),
+                message_text(
+                    if event.kind == TurnEventKind::Revision {
+                        format!("主助手调整计划 · {}", event.message)
+                    } else {
+                        event.message.clone()
+                    },
+                    p.muted,
+                )
+                .flex_1()
+                .text_size(ui_text(12.))
+                .line_height(ui_text(19.)),
             )
             .when_some(
                 event

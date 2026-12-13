@@ -321,7 +321,14 @@ impl Workbench {
                         }
                     }))
                     .child(icon(IconName::ArrowRightLeft, 14., p.muted))
-                    .child(heading("交接").flex_shrink_0())
+                    .child(
+                        heading(if task.parallel {
+                            "并行派工"
+                        } else {
+                            "交接"
+                        })
+                        .flex_shrink_0(),
+                    )
                     .when(width >= 640., |header| {
                         header.child(
                             row()

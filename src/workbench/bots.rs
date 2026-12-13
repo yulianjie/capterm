@@ -443,7 +443,7 @@ impl Workbench {
             .turns
             .iter()
             .find(|turn| turn.id == task.turn_id)
-            .map_or_else(String::new, |turn| turn.prompt.clone());
+            .map_or_else(String::new, |turn| turn.effective_request());
         if task.pending_coordinator_retry().is_some() {
             // Only user messages on the original task can authorize an image.
             for answer in task
@@ -1020,6 +1020,12 @@ impl Workbench {
         }
     }
 
+    pub(super) fn can_cancel_bot_run(&self, key: &TurnKey, id: &str) -> bool {
+        self.bot_runs
+            .get(id)
+            .is_some_and(|run| run.key == *key && run.cancel.is_some())
+    }
+
     pub(super) fn cancel_bot_task(&mut self, run_id: &str, cx: &mut Context<Self>) {
         if let Some(run) = self.bot_runs.get_mut(run_id)
             && let Some(cancel) = run.cancel.take()
@@ -1053,6 +1059,7 @@ impl Workbench {
                     update_notices = true;
                     let key = task.key.clone();
                     self.apply_worker_controls(&key, &id, actions, cx);
+                    self.settle_bot_round(&key, window, cx);
                 }
                 if self.bot_checkpoint.is_none() {
                     self.bot_checkpoint = Some(cx.spawn(async |view, cx| {

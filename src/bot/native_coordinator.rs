@@ -97,7 +97,7 @@ impl BotConversation {
     fn coordinator_only_turn(&self, turn: &str, status: BotRunStatus) -> bool {
         self.turns
             .last()
-            .is_some_and(|last| last.id == turn && last.status == status)
+            .is_some_and(|last| last.id == turn && last.status == status && !last.has_steering())
             && !self
                 .turns
                 .iter()

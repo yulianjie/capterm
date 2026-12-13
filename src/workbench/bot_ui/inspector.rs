@@ -6,11 +6,6 @@ use crate::bot::board::{BoardTask, TaskCaller, TaskStatus};
 use super::*;
 
 const DETAIL_PAGE: usize = 5200;
-#[derive(Default)]
-pub(super) struct InsightState {
-    graph_turn: usize,
-}
-
 impl Workbench {
     pub(super) fn open_bot_inspector(
         &mut self,

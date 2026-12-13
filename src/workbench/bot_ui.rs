@@ -42,7 +42,7 @@ use super::markdown;
 use super::ui::{
     Palette, button, col, icon, icon_tool, input, menu_action, primary, row, target, ui_text,
 };
-use inspector::{InsightState, preview};
+use inspector::preview;
 
 use navigation::{avatar_color, bot_avatar};
 const TRANSCRIPT_PAGE: usize = 14;
@@ -84,7 +84,6 @@ pub(super) struct BotWorkspaceUi {
     model: Entity<InputState>,
     show_model: bool,
     drafts: HashMap<String, BotDraft>,
-    insights: HashMap<String, InsightState>,
     history_page: usize,
     room_panels: HashMap<String, inspector::PanelUi>,
     flow: flow::FlowUi,
@@ -158,7 +157,6 @@ impl BotWorkspaceUi {
             model,
             show_model: false,
             drafts: HashMap::new(),
-            insights: HashMap::new(),
             history_page: 0,
             room_panels: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -481,6 +479,7 @@ impl Workbench {
             cx,
         ) {
             Ok(()) => {
+                self.select_graph_turn(None, cx);
                 self.bot_ui.error = None;
                 self.bot_ui.images.clear();
                 self.bot_ui

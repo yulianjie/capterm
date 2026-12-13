@@ -1,5 +1,6 @@
 use super::*;
 use crate::bot::{HistoryUsage, ModelContextUsage};
+use crate::workbench::bot_chat::TurnKey;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 struct MentionOption {
@@ -9,6 +10,37 @@ struct MentionOption {
 }
 
 impl Workbench {
+    fn send_bot_update(&mut self, key: &TurnKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_bot_conversation()
+            .is_none_or(|room| room.id != key.room)
+            || self.bot_ui.flow.reply.is_some()
+        {
+            return;
+        }
+        let value = self.bot_ui.composer.read(cx).value();
+        let prompt = image_message(&value, &self.bot_ui.images);
+        if prompt.trim().is_empty() {
+            self.show_bot_ui_error("请先输入要插入的消息。", cx);
+            self.focus_bot_composer(window, cx);
+            return;
+        }
+        match self.steer_bot_round(key, &prompt, window, cx) {
+            Ok(()) => {
+                self.bot_ui.images.clear();
+                self.bot_ui.error = None;
+                self.bot_ui
+                    .composer
+                    .update(cx, |input, cx| input.clean(window, cx));
+                self.select_graph_turn(Some(key.turn.clone()), cx);
+                self.focus_bot_round(&key.turn, cx);
+                self.focus_bot_composer(window, cx);
+                cx.notify();
+            }
+            Err(error) => self.show_bot_ui_error(format!("插话失败 · {error:#}"), cx),
+        }
+    }
+
     pub(super) fn bot_composer(
         &self,
         thread: Option<&BotConversation>,
@@ -35,6 +67,33 @@ impl Workbench {
         let value = input.value();
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
         let replying = self.bot_ui.flow.reply.as_ref();
+        let steerable = thread
+            .filter(|_| direct.is_none() && replying.is_none())
+            .map(|room| {
+                room.turns
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, turn)| turn.status.is_running())
+                    .filter_map(|(i, turn)| {
+                        let key = TurnKey::new(&room.id, &turn.id);
+                        self.can_stop_bot_round(&key).then(|| {
+                            (
+                                key,
+                                format!(
+                                    "插入第 {} 轮 · {}",
+                                    i + 1,
+                                    preview(
+                                        &crate::bot::attachments::message_label(&turn.prompt),
+                                        32
+                                    )
+                                ),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let running_rounds = thread.map_or(0, |room| {
             room.turns
                 .iter()
@@ -263,6 +322,31 @@ impl Workbench {
                                 )
                             })
                             .child(div().flex_1())
+                            .when(!steerable.is_empty(), |row| {
+                                let weak = cx.weak_entity();
+                                row.child(
+                                    button("bot-steer", "插话", p)
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .flex_shrink_0()
+                                        .tooltip(
+                                            "选择轮次，发送草稿给该轮主助手调整计划，沿用原模型",
+                                        )
+                                        .dropdown_menu(move |mut menu, _, _| {
+                                            for (key, label) in &steerable {
+                                                let key = key.clone();
+                                                menu = menu.item(menu_action(
+                                                    label.clone(),
+                                                    &weak,
+                                                    move |view, window, cx| {
+                                                        view.send_bot_update(&key, window, cx);
+                                                    },
+                                                ));
+                                            }
+                                            menu
+                                        }),
+                                )
+                            })
                             .when(!minimal && height >= 600., |row| {
                                 row.child(
                                     muted("Enter 发送 · Shift+Enter 换行", p)

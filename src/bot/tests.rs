@@ -2934,3 +2934,291 @@ fn pi_stream_hides_split_actions_until_final_message() -> Result<()> {
     );
     Ok(())
 }
+
+fn peer_interrupt(task: &str, target: &str, run: Option<&str>) -> WorkerAction {
+    WorkerAction::Interrupt {
+        task_id: task.into(),
+        target_task_id: target.into(),
+        target_run_id: run.map(str::to_owned),
+        reason: "Overlapping changes".into(),
+    }
+}
+
+#[test]
+fn peer_assignment_runs_now_but_delegate_and_inspect_wait_for_success() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Peer work")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    local_bot(&mut store, "Beta")?;
+    let (root, first) = start_local_task(&mut store, &room, &alpha, "Review")?;
+    let action = WorkerAction::parse_line(&format!(r#"CAPTERM_ACTION {{"type":"assign","task_id":"{root}","assistant":"@Beta","request":"Independent check","model":null}}"#))?.unwrap();
+    let child = delegated_id(store.apply_worker_action(&room, &first.run_id, &action)?);
+    assert_eq!(
+        store.apply_worker_action(&room, &first.run_id, &action)?,
+        WorkerActionEffect::Ignored
+    );
+    let second = store.begin_task(&room, &child, None)?;
+    assert!(std::str::from_utf8(&second.native.input)?.contains(&first.run_id));
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &second.run_id,
+                &peer_interrupt(&child, &root, Some(&first.run_id))
+            )
+            .is_err()
+    );
+    let handoff = delegated_id(store.apply_worker_action(
+        &room,
+        &first.run_id,
+        &delegate_action(&root, "@Beta", "Follow up"),
+    )?);
+    let WorkerActionEffect::Refresh(refresh) = store.apply_worker_action(
+        &room,
+        &first.run_id,
+        &WorkerAction::Inspect {
+            task_id: root.clone(),
+            target_task_id: child.clone(),
+        },
+    )?
+    else {
+        panic!("missing refresh")
+    };
+    assert!(store.begin_task(&room, &refresh, None).is_err());
+    assert!(store.begin_task(&room, &handoff, None).is_err());
+    store.apply_worker_action(
+        &room,
+        &second.run_id,
+        &WorkerAction::Progress {
+            task_id: child.clone(),
+            status: ReportedStatus::Working,
+            message: "fresh evidence".into(),
+        },
+    )?;
+    store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None);
+    let updated = store.begin_task(&room, &refresh, None)?;
+    let text = String::from_utf8(updated.native.input)?;
+    assert!(
+        text.contains("fresh evidence") && text.contains(&format!("Inspect task {child} first"))
+    );
+    assert!(store.begin_task(&room, &handoff, None).is_ok());
+    Ok(())
+}
+
+#[test]
+fn peer_stop_checks_turn_run_identity_dependencies_and_late_events() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Scoped stop")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let (older, old) = start_local_task(&mut store, &room, &beta, "Older")?;
+    let (root, first) = start_local_task(&mut store, &room, &alpha, "Change")?;
+    let turn = store.conversations[0].task(&root).unwrap().turn_id.clone();
+    let mut queue =
+        |request| store.enqueue_task(&room, &turn, &beta, request, None, TaskCaller::Coordinator);
+    let target = queue("conflicting")?;
+    let dependent = queue("requires conflict")?;
+    let tail = queue("requires dependent")?;
+    let independent = queue("independent")?;
+    store.set_task_dependencies(&room, &dependent, vec![target.clone()])?;
+    store.set_task_dependencies(&room, &tail, vec![dependent.clone()])?;
+    let running = store.begin_task(&room, &target, None)?;
+    for action in [
+        peer_interrupt(&root, &older, Some(&old.run_id)),
+        peer_interrupt(&root, &root, Some(&first.run_id)),
+        peer_interrupt(&root, &target, Some(&old.run_id)),
+        peer_interrupt(&root, &target, None),
+        peer_interrupt(&target, &target, Some(&running.run_id)),
+    ] {
+        assert!(
+            store
+                .apply_worker_action(&room, &first.run_id, &action)
+                .is_err()
+        );
+    }
+    let stop = peer_interrupt(&root, &target, Some(&running.run_id));
+    assert_eq!(
+        store.apply_worker_action(&room, &first.run_id, &stop)?,
+        WorkerActionEffect::Withdrawn
+    );
+    let thread = &store.conversations[0];
+    assert_eq!(
+        thread.task(&target).unwrap().interrupted_by,
+        std::slice::from_ref(&root)
+    );
+    assert_eq!(thread.task(&target).unwrap().status, TaskStatus::Running);
+    assert_eq!(thread.task(&older).unwrap().status, TaskStatus::Running);
+    for id in [&dependent, &tail] {
+        assert!(thread.task(id).unwrap().interrupted_by.is_empty());
+        assert_eq!(thread.task(id).unwrap().status, TaskStatus::Cancelled);
+        assert!(thread.task(id).unwrap().withdrawn.is_some());
+    }
+    assert!(
+        thread
+            .turns
+            .last()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.message.contains("Alpha") && e.message.contains("Overlapping"))
+    );
+    assert!(store.begin_task(&room, &independent, None).is_err());
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &running.run_id,
+                &delegate_action(&target, "@Alpha", "too late")
+            )
+            .is_err()
+    );
+    assert!(store.finish_run(&room, &running.run_id, BotRunStatus::Succeeded, None));
+    assert_eq!(
+        store.conversations[0].task(&target).unwrap().status,
+        TaskStatus::Cancelled
+    );
+    store.retry_task(&room, &target)?;
+    let retry = store.begin_task(&room, &target, None)?;
+    assert_ne!(retry.run_id, running.run_id);
+    let restored: BotConversation =
+        serde_json::from_value(serde_json::to_value(&store.conversations[0])?)?;
+    assert_eq!(restored.task(&target).unwrap().interrupted_by, [root]);
+    assert!(
+        store
+            .apply_worker_action(&room, &first.run_id, &stop)
+            .is_err()
+    );
+    store.begin_task(&room, &independent, None)?;
+    Ok(())
+}
+
+#[test]
+fn steering_is_durable_blocks_old_authority_and_never_replays_an_unconfirmed_stop() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Change")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let (root, first) = start_local_task(&mut store, &room, &alpha, "Old task")?;
+    let turn = store.conversations[0].task(&root).unwrap().turn_id.clone();
+    let target = store.enqueue_task(
+        &room,
+        &turn,
+        &beta,
+        "Conflicting",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let old = store.begin_task(&room, &target, None)?;
+    let extra = store.enqueue_task(
+        &room,
+        &turn,
+        &beta,
+        "Documentation",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    store.conversations[0].bind_queued(&extra, "binding")?;
+    let thread = &mut store.conversations[0];
+    let main = thread.turn_mut(&turn).unwrap();
+    main.steer("Leave the UI alone")?;
+    let request = main.steer("Add docs")?;
+    assert!(request.contains("User's task") && request.ends_with("Add docs"));
+    assert!(main.steer(&"a".repeat(65536)).is_err());
+    assert_eq!(main.request_version(), 2);
+    assert!(store.begin_task(&room, &extra, None).is_err());
+    let stale = peer_interrupt(&root, &target, Some(&old.run_id));
+    assert!(
+        store
+            .apply_worker_action(&room, &first.run_id, &stale)
+            .is_err()
+    );
+    let thread = &mut store.conversations[0];
+    assert!(
+        thread
+            .withdraw_tasks(&turn, &[target.clone(), "bad".into()], "invalid")
+            .is_err()
+    );
+    assert!(thread.task(&target).unwrap().withdrawn.is_none());
+    thread.withdraw_tasks(&turn, std::slice::from_ref(&target), "Stop UI")?;
+    thread
+        .turn_mut(&turn)
+        .unwrap()
+        .events
+        .push(conversation::TurnEvent {
+            at: 1,
+            kind: conversation::TurnEventKind::Revision,
+            message: "Change".into(),
+            task_id: None,
+        });
+    assert!(
+        store
+            .apply_worker_action(
+                &room,
+                &first.run_id,
+                &delegate_action(&root, "@Beta", "obsolete")
+            )
+            .is_err()
+    );
+    store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None);
+    store.finish_run(
+        &room,
+        &old.run_id,
+        BotRunStatus::Interrupted,
+        Some("unknown".into()),
+    );
+    assert!(store.begin_task(&room, &extra, None).is_err());
+    assert!(
+        store
+            .retry_task_by_coordinator(&room, &turn, &target, "replay")
+            .is_err()
+    );
+    let tmp = tempfile::tempdir()?;
+    serde_json::to_writer(File::create(tmp.path().join(STATE_FILE))?, &store)?;
+    let (mut reopened, _guard) = BotStore::open_in(tmp.path())?;
+    let thread = &mut reopened.conversations[0];
+    assert_eq!(thread.turns[0].effective_request(), request);
+    assert!(!thread.turns[0].revision_pending());
+    assert!(thread.task(&extra).unwrap().restorable());
+    assert!(!thread.task(&target).unwrap().restorable());
+    assert!(thread.acknowledge_interruption(&target, None).is_err());
+    thread.acknowledge_interruption(&target, Some(&old.run_id))?;
+    assert_eq!(thread.task(&target).unwrap().status, TaskStatus::Cancelled);
+    assert_eq!(
+        thread.runs.last().unwrap().status,
+        BotRunStatus::Interrupted
+    );
+    assert!(thread.task(&extra).unwrap().restorable());
+    Ok(())
+}
+
+#[test]
+fn stopping_during_revision_cannot_resurrect_old_queue_on_restart() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("stop")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let (root, run) = start_local_task(&mut store, &room, &bot, "Main")?;
+    let turn = store.conversations[0].task(&root).unwrap().turn_id.clone();
+    let pending = store.enqueue_task(
+        &room,
+        &turn,
+        &bot,
+        "Remaining",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let thread = &mut store.conversations[0];
+    thread.bind_queued(&pending, "original")?;
+    thread.turn_mut(&turn).unwrap().steer("replace the plan")?;
+    thread.request_turn_stop(&turn);
+    assert!(!thread.turns[0].revision_pending());
+    assert_eq!(thread.task(&pending).unwrap().status, TaskStatus::Cancelled);
+    assert_eq!(thread.task(&root).unwrap().status, TaskStatus::Running);
+    assert!(thread.task(&root).unwrap().withdrawn.is_some());
+    store.recover_interrupted();
+    let thread = &store.conversations[0];
+    assert_eq!(thread.task(&root).unwrap().status, TaskStatus::Interrupted);
+    assert_eq!(thread.task(&pending).unwrap().status, TaskStatus::Cancelled);
+    assert!(!thread.tasks.iter().any(|t| t.restorable()));
+    assert!(!store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None));
+    Ok(())
+}

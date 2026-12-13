@@ -36,6 +36,8 @@ pub(super) struct PanelUi {
     all_rooms: bool,
     zoomed: bool,
     graph_expanded: bool,
+    graph_turn: Option<String>,
+    graph_scroll: ScrollHandle,
     status_filter: usize,
     owner_filter: Option<String>,
     task_scroll: ScrollHandle,
@@ -54,6 +56,8 @@ impl Default for PanelUi {
             all_rooms: false,
             zoomed: false,
             graph_expanded: false,
+            graph_turn: None,
+            graph_scroll: ScrollHandle::new(),
             status_filter: 0,
             owner_filter: None,
             task_scroll: ScrollHandle::new(),
@@ -64,10 +68,10 @@ impl Default for PanelUi {
 }
 
 impl PanelUi {
-    fn graph_camera(&self, room: &str) -> Rc<GraphCamera> {
+    fn graph_camera(&self, turn: &str) -> Rc<GraphCamera> {
         self.cameras
             .borrow_mut()
-            .entry(room.to_owned())
+            .entry(turn.to_owned())
             .or_default()
             .clone()
     }
@@ -150,9 +154,7 @@ impl Workbench {
             return None;
         }
         let room = self.active_bot_conversation()?;
-        let turns = self.bot_graph_turns(room);
-        let page = self.bot_graph_page(room, turns.len());
-        let turn = turns.get(page).copied();
+        let scope = GraphScope::new(room, self.bot_ui.panel.graph_turn.as_deref());
         Some(
             col()
                 .w_full()
@@ -168,25 +170,14 @@ impl Workbench {
                         .border_b_1()
                         .border_color(p.line)
                         .child(icon(IconName::Workflow, 14., p.dim))
+                        .child(panel_text("调用图", 13., p.ink).font_weight(FontWeight::SEMIBOLD))
                         .child(
-                            panel_text(
-                                turn.map_or_else(
-                                    || "调用图".to_owned(),
-                                    |(index, _)| format!("调用图 · 第 {} 轮", index + 1),
-                                ),
-                                12.,
-                                p.ink,
-                            )
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_shrink_0(),
-                        )
-                        .child(
-                            panel_subtle("实线派工 · 虚线依赖 · 双击节点折叠子树", p)
+                            panel_subtle("双击节点折叠子树", p)
                                 .min_w_0()
                                 .truncate()
                                 .flex_1(),
                         )
-                        .child(self.bot_graph_pager(room, page, turns.len(), p, cx))
+                        .child(self.bot_graph_pager(&scope, p, cx))
                         .child(
                             panel_action(
                                 "bot-expanded-graph-back",
@@ -202,9 +193,9 @@ impl Workbench {
                         ),
                 )
                 .child(
-                    self.bot_call_graph(
+                    self.bot_graph_view(
                         room,
-                        turn.map(|(_, turn)| turn),
+                        &scope,
                         size(
                             (viewport.width - px(34.)).max(px(1.)),
                             (viewport.height - px(68.)).max(px(100.)),
@@ -235,12 +226,10 @@ impl Workbench {
                     if state.all_turns {
                         room.tasks.len()
                     } else {
-                        let turns = self.bot_graph_turns(room);
-                        let page = self.bot_graph_page(room, turns.len());
-                        let focus = self.bot_task_focus(room, &turns, page);
+                        let scope = GraphScope::new(room, state.graph_turn.as_deref());
                         room.tasks
                             .iter()
-                            .filter(|task| focus.is_some_and(|turn| task.turn_id == turn.id))
+                            .filter(|task| scope.contains(task))
                             .count()
                     }
                 })
@@ -442,71 +431,101 @@ impl Workbench {
             })
     }
 
-    fn bot_graph_turns<'a>(&self, room: &'a BotConversation) -> Vec<(usize, &'a MainTurn)> {
-        let task_turns = room
-            .tasks
-            .iter()
-            .map(|task| task.turn_id.as_str())
-            .collect::<HashSet<_>>();
-        room.turns
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, turn)| task_turns.contains(turn.id.as_str()))
-            .map(|(index, turn)| (index, turn.as_ref()))
-            .collect()
+    pub(super) fn select_graph_turn(&mut self, turn: Option<String>, cx: &mut Context<Self>) {
+        let panel = &mut self.bot_ui.panel;
+        if let Some(previous) = &panel.graph_turn {
+            panel.graph_camera(previous).reset();
+        }
+        if let Some(id) = &turn {
+            panel.graph_camera(id).reset();
+            panel.tab = PanelTab::Tasks;
+        }
+        panel.graph_turn = turn;
+        panel.graph_scroll.set_offset(point(px(0.), px(0.)));
+        panel.task_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
-    fn bot_graph_page(&self, room: &BotConversation, count: usize) -> usize {
-        self.bot_ui
-            .insights
-            .get(&room.id)
-            .map_or(0, |state| state.graph_turn)
-            .min(count.saturating_sub(1))
-    }
-
-    fn bot_graph_pager(
-        &self,
-        room: &BotConversation,
-        page: usize,
-        count: usize,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        row().flex_shrink_0().when(count > 1, |el| {
-            el.children(
-                [
-                    (false, IconName::ChevronLeft, "较新一轮"),
-                    (true, IconName::ChevronRight, "较早一轮"),
-                ]
-                .into_iter()
-                .map(|(older, glyph, title)| {
-                    let room = room.id.clone();
-                    panel_icon(
-                        ("bot-graph-page", usize::from(older)),
-                        glyph,
-                        title,
-                        12.,
-                        19.,
-                        p,
-                    )
-                    .disabled(if older { page + 1 >= count } else { page == 0 })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.bot_ui
-                            .insights
-                            .entry(room.clone())
-                            .or_default()
-                            .graph_turn = step_page(page, older, count);
-                        view.bot_ui.panel.graph_camera(&room).reset();
-                        view.bot_ui
-                            .panel
-                            .task_scroll
-                            .set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    }))
-                }),
+    fn bot_graph_pager(&self, scope: &GraphScope<'_>, p: Palette, cx: &Context<Self>) -> Div {
+        if scope.turns.is_empty() {
+            return row();
+        }
+        let selected = scope.pinned;
+        let label = match (selected, scope.visible.as_slice()) {
+            (Some(_), [(i, _)]) => format!("第 {} 轮", i + 1),
+            (_, [(i, _)]) => format!("自动 · 第 {} 轮", i + 1),
+            _ => format!("自动 · {} 轮", scope.visible.len()),
+        };
+        let choices = scope
+            .turns
+            .iter()
+            .map(|(i, t)| (t.id.clone(), *i + 1))
+            .collect::<Vec<_>>();
+        let weak = cx.weak_entity();
+        let page = scope.current_page();
+        row()
+            .flex_shrink_0()
+            .child(
+                Button::new("bot-graph-turn")
+                    .ghost()
+                    .h(px(22.))
+                    .px(px(5.))
+                    .text_size(ui_text(11.5))
+                    .text_color(p.accent)
+                    .child(row().gap(px(3.)).child(label).child(icon(
+                        IconName::ChevronDown,
+                        11.,
+                        p.accent,
+                    )))
+                    .tooltip("自动显示正在进行的轮次，或选择一轮单独查看")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.item(
+                            menu_action("自动跟随进行中的轮次", &weak, |view, _, cx| {
+                                view.select_graph_turn(None, cx);
+                            })
+                            .checked(selected.is_none()),
+                        );
+                        for (page, (id, number)) in choices.iter().enumerate() {
+                            let id = id.clone();
+                            menu = menu.item(
+                                menu_action(
+                                    format!("第 {number} 轮"),
+                                    &weak,
+                                    move |view, _, cx| {
+                                        view.select_graph_turn(Some(id.clone()), cx);
+                                    },
+                                )
+                                .checked(selected == Some(page)),
+                            );
+                        }
+                        menu
+                    }),
             )
-        })
+            .when(scope.turns.len() > 1, |el| {
+                el.children(
+                    [
+                        (false, IconName::ChevronLeft, "较新一轮"),
+                        (true, IconName::ChevronRight, "较早一轮"),
+                    ]
+                    .into_iter()
+                    .map(|(older, glyph, title)| {
+                        let next = step_page(page, older, scope.turns.len());
+                        let id = scope.turns[next].1.id.clone();
+                        panel_icon(
+                            ("bot-graph-page", usize::from(older)),
+                            glyph,
+                            title,
+                            12.,
+                            19.,
+                            p,
+                        )
+                        .disabled(next == page)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.select_graph_turn(Some(id.clone()), cx)
+                        }))
+                    }),
+                )
+            })
     }
 
     fn bot_panel_detail(&self, viewport: Size<Pixels>, p: Palette, cx: &Context<Self>) -> Div {

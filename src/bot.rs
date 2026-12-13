@@ -655,7 +655,7 @@ impl BotConversation {
             }
             let record = serde_json::json!({
                 "local_coordinator": true,
-                "request": excerpt_head(&turn.prompt, 1024),
+                "request": excerpt_tail(&turn.effective_request(), 1024),
                 "reply": excerpt_tail(&turn.reply, 2048),
             })
             .to_string();
@@ -1251,10 +1251,7 @@ impl BotStore {
             changed = true;
         }
         for task in room.tasks.iter_mut().filter(|task| task.status.is_active()) {
-            let task = Arc::make_mut(task);
-            task.supersede_coordinator_retry("interrupted_before_start");
-            task.status = board::TaskStatus::Interrupted;
-            task.detail = Some(detail.to_owned());
+            Arc::make_mut(task).interrupt(detail);
             changed = true;
         }
         changed
@@ -1730,7 +1727,11 @@ impl BotStore {
             task.status == board::TaskStatus::Queued,
             "任务不在等待队列中"
         );
-        ensure!(room.dependencies_ready(&task), "任务仍在等待依赖完成");
+        ensure!(room.ready_to_start(&task), "任务仍在等待前置工作完成");
+        ensure!(
+            !room.dispatch_paused(&task.turn_id),
+            "计划调整中或尚未确认旧任务退出，暂缓下发"
+        );
         room.ensure_live_turn(&task.turn_id)?;
         self.begin_run(
             conversation_id,
@@ -1856,15 +1857,48 @@ impl BotStore {
                 .turns
                 .iter()
                 .find(|turn| Some(turn.id.as_str()) == turn_id)
-                .map(|turn| turn.prompt.as_str())
-                .filter(|scope| *scope != prompt.as_ref());
+                .filter(|turn| turn.has_steering() || turn.prompt != prompt.as_ref())
+                .map(|turn| {
+                    if turn.has_steering() {
+                        turn.effective_request()
+                    } else {
+                        excerpt_head(&turn.prompt, 4096).into_owned()
+                    }
+                });
+            let index = conversation
+                .tasks
+                .iter()
+                .filter(|t| Some(t.turn_id.as_str()) == turn_id && t.id != task_id)
+                .map(|t| {
+                    (
+                        &t.id,
+                        &t.run_id,
+                        excerpt_head(&t.bot_name, 96),
+                        t.status,
+                        t.reported_status,
+                        t.withdrawn.is_some(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let peer_index = if index.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&index)?
+            };
             let peers: Vec<_> = self
                 .bots
                 .iter()
                 .filter(|peer| conversation.members.contains(&peer.id))
                 .cloned()
                 .collect();
-            input = board::worker_input(&snapshot, &peers, bot, user_scope, input);
+            input = board::worker_input(
+                &snapshot,
+                &peers,
+                bot,
+                user_scope.as_deref(),
+                &peer_index,
+                input,
+            );
             Some(BoardSnapshotSize {
                 tasks: snapshot.lines().count().saturating_sub(1),
                 bytes: snapshot.len(),
@@ -1907,7 +1941,14 @@ impl BotStore {
             }
         }
         if let Some(task_id) = task_id {
+            let version = conversation
+                .turns
+                .iter()
+                .find(|turn| Some(turn.id.as_str()) == turn_id)
+                .map_or(0, |turn| turn.request_version());
             let task = conversation.task_mut(task_id).context("任务已不存在")?;
+            task.request_version = version;
+            task.queued_binding = None;
             task.run_id = Some(run_id.clone());
             task.status = board::TaskStatus::Running;
             task.continuation = None;
@@ -1984,6 +2025,18 @@ impl BotStore {
         status: BotRunStatus,
         detail: Option<String>,
     ) -> bool {
+        let status = if !matches!(status, BotRunStatus::Running | BotRunStatus::Interrupted)
+            && self
+                .conversations
+                .iter()
+                .find(|room| room.id == conversation_id)
+                .and_then(|room| room.task_for_run(run_id))
+                .is_some_and(|t| t.withdrawn.is_some())
+        {
+            BotRunStatus::Cancelled
+        } else {
+            status
+        };
         let reported_failure = (status == BotRunStatus::Succeeded)
             .then(|| {
                 let conversation = self
@@ -2068,7 +2121,11 @@ impl BotStore {
                             } else {
                                 status.into()
                             },
-                            reported_failure.or(detail),
+                            if status == BotRunStatus::Cancelled {
+                                task.withdrawn.clone().or(detail)
+                            } else {
+                                reported_failure.or(detail)
+                            },
                         );
                     }
                     if let Some((turn_id, message)) = event

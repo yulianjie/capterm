@@ -28,6 +28,9 @@ pub(crate) enum TurnEventKind {
     #[default]
     System,
     Plan,
+    Steering,
+    Revision,
+    Stop,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +44,63 @@ pub(crate) struct TurnEvent {
 }
 
 impl MainTurn {
+    pub(crate) fn revision_pending(&self) -> bool {
+        self.events
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(
+                    e.kind,
+                    TurnEventKind::Steering | TurnEventKind::Revision | TurnEventKind::Stop
+                )
+            })
+            .is_some_and(|e| e.kind == TurnEventKind::Steering)
+    }
+
+    pub(crate) fn request_version(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| e.kind == TurnEventKind::Steering)
+            .count()
+    }
+
+    pub(crate) fn has_steering(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| e.kind == TurnEventKind::Steering)
+    }
+
+    pub(crate) fn effective_request(&self) -> String {
+        let mut request = self.prompt.clone();
+        for event in self
+            .events
+            .iter()
+            .filter(|e| e.kind == TurnEventKind::Steering)
+        {
+            request.push_str("\n\n[User update · takes priority over earlier instructions]\n");
+            request.push_str(&event.message);
+        }
+        request
+    }
+
+    pub(crate) fn steer(&mut self, instruction: &str) -> Result<String> {
+        ensure!(self.status.is_running(), "本轮已结束。");
+        super::validate_prompt(instruction)?;
+        self.events.push(TurnEvent {
+            kind: TurnEventKind::Steering,
+            at: crate::config::sync_time(),
+            message: instruction.trim().to_owned(),
+            task_id: None,
+        });
+        let updated = self.effective_request();
+        if let Err(error) = super::validate_prompt(&updated) {
+            self.events.pop();
+            return Err(error.context("含插话的完整请求过长，请新开一轮"));
+        }
+        self.detail = "主助手正在根据插话调整计划…".into();
+        Ok(updated)
+    }
+
     pub(crate) fn record_event(&mut self, message: String, task_id: Option<String>) {
         self.events.push(TurnEvent {
             kind: TurnEventKind::System,
@@ -450,12 +510,13 @@ impl BotConversation {
                 remaining -= cost;
                 records.push(line);
             }
+            let request = turn.effective_request();
             let Some((line, cost)) = fit_history_record(remaining, |limit| {
                 serde_json::json!({
                     "kind": "conversation",
                     "turn_id": turn.id,
                     "status": turn.status.label(),
-                    "user": excerpt_head(&turn.prompt, excerpt_limit(2000).min(limit / 2)),
+                    "user": if turn.has_steering() { excerpt_tail(&request, excerpt_limit(2000).min(limit / 2)) } else { excerpt_head(&request, excerpt_limit(2000).min(limit / 2)) },
                     "answer": excerpt_tail(&turn.reply, excerpt_limit(1600).min(limit / 2)),
                     "current_turn": is_current,
                 })
