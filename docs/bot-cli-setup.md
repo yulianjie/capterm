@@ -85,6 +85,7 @@ printf '%s\n' '{"type":"get_commands"}' | pi --offline --no-session --mode rpc
 
 ## 启动失败怎么查
 
+- **并行任务立即报 `Failed to open channel (ConnectFailed)`。** 此时 SSH 尚未启动远端 CLI。先按 [SSH 并发通道限制与远端配置](ssh-max-sessions.md)核对服务端是否记录了 `no more sessions`。
 - **`Unknown option: -`，很快退出且没有回复。** 先看「编辑助手 → CLI 与模型」。例如选了 Codex CLI 却保留 `capterm-pi`，Pi 就会收到 Codex 的 `exec --json … -`。要用 Pi 就选回 Pi 并保留匹配的脚本，要用 Codex 就清空旧路径或指定正确的 `codex`。自动重试只会补充任务指令，无法替你改启动参数。
 - **命令能启动，技能或角色却消失。** 比较相同目录下默认命令和脚本的版本、项目信任、技能目录与扩展。模型列表正常只能说明模型查询成功。
 - **脚本能手动运行，CapTerm 收不到结果。** 检查脚本是否保留标准输入、原样转发参数和退出码，并只向标准输出写入 CLI 的事件流。Shell 脚本可用 `exec "$cli_bin" "$@"` 转发，额外诊断写到标准错误。

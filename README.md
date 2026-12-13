@@ -39,6 +39,8 @@ CapTerm 是一款原生 Bot 协作与 SSH 工作台。你可以把运行在本�
 
 按 `Ctrl+Shift+P`（macOS 上按 `⌘P`）打开命令面板。SSH 输入 `user@host[:port]`，Telnet 输入 `telnet://host[:port]`，VNC 输入 `vnc://host[:port]`，RDP 输入 `rdp://host[:port]`。也可以从右侧「新建会话」保存连接。首次连接 SSH 时，核对主机密钥指纹，再选择信任方式。断开后可以在终端按 `Enter` 重连。
 
+**多个 Bot 并行时出现 `Failed to open channel (ConnectFailed)`？** 终端、SFTP 和远程任务可能共用一条 SSH 连接。参见 [SSH 并发通道限制与远端配置](docs/ssh-max-sessions.md)，核对服务端日志，按账号调整 `MaxSessions` 并验证新连接。
+
 - **会话与转发。** 会话支持分组、搜索、标签排序和恢复，SSH 支持多级跳板、代理、TCP 转发以及逐跳查看握手与认证状态。OpenSSH 配置可以预览后链接同步、复制为本地会话或导出。目标主机可用密码认证，跳板使用私钥或 SSH Agent。
 - **终端与本地 Shell。** 终端历史支持文本和正则搜索，显示逻辑行号、时间戳与命令块。发送栏可以从历史和常用命令补全，也可复用命令片段。在标签栏的「＋」菜单中可打开本地终端。Windows 提供 PowerShell、CMD 和 WSL，macOS 与 Linux 使用本机默认 Shell。
 - **SFTP 与文件编辑。** 从左侧面板浏览本地和远程文件，拖入文件上传。在编辑器中预览 Markdown、编辑远程文本或跟随日志。覆盖保存远程编辑需要服务端支持 `posix-rename@openssh.com`。WSL 文件可只读预览。
