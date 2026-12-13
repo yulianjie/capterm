@@ -28,7 +28,9 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 To assign a task directly, send `@TestCheck List the test commands to run before release` in the collaboration conversation. Use `@全体` to send the same request to every member assistant. Select an assistant in the left sidebar to open a direct conversation, assign it work, or see its tasks from other conversations.
 
-To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant, then choose the project directory in that environment. Each member uses the CLI credentials, permissions, and model settings of its own environment. The SSH login shell must support POSIX syntax. If the remote CLI is outside the shell's PATH, enter its full path in **CLI Executable (CLI 可执行文件)**. See the [Bot workspace guide](docs/design/bot-mode.md) for model configuration and history storage.
+To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant, then choose the project directory in that environment. Each member uses the CLI credentials, permissions, and model settings of its own environment. The SSH login shell must support POSIX syntax.
+
+**You can usually leave CLI Executable (CLI 可执行文件) blank.** If CapTerm cannot find the command or the project needs a launcher, enter its full path on the machine that runs the assistant. Clear or replace that path when switching CLIs. See the [Pi, OpenCode, and DeepSeek Harness (DSH) setup guide (Chinese)](docs/bot-cli-setup.md) for project skills, subagents, and startup errors. The [Bot workspace guide](docs/design/bot-mode.md) covers model selection and history storage.
 
 ## Terminal and remote connections
 

@@ -2,6 +2,8 @@
 
 Bot 项目绑定一个本机、WSL 或 SSH 文件夹，主助手在该文件夹中运行 CLI。每个注册助手单独绑定执行机器、工作目录、CLI 和默认模型，可以分布在不同 SSH 主机。
 
+注册或切换助手时，参见 [Pi、OpenCode 和 DeepSeek Harness（DSH）配置指南](../bot-cli-setup.md)，判断是否需要专用启动脚本，并核对项目技能、子助手和执行权限。
+
 > 改版设计稿（多助手协作工作台、尺寸响应、可调整大小与折叠规则）见 [`design/bot.md`](../../design/bot.md)，可点击的原型是 [`design/prototype/bot.html`](../../design/prototype/bot.html)。
 
 ## 工作流程
