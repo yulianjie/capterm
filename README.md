@@ -78,7 +78,13 @@ $version = ($metadata.packages | Where-Object name -eq 'capterm').version
 ./scripts/package-windows.ps1 -Version $version -Executable target/release/capterm.exe
 ```
 
-发布时更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，把提交推送到 `main`，再推送对应的 `vX.Y.Z` 标签。Windows 构建工作流验证 `main` 和目标为 `main` 的 PR。Desktop release 工作流验证标签和构建结果，并发布 Windows、macOS 和 Linux 安装包与校验文件，也可以按已发布的标签补充 macOS 和 Linux 包。[Windows build](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) · [Desktop release](https://github.com/yulianjie/capterm/actions/workflows/release.yml)
+发布时更新 `Cargo.toml` 和 `Cargo.lock` 的版本号，把提交推送到 `main`，再推送对应的 `vX.Y.Z` 标签。[Windows build](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) 验证 `main` 和目标为 `main` 的 PR。
+
+[Desktop release](https://github.com/yulianjie/capterm/actions/workflows/release.yml) 核对标签与版本号后，在 [Releases](https://github.com/yulianjie/capterm/releases) 建立公开的预发布页。每台构建机独立测试、打包、校验并直接上传，已上传的包可立即下载。两个 macOS 包分别在两台 Apple Silicon 机器上并行构建。Intel 版以 `x86_64-apple-darwin` 为目标，用 Rosetta 运行测试。
+
+Windows 同时上传 `SHA256SUMS.txt`。四个 macOS 和 Linux 包上传后，工作流根据 GitHub 记录的 SHA-256 生成 `SHA256SUMS-unix.txt`。全部六个包与两份校验文件一致后才转为正式版并更新 Latest。若有任务失败，已上传的包保留在预发布页，客户端仍检查上一个正式版。修复问题后可重跑失败的任务，同名文件的内容不一致时工作流会中止上传。
+
+手动运行时，填写已有的 `release_tag` 可补充 macOS 和 Linux 包，勾选 `reuse_macos` 只构建 Linux 包。勾选 `verify_only` 可在不修改 Release 的情况下演练打包，产物在 Actions 保留一天。完整演练还会在 Intel Mac 上打开交叉编译的应用并检查主窗口。
 
 ## 许可证
 

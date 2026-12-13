@@ -77,7 +77,13 @@ $version = ($metadata.packages | Where-Object name -eq 'capterm').version
 ./scripts/package-windows.ps1 -Version $version -Executable target/release/capterm.exe
 ```
 
-To release, update the version in `Cargo.toml` and `Cargo.lock`, push the commit to `main`, and push the matching `vX.Y.Z` tag. The Windows build workflow checks `main` and pull requests targeting it. The Desktop release workflow checks the tag and build results, then publishes Windows, macOS, and Linux packages and checksums. It can also add macOS and Linux packages to an existing release using its tag. [Windows build workflow](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) · [Desktop release workflow](https://github.com/yulianjie/capterm/actions/workflows/release.yml)
+To release, update the version in `Cargo.toml` and `Cargo.lock`, push the commit to `main`, and push the matching `vX.Y.Z` tag. [Windows build](https://github.com/yulianjie/capterm/actions/workflows/windows.yml) checks `main` and pull requests targeting it.
+
+[Desktop release](https://github.com/yulianjie/capterm/actions/workflows/release.yml) checks the tag against the package version and creates a public [prerelease](https://github.com/yulianjie/capterm/releases). Each runner tests, packages, verifies, and uploads its own build. Packages are available as soon as they arrive. Two Apple Silicon runners build the macOS packages in parallel. The Intel build targets `x86_64-apple-darwin` and runs its tests under Rosetta.
+
+Windows uploads `SHA256SUMS.txt` with its packages. Once all four macOS and Linux packages are available, the workflow generates `SHA256SUMS-unix.txt` from their GitHub SHA-256 digests. The prerelease becomes the latest stable release after both manifests match all six packages. If a job fails, completed packages stay on the prerelease page and the app still checks the previous stable release. Rerun failed jobs after resolving the problem. Uploads stop if a file with the same name has different contents.
+
+For a manual backfill, set `release_tag` to an existing release tag to build macOS and Linux packages. Select `reuse_macos` to build only Linux packages. Select `verify_only` to test packaging without changing a release. Actions retains test artifacts for one day. A full verification run also opens the cross-built app on an Intel Mac and checks for its main window.
 
 ## License
 
