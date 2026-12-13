@@ -1,7 +1,6 @@
-use gpui_kit::component::resizable::{HandleEdge, resize_handle};
-
+#[derive(Clone, Copy)]
 struct GraphResize {
-    start: Rc<Cell<Pixels>>,
+    origin: Pixels,
     height: f32,
 }
 struct GraphResizeGhost;
@@ -36,6 +35,7 @@ pub(super) struct PanelUi {
     all_rooms: bool,
     zoomed: bool,
     graph_expanded: bool,
+    graph_resize: Option<GraphResize>,
     graph_turn: Option<String>,
     graph_scroll: ScrollHandle,
     status_filter: usize,
@@ -56,6 +56,7 @@ impl Default for PanelUi {
             all_rooms: false,
             zoomed: false,
             graph_expanded: false,
+            graph_resize: None,
             graph_turn: None,
             graph_scroll: ScrollHandle::new(),
             status_filter: 0,

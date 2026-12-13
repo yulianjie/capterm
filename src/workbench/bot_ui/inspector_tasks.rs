@@ -1,6 +1,50 @@
 const TASK_GROUPS: [&str; 5] = ["等待你", "运行中", "待执行", "已完成", "失败与中断"];
 const TASK_HEADER_HEIGHT: Pixels = px(30.);
 const TASK_ROW_HEIGHT: Pixels = px(51.);
+const GRAPH_GRIP_HEIGHT: f32 = 14.;
+const GRAPH_MIN_HEIGHT: f32 = 120.;
+
+#[derive(Clone, Copy)]
+struct GraphHeight {
+    auto: f32,
+    max: f32,
+}
+
+impl GraphHeight {
+    fn new(panel: f32, turns: usize, tasks: usize) -> Self {
+        // Leave space for the tabs, filters, graph title, and at least one task row.
+        let reserved = 48.
+            + 36.
+            + 30.
+            + GRAPH_GRIP_HEIGHT
+            + f32::from(TASK_HEADER_HEIGHT + TASK_ROW_HEIGHT)
+            + 3.;
+        let max = (panel - reserved)
+            .min(panel * 0.8)
+            .floor()
+            .max(GRAPH_MIN_HEIGHT);
+        let half = (panel * 0.5).round();
+        let auto = match turns {
+            0 => GRAPH_MIN_HEIGHT,
+            1 => (80. + tasks as f32 * GRAPH_ROW_HEIGHT).clamp(224., half.max(224.)),
+            _ => half.max(360.),
+        };
+        Self {
+            auto: auto.min(max),
+            max,
+        }
+    }
+
+    fn resolve(self, preferred: Option<f32>) -> f32 {
+        preferred
+            .unwrap_or(self.auto)
+            .clamp(GRAPH_MIN_HEIGHT, self.max)
+    }
+
+    fn dragged(self, height: f32) -> Option<f32> {
+        ((height - self.auto).abs() > 8.).then(|| self.resolve(Some(height)))
+    }
+}
 
 fn task_group(status: TaskStatus) -> usize {
     match status {
@@ -57,22 +101,6 @@ impl Workbench {
             .copied()
             .unwrap_or(viewport.height < px(560.));
         let scope = GraphScope::new(room, state.graph_turn.as_deref());
-        let default_graph_height = if scope.visible.len() > 1 {
-            304.
-        } else if viewport.height >= px(720.) {
-            180.
-        } else {
-            160.
-        };
-        let graph_height = if state.zoomed {
-            280.
-        } else {
-            self.settings
-                .bot_layout
-                .graph_height
-                .unwrap_or(default_graph_height)
-                .clamp(120., (f32::from(viewport.height) * 0.6).max(120.))
-        };
         let visible = room
             .tasks
             .iter()
@@ -147,6 +175,20 @@ impl Workbench {
                     }),
             )
             .when(graph_open && !state.graph_expanded, |el| {
+                let tasks = match scope.visible.as_slice() {
+                    [(_, turn)] => room
+                        .tasks
+                        .iter()
+                        .filter(|task| task.turn_id == turn.id)
+                        .count(),
+                    _ => 0,
+                };
+                let limits =
+                    GraphHeight::new(f32::from(viewport.height), scope.visible.len(), tasks);
+                let graph_height = limits.resolve(match state.graph_resize {
+                    Some(drag) => limits.dragged(drag.height),
+                    None => self.settings.bot_layout.graph_height,
+                });
                 el.child(self.bot_graph_view(
                     room,
                     &scope,
@@ -154,28 +196,74 @@ impl Workbench {
                     p,
                     cx,
                 ))
-                .when(!state.zoomed, |el| {
-                    el.child(self.bot_graph_resize(
-                        viewport,
-                        graph_height,
-                        default_graph_height,
-                        cx,
-                    ))
-                })
+                .child(self.bot_graph_resize(limits, graph_height, p, cx))
             })
             .child(self.bot_task_list(room, &visible, false, p, cx))
     }
 
     fn bot_graph_resize(
         &self,
-        viewport: Size<Pixels>,
+        limits: GraphHeight,
         graph_height: f32,
-        default_graph_height: f32,
+        p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        resize_handle("bot-graph-resize", Axis::Vertical)
-            .inside(HandleEdge::Trailing)
-            .tab_stop(true)
+        let finish =
+            move |view: &mut Self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if event.button != MouseButton::Left {
+                    return;
+                }
+                if let Some(drag) = view.bot_ui.panel.graph_resize.take()
+                    && cx.has_active_drag()
+                {
+                    let height = f32::from(event.position.y - drag.origin);
+                    if height < 96. {
+                        view.settings
+                            .bot_layout
+                            .collapsed_groups
+                            .insert("graph".into(), true);
+                    } else {
+                        view.settings.bot_layout.graph_height = limits.dragged(height);
+                    }
+                    view.schedule_bot_layout_save(cx);
+                }
+            };
+        // This splitter must occupy its own row between the two scroll areas.
+        row()
+            .id("bot-graph-resize")
+            .group("graph-splitter")
+            .w_full()
+            .h(px(GRAPH_GRIP_HEIGHT))
+            .px(px(8.))
+            .gap(px(6.))
+            .flex_shrink_0()
+            .occlude()
+            .cursor_row_resize()
+            .tab_index(0)
+            .role(Role::Splitter)
+            .aria_orientation(Orientation::Horizontal)
+            .aria_label("调整调用图高度")
+            .aria_value(format!("{graph_height:.0} px"))
+            .tooltip(move |w, c| {
+                Tooltip::new(format!(
+                    "上下拖动调整调用图高度 · {graph_height:.0} px · 双击恢复自动高度"
+                ))
+                .build(w, c)
+            })
+            .child(div().flex_1().h(px(1.)).bg(p.line))
+            .child(
+                div()
+                    .w(px(42.))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(if self.bot_ui.panel.graph_resize.is_some() {
+                        p.accent
+                    } else {
+                        p.dim
+                    })
+                    .group_hover("graph-splitter", |s| s.bg(p.accent)),
+            )
+            .child(div().flex_1().h(px(1.)).bg(p.line))
             .on_click(cx.listener(|view, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     view.settings.bot_layout.graph_height = None;
@@ -184,12 +272,11 @@ impl Workbench {
             }))
             .on_key_down(cx.listener(move |view, e: &KeyDownEvent, w, cx| {
                 let step = if e.keystroke.modifiers.shift { 32. } else { 8. };
-                let max = (f32::from(viewport.height) * 0.6).max(120.);
                 let height = match e.keystroke.key.as_str() {
                     "up" => graph_height - step,
                     "down" => graph_height + step,
-                    "home" => 120.,
-                    "end" => max,
+                    "home" => GRAPH_MIN_HEIGHT,
+                    "end" => limits.max,
                     "enter" => {
                         view.settings
                             .bot_layout
@@ -200,41 +287,31 @@ impl Workbench {
                     }
                     _ => return,
                 };
-                view.settings.bot_layout.graph_height = Some(height.clamp(120., max));
+                view.settings.bot_layout.graph_height = Some(limits.resolve(Some(height)));
                 view.schedule_bot_layout_save(cx);
                 w.prevent_default();
                 cx.stop_propagation();
             }))
-            .on_drag(
-                GraphResize {
-                    start: Rc::new(Cell::new(px(0.))),
-                    height: graph_height,
-                },
-                |drag, _, window, cx| {
-                    drag.start.set(window.mouse_position().y);
-                    cx.new(|_| GraphResizeGhost)
-                },
-            )
-            .on_drag_move(
-                cx.listener(move |view, event: &DragMoveEvent<GraphResize>, _, cx| {
-                    let drag = event.drag(cx);
-                    let height = drag.height + f32::from(event.event.position.y - drag.start.get());
-                    if height < 96. {
-                        view.settings
-                            .bot_layout
-                            .collapsed_groups
-                            .insert("graph".into(), true);
-                    }
-                    let height = if (height - default_graph_height).abs() <= 8. {
-                        default_graph_height
-                    } else {
-                        height
-                    };
-                    view.settings.bot_layout.graph_height =
-                        Some(height.clamp(120., (f32::from(viewport.height) * 0.6).max(120.)));
-                    view.schedule_bot_layout_save(cx);
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, _| {
+                    view.bot_ui.panel.graph_resize = Some(GraphResize {
+                        origin: event.position.y - px(graph_height),
+                        height: graph_height,
+                    });
                 }),
             )
+            .on_drag(GraphResizeGhost, |_, _, _, cx| cx.new(|_| GraphResizeGhost))
+            .on_drag_move(
+                cx.listener(|view, event: &DragMoveEvent<GraphResizeGhost>, _, cx| {
+                    if let Some(drag) = &mut view.bot_ui.panel.graph_resize {
+                        drag.height = f32::from(event.event.position.y - drag.origin);
+                        cx.notify();
+                    }
+                }),
+            )
+            .capture_any_mouse_up(cx.listener(finish))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
     }
 
     fn bot_task_toolbar(

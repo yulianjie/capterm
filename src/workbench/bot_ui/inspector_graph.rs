@@ -1,4 +1,5 @@
 const GRAPH_NODE_HEIGHT: f32 = 56.;
+const GRAPH_ROW_HEIGHT: f32 = GRAPH_NODE_HEIGHT + 20.;
 const GRAPH_HEADER: f32 = 26.;
 
 struct GraphScope<'a> {
@@ -202,9 +203,20 @@ impl GraphCamera {
         self.pan.set(point(px(0.), px(0.)));
     }
 
-    fn fit(&self) {
+    fn toggle_fit(&self) {
+        let fit = !self.fit_all.get();
         self.reset();
-        self.fit_all.set(true);
+        self.fit_all.set(fit);
+    }
+
+    fn layout(&self, graph: &CallGraph<'_>, size: Size<Pixels>) -> (f32, Pixels) {
+        let width_fit = 1.0_f32.min((f32::from(size.width) - 10.).max(1.) / graph.width);
+        if self.fit_all.get() {
+            let fit = width_fit.min((f32::from(size.height) - 10.).max(1.) / graph.height);
+            return (fit, size.height);
+        }
+        let scale = self.zoom.get().unwrap_or(width_fit.max(0.78));
+        (scale, size.height.max(px(graph.height * scale + 10.)))
     }
 
     fn zoom_by(&self, scale: f32, amount: f32) {
@@ -240,7 +252,6 @@ impl<'a> CallGraph<'a> {
     fn new(tasks: &[&'a BoardTask], folded: &HashSet<String>, wide: bool) -> Self {
         let width = if wide { 184. } else { 116. };
         let pad = if wide { 10. } else { 8. };
-        let row = GRAPH_NODE_HEIGHT + 20.;
         let coordinator_x = pad + 26. + if wide { 30. } else { 11. };
         let roots_x = coordinator_x + 26. + if wide { 40. } else { 16. };
         let column = width + 44.;
@@ -295,7 +306,7 @@ impl<'a> CallGraph<'a> {
             let lane = next_rows[depth].max(parent_row);
             next_rows[depth] = lane + 1;
             let x = roots_x + depth as f32 * column;
-            let y = pad + lane as f32 * row;
+            let y = pad + lane as f32 * GRAPH_ROW_HEIGHT;
             graph.width = graph.width.max(x + width + pad);
             graph.height = graph.height.max(y + GRAPH_NODE_HEIGHT + pad);
             graph.nodes.push(GraphNode {
@@ -436,6 +447,7 @@ impl Workbench {
         if scope.visible.is_empty() {
             return col()
                 .h(size.height)
+                .flex_shrink_0()
                 .justify_center()
                 .items_center()
                 .child(panel_subtle("此会话暂无调用关系。", p));
@@ -444,7 +456,7 @@ impl Workbench {
         let available = (f32::from(size.height) - 22.).max(1.);
         let multi = scope.visible.len() > 1;
         let slot = if multi {
-            (available / scope.visible.len() as f32).max(132.)
+            (available / scope.visible.len() as f32).max(192.)
         } else {
             available
         };
@@ -514,26 +526,22 @@ impl Workbench {
                         }))
                 });
                 let (graph, controls) = self.bot_call_graph(room, turn, &tasks, canvas_size, p, cx);
-                // Keep the next round in view even if this turn has dozens of rows.
-                let graph = if multi {
-                    let camera = self.bot_ui.panel.graph_camera(&turn.id);
-                    col()
-                        .relative()
-                        .h(canvas_size.height + px(8.))
-                        .flex_shrink_0()
-                        .child(
-                            col()
-                                .id("graph-lanes")
-                                .min_h_0()
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .track_scroll(&camera.scroll)
-                                .child(graph),
-                        )
-                        .child(Scrollbar::vertical(&camera.scroll).mode(ScrollbarMode::Hover))
-                } else {
-                    graph
-                };
+                // Scroll the nodes independently so the turn and zoom controls stay in reach.
+                let camera = self.bot_ui.panel.graph_camera(&turn.id);
+                let graph = col()
+                    .relative()
+                    .h(canvas_size.height + px(8.))
+                    .flex_shrink_0()
+                    .child(
+                        col()
+                            .id("graph-lanes")
+                            .min_h_0()
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .track_scroll(&camera.scroll)
+                            .child(graph),
+                    )
+                    .child(Scrollbar::vertical(&camera.scroll).mode(ScrollbarMode::Hover));
                 col()
                     .id(format!("bot-graph-{}", turn.id))
                     .flex_shrink_0()
@@ -572,20 +580,7 @@ impl Workbench {
         let wide = size.width >= px(470.);
         let camera = self.bot_ui.panel.graph_camera(&turn.id);
         let graph = CallGraph::new(tasks, &camera.folded.borrow(), wide);
-        let width_fit = 1.0_f32.min((f32::from(size.width) - 10.).max(1.) / graph.width);
-        let fit = width_fit.min((f32::from(size.height) - 10.).max(1.) / graph.height);
-        let scale = camera.zoom.get().unwrap_or_else(|| {
-            if camera.fit_all.get() {
-                fit
-            } else {
-                width_fit.max(0.78)
-            }
-        });
-        let height = if camera.fit_all.get() || camera.zoom.get().is_some() {
-            size.height
-        } else {
-            size.height.max(px(graph.height * scale + 10.))
-        };
+        let (scale, height) = camera.layout(&graph, size);
         let offset = point(
             ((size.width - px(graph.width * scale)) / 2.).max(px(4.)),
             (height - px(graph.height * scale)) / 2.,
@@ -634,7 +629,7 @@ impl Workbench {
             .tab_index(0)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "0" {
-                    keys.fit();
+                    keys.toggle_fit();
                     window.prevent_default();
                     cx.stop_propagation();
                     window.refresh();
@@ -922,6 +917,11 @@ impl Workbench {
             .border_color(p.line)
             .bg(p.base)
             .child(drag_surface);
+        let (fit_icon, fit_label) = if camera.fit_all.get() {
+            (IconName::RotateCcw, "恢复默认缩放 (0)")
+        } else {
+            (IconName::Scan, "适应区域 (0)")
+        };
         let controls = row()
             .gap(px(1.))
             .flex_shrink_0()
@@ -954,9 +954,9 @@ impl Workbench {
                 }),
             )
             .child(
-                panel_icon("bot-graph-fit", IconName::Scan, "适应区域 (0)", 14., 22., p).on_click(
+                panel_icon("bot-graph-fit", fit_icon, fit_label, 14., 22., p).on_click(
                     move |_, window, _| {
-                        fit_camera.fit();
+                        fit_camera.toggle_fit();
                         window.refresh();
                     },
                 ),
@@ -984,11 +984,59 @@ fn graph_descendant_count(task: &BoardTask, tasks: &[&BoardTask]) -> usize {
 #[cfg(test)]
 mod call_graph_tests {
     use super::{
-        BotConversation, CallGraph, GraphLink, GraphScope, TaskStatus, graph_links,
-        graph_task_activity,
+        BotConversation, CallGraph, GraphCamera, GraphHeight, GraphLink, GraphScope, TaskStatus,
+        graph_links, graph_task_activity, px, size,
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn panel_height_grows_with_the_graph_and_keeps_the_task_list_accessible() {
+        let large = GraphHeight::new(830., 1, 17);
+        assert_eq!(large.resolve(None), 415.);
+        assert!(GraphHeight::new(830., 1, 2).auto < large.auto);
+        assert!(GraphHeight::new(830., 2, 0).auto >= 360.);
+        assert_eq!(large.dragged(535.), Some(535.));
+        assert_eq!(large.dragged(410.), None);
+        assert_eq!(large.resolve(Some(80.)), 120.);
+        assert_eq!(large.resolve(Some(900.)), large.max);
+        let short = GraphHeight::new(560., 1, 17);
+        assert!(short.resolve(Some(535.)) <= 560. - 210.);
+        assert_eq!(large.resolve(Some(535.)), 535.);
+        assert_eq!(GraphHeight::new(300., 1, 17).resolve(None), 120.);
+    }
+
+    #[test]
+    fn tall_graph_scrolls_at_readable_scale_and_can_leave_overview() {
+        let tasks: Vec<_> = (1..=17)
+            .map(|i| {
+                json!({
+                    "id": i.to_string(), "turn_id":"turn", "request":"work", "status":"running",
+                    "bot_id":"a", "bot_name":"A", "caller":{"kind":"coordinator"}, "created_at":i
+                })
+            })
+            .collect();
+        let room: BotConversation = serde_json::from_value(json!({
+            "id":"room", "title":"work", "tasks":tasks
+        }))
+        .unwrap();
+        let tasks = room.tasks.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let graph = CallGraph::new(&tasks, &Default::default(), true);
+        let camera = GraphCamera::default();
+        let viewport = size(px(470.), px(360.));
+        let (normal, height) = camera.layout(&graph, viewport);
+        assert_eq!(normal, 1.);
+        assert!(height > viewport.height);
+        camera.toggle_fit();
+        let (fit, height) = camera.layout(&graph, viewport);
+        assert!(fit < normal);
+        assert_eq!(height, viewport.height);
+        assert!(camera.layout(&graph, size(px(470.), px(500.))).0 > fit);
+        camera.toggle_fit();
+        assert_eq!(camera.layout(&graph, viewport).0, normal);
+        camera.zoom_by(normal, 0.2);
+        assert!(camera.layout(&graph, viewport).1 > px(graph.height));
+    }
 
     fn room() -> BotConversation {
         serde_json::from_value(json!({
