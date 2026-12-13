@@ -408,6 +408,19 @@ impl BotActivity {
             entries.drain(..entries.len() - 200);
         }
     }
+
+    // Notes and reports follow a task across runs. Inline events belong to
+    // the reply whose byte offsets they reference.
+    fn take_task_history<'a>(prior: impl IntoIterator<Item = &'a mut Vec<Self>>) -> Vec<Self> {
+        let mut history = Vec::new();
+        for activity in prior {
+            history.extend(activity.extract_if(.., |event| event.reply_offset.is_none()));
+            if history.len() > 200 {
+                history.drain(..history.len() - 200);
+            }
+        }
+        history
+    }
 }
 
 impl BotRun {
@@ -1167,33 +1180,25 @@ impl BotStore {
                 .tasks
                 .iter()
                 .filter(|task| !task.coordinator_retries.is_empty())
-                .map(|task| task.id.clone())
+                .map(|task| task.id.as_str())
                 .collect();
-            let mut task_activity: HashMap<String, Vec<BotActivity>> = HashMap::new();
+            let mut task_runs: HashMap<_, Vec<_>> = HashMap::new();
             for run in &mut room.runs {
                 let run = Arc::make_mut(run);
-                if let Some(id) = run
-                    .task_id
-                    .as_ref()
-                    .filter(|id| !preserved_tasks.contains(*id))
+                if let Some(id) = run.task_id.as_deref()
+                    && !preserved_tasks.contains(id)
                 {
-                    let events = task_activity.entry(id.clone()).or_default();
-                    events.extend(
-                        run.activity
-                            .extract_if(.., |event| event.reply_offset.is_none()),
-                    );
-                    if events.len() > 200 {
-                        events.drain(..events.len() - 200);
-                    }
+                    task_runs.entry(id).or_default().push(&mut run.activity);
                 }
             }
-            for run in room.runs.iter_mut().rev() {
-                let run = Arc::make_mut(run);
-                if let Some(mut events) =
-                    run.task_id.as_ref().and_then(|id| task_activity.remove(id))
-                {
-                    events.append(&mut run.activity);
-                    run.activity = events;
+            // Migrate only older runs. Reordering the latest run's own reports
+            // would look like a concurrent edit on the very next checkpoint.
+            for mut runs in task_runs.into_values() {
+                let latest = runs.pop().expect("at least one run per task");
+                let mut history = BotActivity::take_task_history(runs);
+                if !history.is_empty() {
+                    history.append(latest);
+                    *latest = history;
                 }
             }
             let requests: HashMap<_, _> = room
@@ -1844,23 +1849,17 @@ impl BotStore {
                 task.start_coordinator_retry(&run_id);
             }
         }
-        let mut activity = Vec::new();
-        if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
-            for prior in conversation
-                .runs
-                .iter_mut()
-                .filter(|run| run.task_id.as_deref() == Some(task_id))
-            {
-                activity.extend(
-                    Arc::make_mut(prior)
-                        .activity
-                        .extract_if(.., |event| event.reply_offset.is_none()),
-                );
-            }
-            if activity.len() > 200 {
-                activity.drain(..activity.len() - 200);
-            }
-        }
+        let activity = if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
+            BotActivity::take_task_history(
+                conversation
+                    .runs
+                    .iter_mut()
+                    .filter(|run| run.task_id.as_deref() == Some(task_id))
+                    .map(|run| &mut Arc::make_mut(run).activity),
+            )
+        } else {
+            Vec::new()
+        };
         conversation.runs.push(Arc::new(BotRun {
             id: run_id.clone(),
             bot_id: bot_id.to_owned(),

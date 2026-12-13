@@ -623,6 +623,47 @@ fn multiple_windows_merge_and_protect_concurrent_edits() -> Result<()> {
 }
 
 #[test]
+fn same_bot_in_two_windows_resumes_only_the_matching_task_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut first, _first_lease) = BotStore::open_in(dir.path())?;
+    let bot = local_bot(&mut first, "Runner")?;
+    let a = first.create_conversation("First")?;
+    let b = first.create_conversation("Second")?;
+    first.save()?;
+    let (mut second, _second_lease) = BotStore::open_in(dir.path())?;
+    let (task_a, left) = first.transaction(|store| start_local_task(store, &a, &bot, "Left"))?;
+    let (task_b, right) = second.transaction(|store| start_local_task(store, &b, &bot, "Right"))?;
+    let session_a = Uuid::new_v4().to_string();
+    let session_b = Uuid::new_v4().to_string();
+    for (store, room, run, session) in [
+        (&mut first, &a, &left.run_id, &session_a),
+        (&mut second, &b, &right.run_id, &session_b),
+    ] {
+        let entry = store.run_mut(room, run).unwrap();
+        entry.session_id = Some(session.clone());
+        entry.output = format!("Reply from {session}");
+        store.save()?;
+    }
+    assert!(second.finish_run(&b, &right.run_id, BotRunStatus::Failed, None));
+    second.save()?;
+    assert!(first.finish_run(&a, &left.run_id, BotRunStatus::Failed, None));
+    first.save()?;
+
+    let (mut saved, _lease) = BotStore::open_in(dir.path())?;
+    for (room, task, own, other) in [
+        (&a, &task_a, &session_a, &session_b),
+        (&b, &task_b, &session_b, &session_a),
+    ] {
+        saved.retry_task(room, task)?;
+        let next = saved.begin_task(room, task, None)?;
+        assert!(next.native.args.contains(own));
+        assert!(!next.native.args.contains(other));
+        assert!(!String::from_utf8(next.native.input)?.contains(other));
+    }
+    Ok(())
+}
+
+#[test]
 fn project_selection_stays_local_and_only_explicit_selection_is_persisted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut first, _first_lease) = BotStore::open_in(dir.path())?;
@@ -1079,6 +1120,18 @@ fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
         room.members.push(id.clone());
     }
     Ok(id)
+}
+
+fn start_local_task(
+    store: &mut BotStore,
+    room: &str,
+    bot: &str,
+    prompt: &str,
+) -> Result<(String, BotInvocation)> {
+    let turn = main_turn(store, room)?;
+    let task = store.enqueue_task(room, &turn, bot, prompt, None, TaskCaller::User)?;
+    let run = store.begin_task(room, &task, None)?;
+    Ok((task, run))
 }
 
 fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
@@ -1890,6 +1943,121 @@ fn board_tasks_share_an_assistant_without_sharing_a_live_or_completed_cli_sessio
     assert_eq!(
         store.conversations[0].task(&first).unwrap().status,
         TaskStatus::Running
+    );
+    Ok(())
+}
+
+#[test]
+fn same_bot_in_two_conversations_saves_progress_and_cancellation_independently() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    let bot = local_bot(&mut store, "Runner")?;
+    let a = store.create_conversation("First")?;
+    let b = store.create_conversation("Second")?;
+    let (task_a, first) = start_local_task(&mut store, &a, &bot, "First request")?;
+    let (task_b, second) = start_local_task(&mut store, &b, &bot, "Second request")?;
+    assert_ne!(first.run_id, second.run_id);
+    assert!(!String::from_utf8(second.native.input)?.contains("First request"));
+    store.save()?;
+
+    let mut parser = BotOutputParser::new(first.cli);
+    parser.stdout(
+        store.run_mut(&a, &first.run_id).unwrap(),
+        b"{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"id\":\"cmd\",\"command\":\"check\"}}\n",
+    );
+    store.apply_worker_action(
+        &a,
+        &first.run_id,
+        &WorkerAction::Progress {
+            task_id: task_a.clone(),
+            status: ReportedStatus::Working,
+            message: "Checking".into(),
+        },
+    )?;
+    store.save()?;
+
+    // A command completes between the report checkpoint and the other room's stop.
+    parser.stdout(
+        store.run_mut(&a, &first.run_id).unwrap(),
+        b"{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":\"cmd\",\"command\":\"check\"}}\n",
+    );
+    assert!(store.finish_run(&b, &second.run_id, BotRunStatus::Cancelled, None));
+    store.save()?;
+    assert!(
+        store
+            .run_mut(&a, &first.run_id)
+            .unwrap()
+            .status
+            .is_running()
+    );
+    assert!(store.finish_run(&a, &first.run_id, BotRunStatus::Succeeded, None));
+    store.save()?;
+
+    let (mut saved, _other_lease) = BotStore::open_in(dir.path())?;
+    let run = saved.run_mut(&a, &first.run_id).unwrap();
+    assert_eq!(run.activity.len(), 2);
+    assert_eq!(run.activity[0].kind, ActivityKind::Command);
+    assert_eq!(run.activity[0].running, Some(false));
+    assert_eq!(run.activity[1].kind, ActivityKind::Report);
+    assert_eq!(
+        saved.conversations[0].task(&task_a).unwrap().status,
+        TaskStatus::Succeeded
+    );
+    assert_eq!(
+        saved.conversations[1].task(&task_b).unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert!(
+        saved
+            .run_mut(&b, &second.run_id)
+            .unwrap()
+            .activity
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Result<()> {
+    let mut store = BotStore::default();
+    let bot = local_bot(&mut store, "Runner")?;
+    let room = store.create_conversation("Retry")?;
+    let (task, first) = start_local_task(&mut store, &room, &bot, "Check")?;
+    store.finish_run(&room, &first.run_id, BotRunStatus::Failed, None);
+    store.retry_task(&room, &task)?;
+    let second = store.begin_task(&room, &task, None)?;
+    let command = |name: &str| BotActivity {
+        reply_offset: Some(0),
+        ..BotActivity::observed(ActivityKind::Command, name.into())
+    };
+    // Older files can have task-level history left on a previous run.
+    store.run_mut(&room, &first.run_id).unwrap().activity = vec![
+        command("first"),
+        BotActivity::observed(ActivityKind::Note, "note".into()),
+    ];
+    store.run_mut(&room, &second.run_id).unwrap().activity = vec![
+        command("second"),
+        BotActivity::observed(ActivityKind::Report, "report".into()),
+    ];
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(STATE_FILE);
+    serde_json::to_writer(File::create(&path)?, &store)?;
+    let loaded = BotStore::load_from(&path, false)?;
+    let runs = &loaded.conversations[0].runs;
+    assert_eq!(runs[0].activity.len(), 1);
+    assert_eq!(runs[0].activity[0].text, "first");
+    assert_eq!(
+        runs[1]
+            .activity
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect::<Vec<_>>(),
+        ["note", "second", "report"]
+    );
+    serde_json::to_writer(File::create(&path)?, &loaded)?;
+    assert_eq!(
+        serde_json::to_value(BotStore::load_from(&path, false)?)?,
+        serde_json::to_value(&loaded)?
     );
     Ok(())
 }
