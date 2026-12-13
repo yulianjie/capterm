@@ -230,7 +230,7 @@ impl Workbench {
                 continue;
             }
             shown += 1;
-            let presence = self.bot_presence(bot);
+            let presence = self.bot_presence(bot, None);
             let tone = presence.text_color(p);
             let avatar = navigation::presence_avatar(bot, 28., &presence, p.input, p, cx);
             let id = bot.id.clone();

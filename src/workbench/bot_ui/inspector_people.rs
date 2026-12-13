@@ -201,7 +201,7 @@ impl Workbench {
             .get(&key)
             .copied()
             .unwrap_or(false);
-        let presence = self.bot_presence(bot);
+        let presence = self.bot_presence(bot, Some(room));
         let description = if bot.role.is_empty() {
             presence.text.clone()
         } else {
@@ -224,7 +224,7 @@ impl Workbench {
             .child(
                 panel_member_row(
                     format!("bot-member-{}", bot.id),
-                    self.bot_assistant_avatar(bot, 28., p, cx),
+                    navigation::presence_avatar(bot, 28., &presence, p.panel, p, cx),
                     &bot.name,
                     description,
                     expanded,
@@ -372,23 +372,8 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let dm = room.is_some_and(|room| room.direct_bot_id.as_deref() == Some(bot.id.as_str()));
-        let presence = self.bot_presence(bot);
-        let waiting = self
-            .bot_store
-            .conversations
-            .iter()
-            .flat_map(|room| room.tasks.iter().map(move |task| (room, task)))
-            .filter(|(_, task)| task.bot_id == bot.id && task.status == TaskStatus::WaitingUser)
-            .max_by_key(|(_, task)| task.created_at);
-        let status = waiting
-            .and_then(|(_, task)| task.question.as_ref())
-            .and_then(|question| question.topic.as_deref())
-            .map_or_else(
-                || presence.text.clone(),
-                |topic| format!("等待你 · {topic}"),
-            );
-        let waiting = waiting.map(|(room, task)| (room.id.clone(), task.id.clone()));
-        let running = presence.text.starts_with("工作中");
+        let presence = self.bot_presence(bot, self.active_bot_conversation());
+        let waiting = presence.waiting_task().map(str::to_owned);
         let (edit_intro, edit, dm_bot, directory) = (
             bot.id.clone(),
             bot.id.clone(),
@@ -425,7 +410,7 @@ impl Workbench {
                             .child(
                                 row()
                                     .gap(px(12.))
-                                    .child(self.bot_assistant_avatar(bot, 40., p, cx))
+                                    .child(navigation::presence_avatar(bot, 40., &presence, p.panel, p, cx))
                                     .child(
                                         col()
                                             .gap(px(3.))
@@ -451,20 +436,12 @@ impl Workbench {
                                     } else {
                                         p.base
                                     })
-                                    .when(waiting.is_some() || running, |el| {
-                                        el.child(status_glyph(
-                                            if waiting.is_some() {
-                                                TaskStatus::WaitingUser
-                                            } else {
-                                                TaskStatus::Running
-                                            },
-                                            14.,
-                                            p,
-                                        ))
+                                    .when_some(presence.task_status(), |el, status| {
+                                        el.child(status_glyph(status, 14., p))
                                     })
                                     .child(
                                         panel_text(
-                                            status,
+                                            presence.text,
                                             12.,
                                             if waiting.is_some() { p.warn } else { p.muted },
                                         )
@@ -472,20 +449,11 @@ impl Workbench {
                                         .min_w_0()
                                         .truncate(),
                                     )
-                                    .when_some(waiting, |el, (room, task)| {
+                                    .when_some(waiting, |el, task| {
                                         el.child(
                                             panel_link("bot-profile-go-wait", "去处理", p)
                                                 .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        if view.bot_ui.active.as_deref()
-                                                            != Some(&room)
-                                                        {
-                                                            view.select_bot_thread(
-                                                                room.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
+                                                    move |view, _, _, cx| {
                                                         view.focus_bot_task_card(&task, cx);
                                                     },
                                                 )),

@@ -611,6 +611,7 @@ impl Workbench {
         } else {
             list = list.child(self.bot_project_groups(&query, p, cx));
         }
+        let active_room = self.active_bot_conversation();
         for hidden in [false, true] {
             if hidden && rail {
                 continue;
@@ -638,9 +639,7 @@ impl Workbench {
             let (open, header) = self.nav_section(key, label, count, rail, p, cx);
             list = list.child(header);
             if open && !hidden && matches("主助手") {
-                let active_group = self
-                    .active_bot_conversation()
-                    .filter(|room| room.direct_bot_id.is_none());
+                let active_group = active_room.filter(|room| room.direct_bot_id.is_none());
                 let working = active_group.is_some_and(|room| {
                     room.turns
                         .last()
@@ -703,7 +702,7 @@ impl Workbench {
             }
             if open {
                 for bot in bots {
-                    list = list.child(self.bot_nav_assistant(bot, rail, p, cx));
+                    list = list.child(self.bot_nav_assistant(bot, active_room, rail, p, cx));
                 }
             }
         }
@@ -875,24 +874,20 @@ impl Workbench {
     fn bot_nav_assistant(
         &self,
         b: &BotDefinition,
+        room: Option<&BotConversation>,
         rail: bool,
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let presence = self.bot_presence(b);
+        let presence = self.bot_presence(b, room);
         let weak = cx.weak_entity();
         let id = b.id.clone();
         let menu_id = id.clone();
         let name = b.name.clone();
         let hidden = b.hidden;
         let to_mention = name.clone();
-        let archived = self
-            .active_bot_conversation()
-            .is_some_and(|room| room.archived);
-        let selected = self
-            .active_bot_conversation()
-            .and_then(|r| r.direct_bot_id.as_deref())
-            == Some(id.as_str());
+        let archived = room.is_some_and(|room| room.archived);
+        let selected = room.and_then(|r| r.direct_bot_id.as_deref()) == Some(id.as_str());
         let surface = if selected { p.tint } else { p.panel };
         let profile = b.clone();
         let path = self.bot_host_label(b);

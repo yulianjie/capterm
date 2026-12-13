@@ -92,27 +92,81 @@ fn initials_avatar(name: &str, color: Option<u8>, sz: f32, p: Palette) -> Div {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PresenceKind {
-    Waiting,
+enum PresenceKind<'a> {
+    Waiting(&'a str),
     Working,
     Unavailable,
     Offline,
     Ready,
 }
 
-pub(in crate::workbench::bot_ui) struct BotPresence {
-    kind: PresenceKind,
+pub(in crate::workbench::bot_ui) struct BotPresence<'a> {
+    kind: PresenceKind<'a>,
     pub(in crate::workbench::bot_ui) text: String,
 }
 
-impl BotPresence {
-    fn new(kind: PresenceKind, text: String) -> Self {
+impl<'a> BotPresence<'a> {
+    fn new(kind: PresenceKind<'a>, text: String) -> Self {
         Self { kind, text }
     }
 
-    fn color(&self, p: Palette) -> Hsla {
+    fn in_room(room: &'a BotConversation, bot_id: &str) -> Option<Self> {
+        use PresenceKind::{Unavailable, Waiting, Working};
+        let tasks = room.tasks.iter().filter(|task| task.bot_id == bot_id);
+        if let Some(task) = tasks
+            .clone()
+            .filter(|task| task.status == TaskStatus::WaitingUser)
+            .max_by_key(|task| waiting_since(room, task))
+        {
+            return Some(Self::new(
+                Waiting(&task.id),
+                format!("等待你 · {}", preview(question_topic(task), 48)),
+            ));
+        }
+        if let Some(task) = tasks
+            .filter(|task| task.status == TaskStatus::Running)
+            .max_by_key(|task| task.created_at)
+        {
+            return Some(Self::new(
+                Working,
+                format!("工作中 · #{} {}", task.seq, task.title),
+            ));
+        }
+        let run = room
+            .runs
+            .iter()
+            .filter(|run| run.bot_id == bot_id)
+            .max_by_key(|run| run.started_at)?;
+        if run.status.is_running() {
+            return Some(Self::new(Working, "工作中".into()));
+        }
+        let reason = run.cli_issue()?;
+        let age = elapsed_label(
+            run.finished_at.unwrap_or(run.started_at),
+            crate::config::sync_time(),
+        );
+        let suffix = if age == "刚刚" { "" } else { "前" };
+        Some(Self::new(Unavailable, format!("{reason} · {age}{suffix}")))
+    }
+
+    pub(in crate::workbench::bot_ui) fn waiting_task(&self) -> Option<&'a str> {
         match self.kind {
-            PresenceKind::Waiting => p.warn,
+            PresenceKind::Waiting(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(in crate::workbench::bot_ui) fn task_status(&self) -> Option<TaskStatus> {
+        match self.kind {
+            PresenceKind::Waiting(_) => Some(TaskStatus::WaitingUser),
+            PresenceKind::Working => Some(TaskStatus::Running),
+            _ => None,
+        }
+    }
+
+    pub(in crate::workbench::bot_ui) fn color(&self, p: Palette) -> Hsla {
+        match self.kind {
+            PresenceKind::Waiting(_) => p.warn,
             PresenceKind::Working => p.accent,
             PresenceKind::Unavailable => p.danger,
             PresenceKind::Offline => p.dim,
@@ -122,7 +176,7 @@ impl BotPresence {
 
     pub(in crate::workbench::bot_ui) fn text_color(&self, p: Palette) -> Hsla {
         match self.kind {
-            PresenceKind::Waiting | PresenceKind::Unavailable => self.color(p),
+            PresenceKind::Waiting(_) | PresenceKind::Unavailable => self.color(p),
             _ => p.dim,
         }
     }
@@ -131,7 +185,7 @@ impl BotPresence {
 pub(in crate::workbench::bot_ui) fn presence_avatar(
     bot: &BotDefinition,
     size: f32,
-    state: &BotPresence,
+    state: &BotPresence<'_>,
     surface: Hsla,
     p: Palette,
     cx: &App,
@@ -199,7 +253,7 @@ pub(in crate::workbench::bot_ui) fn presence_avatar(
             );
     }
     let badge_size = match state.kind {
-        PresenceKind::Waiting | PresenceKind::Unavailable => 13.,
+        PresenceKind::Waiting(_) | PresenceKind::Unavailable => 13.,
         _ if size >= 32. => 11.,
         _ => 9.,
     };
@@ -210,13 +264,13 @@ pub(in crate::workbench::bot_ui) fn presence_avatar(
         .rounded_full()
         .bg(match kind {
             PresenceKind::Offline => surface,
-            PresenceKind::Waiting if p.base.l > 0.5 => rgb(0xBE7900).into(),
+            PresenceKind::Waiting(_) if p.base.l > 0.5 => rgb(0xBE7900).into(),
             _ => state.color(p),
         })
         .when(kind == PresenceKind::Offline, |e| {
             e.border_1().border_color(p.dim)
         })
-        .when(kind == PresenceKind::Waiting, |e| {
+        .when(state.waiting_task().is_some(), |e| {
             e.text_size(px(10.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(if p.base.l > 0.5 { 0xFFFFFF } else { 0x1D1400 }))
@@ -294,55 +348,14 @@ impl Workbench {
             .to_owned()
     }
 
-    pub(in crate::workbench::bot_ui) fn bot_presence(&self, bot: &BotDefinition) -> BotPresence {
-        use PresenceKind::{Offline, Ready, Unavailable, Waiting, Working};
-        let rooms = &self.bot_store.conversations;
-        let tasks = || {
-            rooms
-                .iter()
-                .flat_map(|r| &r.tasks)
-                .filter(|t| t.bot_id == bot.id)
-        };
-        if let Some((_, task)) = rooms
-            .iter()
-            .flat_map(|room| {
-                room.tasks
-                    .iter()
-                    .filter(|task| task.bot_id == bot.id && task.status == TaskStatus::WaitingUser)
-                    .map(move |task| (room, task))
-            })
-            .max_by_key(|(room, task)| waiting_since(room, task))
-        {
-            return BotPresence::new(
-                Waiting,
-                format!("等待你 · {}", preview(question_topic(task), 48)),
-            );
-        }
-        if let Some(task) = tasks()
-            .filter(|t| t.status == TaskStatus::Running)
-            .max_by_key(|t| t.created_at)
-        {
-            return BotPresence::new(Working, format!("工作中 · #{} {}", task.seq, task.title));
-        }
-        let latest = rooms
-            .iter()
-            .flat_map(|r| &r.runs)
-            .filter(|run| run.bot_id == bot.id)
-            .max_by_key(|run| run.started_at);
-        if let Some(run) = latest {
-            if run.status == BotRunStatus::Running {
-                return BotPresence::new(Working, "工作中".into());
-            }
-            if run.status == BotRunStatus::Failed {
-                if let Some(reason) = run.cli_issue() {
-                    let age = elapsed_label(
-                        run.finished_at.unwrap_or(run.started_at),
-                        crate::config::sync_time(),
-                    );
-                    let suffix = if age == "刚刚" { "" } else { "前" };
-                    return BotPresence::new(Unavailable, format!("{reason} · {age}{suffix}"));
-                }
-            }
+    pub(in crate::workbench::bot_ui) fn bot_presence<'a>(
+        &self,
+        bot: &BotDefinition,
+        room: Option<&'a BotConversation>,
+    ) -> BotPresence<'a> {
+        use PresenceKind::{Offline, Ready, Unavailable};
+        if let Some(presence) = room.and_then(|room| BotPresence::in_room(room, &bot.id)) {
+            return presence;
         }
         let host = self.bot_host_label(bot);
         if !self.bot_online(&bot.profile_id) {
@@ -361,24 +374,73 @@ impl Workbench {
         }
         BotPresence::new(Ready, format!("待命 · {host}"))
     }
+}
 
-    pub(in crate::workbench::bot_ui) fn bot_display_status(
-        &self,
-        bot: &BotDefinition,
-        p: Palette,
-    ) -> (String, Hsla) {
-        let presence = self.bot_presence(bot);
-        let color = presence.color(p);
-        (presence.text, color)
+#[cfg(test)]
+mod tests {
+    use super::{BotConversation, BotPresence, TaskStatus};
+    use serde_json::json;
+
+    #[test]
+    fn switching_rooms_does_not_carry_over_an_assistants_task() {
+        let rooms: [BotConversation; 3] = serde_json::from_value(json!([
+            {"id":"work","title":"开发","members":["a"],"tasks":[
+                {"id":"build","seq":33,"title":"构建","turn_id":"one","request":"build",
+                 "bot_id":"a","bot_name":"A","caller":{"kind":"user"},"status":"running","created_at":1}
+            ]},
+            {"id":"empty","title":"新会话","members":["a"]},
+            {"id":"dm","title":"私聊","direct_bot_id":"a","members":["a"],"tasks":[
+                {"id":"ask","seq":52,"title":"确认","turn_id":"two","request":"check",
+                 "bot_id":"a","bot_name":"A","caller":{"kind":"user"},"status":"waiting_user","created_at":2}
+            ]}
+        ])).unwrap();
+        let presence = |index: usize| BotPresence::in_room(&rooms[index], "a");
+        assert_eq!(presence(0).unwrap().text, "工作中 · #33 构建");
+        assert!(presence(1).is_none());
+        assert_eq!(presence(2).unwrap().waiting_task(), Some("ask"));
+        assert!(presence(1).is_none());
+        assert_eq!(
+            presence(0).unwrap().task_status(),
+            Some(TaskStatus::Running)
+        );
+        assert!(BotPresence::in_room(&rooms[0], "b").is_none());
     }
 
-    pub(in crate::workbench::bot_ui) fn bot_assistant_avatar(
-        &self,
-        bot: &BotDefinition,
-        size: f32,
-        p: Palette,
-        cx: &App,
-    ) -> Div {
-        presence_avatar(bot, size, &self.bot_presence(bot), p.panel, p, cx)
+    #[test]
+    fn waiting_badge_and_action_use_the_same_most_recent_question() {
+        let room: BotConversation = serde_json::from_value(json!({
+            "id":"work","title":"开发","tasks":[
+                {"id":"first","turn_id":"one","request":"build","status":"waiting_user","created_at":1,
+                 "bot_id":"a","bot_name":"A","caller":{"kind":"user"},
+                 "question":{"opened_at":9,"topic":"选择版本","question":"哪个版本？","options":[],"allow_text":true}},
+                {"id":"second","turn_id":"two","request":"test","status":"waiting_user","created_at":2,
+                 "bot_id":"a","bot_name":"A","caller":{"kind":"user"}},
+                {"id":"third","turn_id":"three","request":"check","status":"running","created_at":3,
+                 "bot_id":"a","bot_name":"A","caller":{"kind":"user"}}
+            ]
+        })).unwrap();
+        let presence = BotPresence::in_room(&room, "a").unwrap();
+        assert_eq!(presence.text, "等待你 · 选择版本");
+        assert_eq!(presence.waiting_task(), Some("first"));
+        assert_eq!(presence.task_status(), Some(TaskStatus::WaitingUser));
+    }
+
+    #[test]
+    fn standalone_runs_and_cli_failures_stay_in_their_own_room() {
+        let [active, failed, empty]: [BotConversation; 3] = serde_json::from_value(json!([
+            {"id":"active","title":"开发","runs":[
+                {"id":"run","bot_id":"a","bot_name":"A","prompt":"build","started_at":1,"status":"running"}
+            ]},
+            {"id":"failed","title":"测试","runs":[
+                {"id":"error","bot_id":"a","bot_name":"A","prompt":"test","started_at":2,
+                 "status":"failed","detail":"CLI 退出码 127"}
+            ]},
+            {"id":"empty","title":"新会话"}
+        ])).unwrap();
+        assert_eq!(BotPresence::in_room(&active, "a").unwrap().text, "工作中");
+        let issue = BotPresence::in_room(&failed, "a").unwrap();
+        assert!(issue.text.starts_with("CLI 不可用"));
+        assert!(issue.task_status().is_none());
+        assert!(BotPresence::in_room(&empty, "a").is_none());
     }
 }

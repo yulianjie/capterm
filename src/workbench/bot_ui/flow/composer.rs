@@ -368,6 +368,7 @@ impl Workbench {
                             .bg(p.input)
                             .when(mention_open, |box_| {
                                 box_.child(deferred(self.bot_composer_mention_menu(
+                                    thread,
                                     &suggestions,
                                     mention_h,
                                     p,
@@ -787,6 +788,7 @@ impl Workbench {
 
     fn bot_composer_mention_menu(
         &self,
+        room: Option<&BotConversation>,
         suggestions: &[MentionOption],
         max_height: f32,
         p: Palette,
@@ -824,7 +826,8 @@ impl Workbench {
                 .hover(|style| style.bg(p.hover))
                 .when(selected_item, |row| row.bg(p.hover))
                 .when_some(item.bot.as_ref(), |row, bot| {
-                    let (status, color) = self.bot_display_status(bot, p);
+                    let presence = self.bot_presence(bot, room);
+                    let color = presence.color(p);
                     row.child(bot_avatar(
                         &bot.name,
                         avatar_color(&bot.color),
@@ -842,7 +845,7 @@ impl Workbench {
                             }),
                     )
                     .child(
-                        muted(status, p)
+                        muted(presence.text, p)
                             .text_color(color)
                             .flex_shrink_0()
                             .max_w(px(112.))

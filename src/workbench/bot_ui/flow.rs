@@ -589,14 +589,17 @@ impl Workbench {
         let edit = bot.id.clone();
         let profile = bot.id.clone();
         let room_id = room.map(|room| room.id.clone());
-        let (status, color) = self.bot_display_status(bot, p);
+        let presence = self.bot_presence(bot, room);
+        let color = presence.color(p);
         let cli = if bot.default_model.is_empty() {
             bot.cli.label().to_owned()
         } else {
             format!("{} · {}", bot.cli.label(), bot.default_model)
         };
         header
-            .child(self.bot_assistant_avatar(bot, 32., p, cx))
+            .child(navigation::presence_avatar(
+                bot, 32., &presence, p.panel, p, cx,
+            ))
             .child(
                 col()
                     .min_w_0()
@@ -619,7 +622,12 @@ impl Workbench {
                             .when(!bot.role.is_empty(), |row| {
                                 row.child(muted(format!("{} ·", bot.role), p).truncate())
                             })
-                            .child(muted(status, p).text_color(color).min_w_0().truncate()),
+                            .child(
+                                muted(presence.text, p)
+                                    .text_color(color)
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
                     ),
             )
             .when(width >= 900., |header| {
