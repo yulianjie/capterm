@@ -252,7 +252,8 @@ impl Workbench {
         self.set_bot_mode(true, w, c);
         self.select_bot_thread(room.into(), w, c);
         self.focus_bot_task_card(id, c);
-        self.dismiss_bot_overlay(c);
+        // The expanded graph and a magnified task panel can both cover the transcript.
+        while self.dismiss_bot_overlay(c) {}
     }
     pub(in crate::workbench) fn next_bot_question(
         &mut self,

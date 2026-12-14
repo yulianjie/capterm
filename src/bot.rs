@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -754,9 +754,33 @@ impl Default for BotStore {
 struct StorePersistence {
     directory: PathBuf,
     baseline: Arc<serde_json::Value>,
+    pending: Option<Arc<OnceLock<Option<CheckpointBase>>>>,
     owner: String,
     _owner_lease: Arc<OwnerLease>,
     stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+#[derive(Debug)]
+struct CheckpointBase {
+    submitted: Arc<serde_json::Value>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    runtime: tokio::runtime::Handle,
+}
+
+// A synchronous transaction (including one on a staged clone) must see the
+// preceding checkpoint even if its completion hasn't reached GPUI yet.
+struct CheckpointWriter(Arc<OnceLock<Option<CheckpointBase>>>);
+
+impl Drop for CheckpointWriter {
+    fn drop(&mut self) {
+        // Also release a waiter on I/O failure, cancellation or panic.
+        let _ = self.0.set(None);
+    }
+}
+
+pub(crate) struct BotRefresh {
+    original: Arc<serde_json::Value>,
+    updated: BotStore,
 }
 
 #[derive(Debug)]
@@ -1149,6 +1173,7 @@ impl BotStore {
         store.persistence = Some(StorePersistence {
             directory: directory.to_owned(),
             baseline,
+            pending: None,
             owner,
             _owner_lease: Arc::new(owner_lease),
             stamp: store_stamp(directory),
@@ -1283,7 +1308,36 @@ impl BotStore {
             || room.runs.iter().any(|run| run.status.is_running())
     }
 
+    pub(crate) fn refresh_snapshot(mut self) -> Result<Option<BotRefresh>> {
+        let original = self
+            .persistence
+            .as_ref()
+            .context("Bot 工作台尚未打开")?
+            .baseline
+            .clone();
+        Ok(self.refresh_if_changed()?.then_some(BotRefresh {
+            original,
+            updated: self,
+        }))
+    }
+
+    pub(crate) fn accept_refresh(&mut self, refresh: BotRefresh) -> bool {
+        // A foreground transaction or a newly queued write supersedes a read
+        // that was started against the previous baseline.
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|p| p.pending.is_none() && Arc::ptr_eq(&p.baseline, &refresh.original))
+        {
+            *self = refresh.updated;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn refresh_if_changed(&mut self) -> Result<bool> {
+        self.finish_checkpoint();
         let persistence = self.persistence.clone().context("Bot 工作台尚未打开")?;
         // Even without file changes, an owning process may have exited.
         let _lock = store_write_lock(&persistence.directory)?;
@@ -1327,10 +1381,66 @@ impl BotStore {
         self.transaction(|_| Ok(()))
     }
 
+    pub(crate) fn start_checkpoint(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let mut snapshot = self.clone();
+        let persistence = self.persistence.as_mut().context("Bot 工作台尚未打开")?;
+        ensure!(persistence.pending.is_none(), "上次保存仍在进行中");
+        let writer = CheckpointWriter(Arc::default());
+        persistence.pending = Some(writer.0.clone());
+        let handle = runtime.clone();
+        Ok(runtime.spawn_blocking(move || {
+            let ((), submitted) = snapshot.commit(|_| Ok(()))?;
+            let saved = snapshot
+                .persistence
+                .as_ref()
+                .context("Bot 工作台尚未打开")?;
+            // The writer may have merged edits from another window. Only the
+            // submitted state is a valid base for subsequent live edits here.
+            let stamp = if submitted == *saved.baseline {
+                saved.stamp
+            } else {
+                None
+            };
+            let _ = writer.0.set(Some(CheckpointBase {
+                submitted: Arc::new(submitted),
+                stamp,
+                runtime: handle,
+            }));
+            Ok(())
+        }))
+    }
+
+    pub(crate) fn finish_checkpoint(&mut self) -> bool {
+        let Some(persistence) = self.persistence.as_mut() else {
+            return false;
+        };
+        let Some(pending) = persistence.pending.take() else {
+            return false;
+        };
+        if let Some(saved) = pending.wait() {
+            let old = std::mem::replace(&mut persistence.baseline, saved.submitted.clone());
+            persistence.stamp = saved.stamp;
+            // Destroying a large JSON tree can itself take several milliseconds.
+            saved.runtime.spawn_blocking(move || drop(old));
+        }
+        true
+    }
+
     pub(crate) fn transaction<T>(
         &mut self,
         change: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.commit(change).map(|(result, _)| result)
+    }
+
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, serde_json::Value)> {
+        self.finish_checkpoint();
         let persistence = self.persistence.clone().context("Bot 工作台尚未打开")?;
         let _lock = store_write_lock(&persistence.directory)?;
         let mut remote = Self::load_from(&persistence.directory.join(STATE_FILE), false)?;
@@ -1343,7 +1453,7 @@ impl BotStore {
         let disk_project = remote
             .as_object_mut()
             .and_then(|map| map.remove("active_project_id"));
-        local.as_object_mut().unwrap().remove("active_project_id");
+        let local_project = local.as_object_mut().unwrap().remove("active_project_id");
         baseline
             .as_object_mut()
             .unwrap()
@@ -1409,7 +1519,10 @@ impl BotStore {
             ..persistence
         });
         *self = next;
-        Ok(result)
+        if let Some(project) = local_project {
+            local["active_project_id"] = project;
+        }
+        Ok((result, local))
     }
 
     /// The editor only owns the assistant definitions and their saved SSH hosts.
@@ -1421,6 +1534,7 @@ impl BotStore {
         bot: BotDefinition,
         quick_host: Option<ConnectionProfile>,
     ) -> Result<String> {
+        self.finish_checkpoint();
         let persistence = self.persistence.as_mut().context("Bot 工作台尚未打开")?;
         let directory = &persistence.directory;
         let _lock = store_write_lock(directory)?;
@@ -1617,8 +1731,23 @@ impl BotStore {
         Ok(())
     }
 
-    pub(crate) fn default_conversation_members(&self) -> Vec<String> {
-        self.bots.iter().map(|bot| bot.id.clone()).collect()
+    pub(crate) fn visible_bots(&self) -> impl Iterator<Item = &BotDefinition> {
+        self.bots.iter().filter(|bot| !bot.hidden)
+    }
+
+    pub(crate) fn new_conversation_members(&self, selected: Option<&[String]>) -> Vec<String> {
+        let visible = self.visible_bots().map(|bot| &bot.id);
+        let Some(selected) = selected else {
+            return visible.cloned().collect();
+        };
+        // Keep the source order and an explicit empty selection. A bot may have been
+        // hidden or deleted in another window while the form was open.
+        let mut available: std::collections::HashSet<_> = visible.collect();
+        selected
+            .iter()
+            .filter(|id| available.remove(*id))
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]
@@ -1630,6 +1759,15 @@ impl BotStore {
         &mut self,
         project_id: &str,
         title: &str,
+    ) -> Result<String> {
+        self.create_conversation_with_members(project_id, title, None)
+    }
+
+    pub(crate) fn create_conversation_with_members(
+        &mut self,
+        project_id: &str,
+        title: &str,
+        selected: Option<&[String]>,
     ) -> Result<String> {
         let title = title.trim();
         let title = if title.is_empty() {
@@ -1657,7 +1795,7 @@ impl BotStore {
             working_dir,
             id: id.clone(),
             title: title.to_owned(),
-            members: self.default_conversation_members(),
+            members: self.new_conversation_members(selected),
             direct_bot_id: None,
             pinned: false,
             archived: false,

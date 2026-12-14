@@ -1,4 +1,8 @@
 use gpui_kit::assets::IconName;
+use gpui_kit::{AppContext, RenderOnce};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gpui_kit::component::text::{
@@ -6,39 +10,178 @@ use gpui_kit::component::text::{
     MarkdownPlugin, TextView, TextViewState, TextViewStyle,
 };
 use gpui_kit::{
-    App, ClickEvent, ElementId, Entity, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    Overflow, ParentElement, Resource, Rgba, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, div, img,
+    App, ClickEvent, Entity, ImageSource, InteractiveElement, IntoElement, MouseButton, Overflow,
+    ParentElement, Resource, Rgba, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, Window, div, img,
 };
 use reqwest::Url;
 
-/// Use a stable ID so GPUI can retain parsing and selection state across renders.
-pub(super) fn render(id: impl Into<ElementId>, source: impl Into<SharedString>) -> TextView {
-    configure(TextView::markdown(id, source))
+// Keep parsed documents across viewport eviction. The state also contains the
+// selection, so two messages with identical text must never share an entity.
+#[derive(Clone, Default)]
+pub(super) struct BotMarkdownCache(Rc<RefCell<Documents<Entity<TextViewState>>>>);
+
+struct Document<T> {
+    id: SharedString,
+    source: SharedString,
+    state: T,
 }
 
-pub(super) fn render_bot(id: impl Into<ElementId>, source: &str) -> TextView {
-    render(id, bot_display_markdown(source))
+struct Documents<T>(VecDeque<Document<T>>);
+
+impl<T> Default for Documents<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
 }
 
-pub(super) fn render_bot_linked(
-    id: impl Into<ElementId>,
-    source: &str,
+impl<T: Clone> Documents<T> {
+    fn resolve(
+        &mut self,
+        id: SharedString,
+        source: SharedString,
+        update: impl FnOnce(Option<T>, &str) -> T,
+    ) -> T {
+        const MAX_DOCUMENTS: usize = 128;
+        const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+        let previous = self
+            .0
+            .iter()
+            .position(|doc| doc.id == id)
+            .and_then(|index| self.0.remove(index));
+        let state = match previous {
+            Some(doc) if doc.source == source => doc.state,
+            previous => update(
+                previous.map(|doc| doc.state),
+                &bot_display_markdown(&source),
+            ),
+        };
+        if source.len() <= MAX_SOURCE_BYTES {
+            self.0.push_front(Document {
+                id,
+                source,
+                state: state.clone(),
+            });
+            let mut bytes = 0;
+            let keep = self
+                .0
+                .iter()
+                .take(MAX_DOCUMENTS)
+                .take_while(|doc| {
+                    bytes += doc.source.len();
+                    bytes <= MAX_SOURCE_BYTES
+                })
+                .count();
+            self.0.truncate(keep);
+        }
+        state
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::Documents;
+
+    #[test]
+    fn repeated_frames_reuse_documents_but_streams_and_selections_stay_independent() {
+        let mut cache = Documents::default();
+        let mut updates = 0;
+        let mut render = |id: &'static str, text: &'static str| {
+            cache.resolve(id.into(), text.into(), |old, display| {
+                updates += 1;
+                (
+                    old.unwrap_or((updates, String::new())).0,
+                    display.to_owned(),
+                )
+            })
+        };
+        let first = render("first", "line\ntwo");
+        assert_eq!(first, render("first", "line\ntwo"));
+        assert_ne!(first.0, render("second", "line\ntwo").0);
+        let changed = render("first", "line\nnew");
+        assert_eq!(changed, (first.0, "line  \nnew".to_owned()));
+        assert_eq!(updates, 3);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_and_does_not_keep_oversized_sources() {
+        let mut cache = Documents::default();
+        for i in 0..150 {
+            cache.resolve(i.to_string().into(), "reply".into(), |_, _| ());
+        }
+        assert_eq!(cache.0.len(), 128);
+        assert_eq!(cache.0.front().unwrap().id.as_str(), "149");
+        cache.resolve(
+            "long".into(),
+            "x".repeat(2 * 1024 * 1024 + 1).into(),
+            |_, _| (),
+        );
+        assert_eq!(cache.0.len(), 128);
+        assert!(cache.0.iter().all(|doc| doc.id != "long"));
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct BotDocument {
+    cache: BotMarkdownCache,
+    id: SharedString,
+    source: SharedString,
     owner: gpui_kit::WeakEntity<super::Workbench>,
     origin: Option<super::bot_links::LinkOrigin>,
-) -> TextView {
-    render_bot(id, source).on_link_click(move |destination, event, window, cx| {
-        if !activate_link(event) {
-            return;
+}
+
+impl BotMarkdownCache {
+    pub(super) fn render(
+        &self,
+        id: impl Into<SharedString>,
+        source: &str,
+        owner: gpui_kit::WeakEntity<super::Workbench>,
+        origin: Option<super::bot_links::LinkOrigin>,
+    ) -> BotDocument {
+        BotDocument {
+            cache: self.clone(),
+            id: id.into(),
+            source: source.into(),
+            owner,
+            origin,
         }
-        if let Some(url) = web_link(destination) {
-            cx.open_url(url.as_str());
-        } else {
-            let _ = owner.update(cx, |view, cx| {
-                view.open_bot_file_link(origin.clone(), destination, window, cx)
+    }
+}
+
+impl RenderOnce for BotDocument {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            cache,
+            id,
+            source,
+            owner,
+            origin,
+        } = self;
+        let state = cache
+            .0
+            .borrow_mut()
+            .resolve(id, source, |existing, display| {
+                if let Some(state) = existing {
+                    state.update(cx, |state, cx| state.set_text(display, cx));
+                    state
+                } else {
+                    cx.new(|cx| TextViewState::markdown(display, cx))
+                }
             });
-        }
-    })
+        // Link destinations depend on the current run and working directory.
+        render_state(&state).on_link_click(move |destination, event, window, cx| {
+            if !activate_link(event) {
+                return;
+            }
+            if let Some(url) = web_link(destination) {
+                cx.open_url(url.as_str());
+            } else {
+                let _ = owner.update(cx, |view, cx| {
+                    view.open_bot_file_link(origin.clone(), destination, window, cx)
+                });
+            }
+        })
+    }
 }
 
 fn activate_link(event: &ClickEvent) -> bool {

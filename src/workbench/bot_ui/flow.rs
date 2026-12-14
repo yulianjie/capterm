@@ -7,6 +7,8 @@ mod cards;
 mod composer;
 mod progress;
 mod transcript;
+mod viewport;
+pub(super) use viewport::TranscriptLayout;
 
 #[derive(Clone, Copy)]
 struct ComposerDrag;
@@ -39,6 +41,14 @@ pub(super) struct FlowUi {
     composer_placeholder: String,
 }
 
+fn transcript_page(room: &BotConversation, turn_id: &str) -> Option<usize> {
+    room.turns
+        .iter()
+        .rev()
+        .position(|turn| turn.id == turn_id)
+        .map(|newer| newer / TRANSCRIPT_PAGE)
+}
+
 impl Workbench {
     fn flow_task_scroll_canvas(
         &self,
@@ -50,10 +60,15 @@ impl Workbench {
         canvas(
             move |_, window, cx| {
                 anchor.scroll_to(window, cx);
-                let _ = weak.update(cx, |view, _| {
-                    if view.bot_ui.flow.pending_scroll.as_deref() == Some(task_id.as_str()) {
-                        view.bot_ui.flow.pending_scroll = None;
-                    }
+                // ScrollAnchor sets the offset on the next frame. Repaint then, even
+                // when the running task is silent and no output has arrived.
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.bot_ui.flow.pending_scroll.as_deref() == Some(task_id.as_str()) {
+                            view.bot_ui.flow.pending_scroll = None;
+                            cx.notify();
+                        }
+                    });
                 });
             },
             |_, _, _, _| {},
@@ -218,50 +233,48 @@ impl Workbench {
         }
     }
     pub(in crate::workbench) fn focus_bot_round(&mut self, turn_id: &str, cx: &mut Context<Self>) {
-        if let Some(room) = self.active_bot_conversation() {
-            if let Some(index) = room.turns.iter().position(|turn| turn.id == turn_id) {
-                let page = (room.turns.len() - index - 1) / TRANSCRIPT_PAGE;
-                self.bot_ui.show_history_page(page);
-                self.set_flow_pref(&format!("flow-round:{turn_id}"), true, cx);
-                self.bot_ui.flow.pending_summary = None;
-                self.bot_ui.flow.pending_scroll = None;
-                self.bot_ui.flow.pending_round = Some(turn_id.to_owned());
-                cx.notify();
-            }
+        if let Some(room) = self.active_bot_conversation()
+            && let Some(page) = transcript_page(room, turn_id)
+        {
+            self.bot_ui.show_history_page(page);
+            self.set_flow_pref(&format!("flow-round:{turn_id}"), true, cx);
+            self.bot_ui.flow.pending_summary = None;
+            self.bot_ui.flow.pending_scroll = None;
+            self.bot_ui.flow.pending_round = Some(turn_id.to_owned());
+            cx.notify();
         }
     }
     pub(super) fn focus_bot_task_card(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        if let Some(room) = self.active_bot_conversation() {
-            if let Some(task) = room.tasks.iter().find(|task| task.id == task_id) {
-                let turn_id = task.turn_id.clone();
-                let newer = room
-                    .turns
-                    .iter()
-                    .position(|turn| turn.id == turn_id)
-                    .map(|index| room.turns.len() - index - 1)
-                    .unwrap_or(0);
-                self.bot_ui.show_history_page(newer / TRANSCRIPT_PAGE);
-                self.set_flow_pref(&format!("flow-round:{turn_id}"), true, cx);
-                self.set_flow_pref(&format!("flow-process:{turn_id}"), true, cx);
-                self.bot_ui.flow.pending_summary = None;
-                self.bot_ui.flow.pending_round = None;
-                self.bot_ui.flow.pending_scroll = Some(task_id.to_owned());
-                self.bot_ui.flow.highlight = Some(task_id.to_owned());
-                let highlight_id = task_id.to_owned();
-                self.bot_ui.flow.highlight_clear = Some(cx.spawn(async move |view, cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(2))
-                        .await;
-                    let _ = view.update(cx, |view, cx| {
-                        if view.bot_ui.flow.highlight.as_deref() == Some(highlight_id.as_str()) {
-                            view.bot_ui.flow.highlight = None;
-                            cx.notify();
-                        }
-                    });
-                }));
-                cx.notify();
-            }
-        }
+        let Some(room) = self.active_bot_conversation() else {
+            return;
+        };
+        let Some(task) = room.task(task_id) else {
+            return;
+        };
+        let Some(page) = transcript_page(room, &task.turn_id) else {
+            return;
+        };
+        let turn_id = task.turn_id.clone();
+        self.bot_ui.show_history_page(page);
+        self.set_flow_pref(&format!("flow-round:{turn_id}"), true, cx);
+        self.set_flow_pref(&format!("flow-process:{turn_id}"), true, cx);
+        self.bot_ui.flow.pending_summary = None;
+        self.bot_ui.flow.pending_round = None;
+        self.bot_ui.flow.pending_scroll = Some(task_id.to_owned());
+        self.bot_ui.flow.highlight = Some(task_id.to_owned());
+        let highlight_id = task_id.to_owned();
+        self.bot_ui.flow.highlight_clear = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if view.bot_ui.flow.highlight.as_deref() == Some(highlight_id.as_str()) {
+                    view.bot_ui.flow.highlight = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
     pub(super) fn bot_flow(
         &self,
@@ -275,7 +288,6 @@ impl Workbench {
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
         let thread = self.active_bot_conversation();
-        let mono = Theme::global(cx).mono_font_family.clone();
         col()
             .flex_1()
             .min_w_0()
@@ -322,7 +334,7 @@ impl Workbench {
                         ),
                 )
             })
-            .child(self.bot_transcript(thread, width, &mono, p, cx))
+            .child(self.bot_transcript(thread, width, p, cx))
             .child(self.bot_composer(thread, width < 640., height, p, window, cx))
     }
 
@@ -396,6 +408,7 @@ impl Workbench {
                 move |menu, _, _| {
                     let id = id.clone();
                     let rename = id.clone();
+                    let copy_config = id.clone();
                     let export = id.clone();
                     let archive = id.clone();
                     let collapse = all_turns.clone();
@@ -404,6 +417,11 @@ impl Workbench {
                         "重命名…",
                         &weak,
                         move |view, window, cx| view.rename_bot_room(&rename, window, cx),
+                    ))
+                    .item(menu_action(
+                        "复制会话配置…",
+                        &weak,
+                        move |view, window, cx| view.copy_bot_room_config(&copy_config, window, cx),
                     ))
                     .item(menu_action(
                         "导出 Markdown…",
@@ -1224,7 +1242,38 @@ fn summary_steps(reply: &str) -> (&str, Vec<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::summary_steps;
+    use super::{BotConversation, TRANSCRIPT_PAGE, summary_steps, transcript_page};
+    use serde_json::json;
+
+    #[test]
+    fn task_jump_counts_pages_from_the_latest_turn() {
+        let turns: Vec<_> = (0..=TRANSCRIPT_PAGE)
+            .map(|i| {
+                json!({
+                    "id": i.to_string(), "prompt": "work", "started_at": i, "status": "running"
+                })
+            })
+            .collect();
+        let room: BotConversation = serde_json::from_value(json!({
+            "id":"room", "title":"Room", "turns": turns,
+            "tasks":[
+                {"id":"older","turn_id":"0","status":"running","request":"first","created_at":0,
+                 "bot_id":"bot","bot_name":"Bot","caller":{"kind":"user"}},
+                {"id":"newer","turn_id":"1","status":"running","request":"second","created_at":1,
+                 "bot_id":"bot","bot_name":"Bot","caller":{"kind":"user"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            transcript_page(&room, &room.task("older").unwrap().turn_id),
+            Some(1)
+        );
+        assert_eq!(
+            transcript_page(&room, &room.task("newer").unwrap().turn_id),
+            Some(0)
+        );
+        assert_eq!(transcript_page(&room, "missing"), None);
+    }
 
     #[test]
     fn rich_next_steps_keep_their_markdown_actions() {

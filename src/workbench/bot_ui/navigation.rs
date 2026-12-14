@@ -846,9 +846,15 @@ impl Workbench {
             .context_menu(move |m, _, _| {
                 let a = menu_id.clone();
                 let b = a.clone();
+                let copy_config = a.clone();
                 let d = a.clone();
                 let e = a.clone();
                 m.item(copy_text_item("复制会话名称", copy_title.clone()))
+                    .item(menu_action(
+                        "复制会话配置…",
+                        &weak,
+                        move |v, w, c| v.copy_bot_room_config(&copy_config, w, c),
+                    ))
                     .item(menu_action("重命名", &weak, move |v, w, c| {
                         v.rename_bot_room(&a, w, c)
                     }))

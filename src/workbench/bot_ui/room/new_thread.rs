@@ -43,7 +43,7 @@ fn room_field_label(title: &'static str, help: impl Into<SharedString>, p: Palet
         )
 }
 
-fn room_dialog_heading(p: Palette) -> Div {
+fn room_dialog_heading(copied: bool, p: Palette) -> Div {
     col()
         .gap(px(4.))
         .flex_1()
@@ -55,7 +55,11 @@ fn room_dialog_heading(p: Palette) -> Div {
         )
         .child(
             muted(
-                "主助手只在会话成员之间派工。发送时 @ 其他助手会自动邀请。",
+                if copied {
+                    "已复制原会话的可见成员，可继续调整。新会话不带入消息和任务。"
+                } else {
+                    "主助手只在会话成员之间派工。发送时 @ 其他助手会自动邀请。"
+                },
                 p,
             )
             .text_size(ui_text(12.))
@@ -79,6 +83,35 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_new_bot_thread_form(project_id, None, window, cx);
+    }
+
+    pub(in crate::workbench::bot_ui) fn copy_bot_room_config(
+        &mut self,
+        room_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(room) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|r| r.id == room_id)
+        else {
+            self.show_bot_ui_error("会话已不存在。", cx);
+            return;
+        };
+        let project = room.project_id.clone();
+        self.open_new_bot_thread_form(&project, Some(room.members.clone()), window, cx);
+    }
+
+    fn open_new_bot_thread_form(
+        &mut self,
+        project_id: &str,
+        selected: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let project = self.bot_store.project(project_id);
         if project.is_none() && project_id != crate::bot::DEFAULT_PROJECT_ID {
             self.show_bot_ui_error("项目已不存在。", cx);
@@ -90,7 +123,8 @@ impl Workbench {
             || self.bot_store.default_coordinator.clone(),
             |project| project.coordinator.clone(),
         );
-        let members = self.bot_store.default_conversation_members();
+        let copied = selected.is_some();
+        let members = self.bot_store.new_conversation_members(selected.as_deref());
         let fullscreen = window.viewport_size().width < px(640.);
         let form = Rc::new(NewRoomForm {
             _filter_changes: cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, w, _| {
@@ -120,7 +154,7 @@ impl Workbench {
                     .text_color(p.ink)
                     .resizable(false)
                     .overlay_closable(false)
-                    .title(room_dialog_heading(p))
+                    .title(room_dialog_heading(copied, p))
                     .child(view.new_room_fields(&form, &weak, w, cx, p))
                     .footer(view.new_room_actions(&form, &weak, p))
             });
@@ -154,7 +188,7 @@ impl Workbench {
                             .gap(px(8.))
                             .border_b_1()
                             .border_color(p.line)
-                            .child(room_dialog_heading(p))
+                            .child(room_dialog_heading(copied, p))
                             .child(
                                 icon_tool("close-new-room", IconName::X, "关闭 (Esc)", p)
                                     .on_click(|_, w, cx| w.close_dialog(cx)),
@@ -219,8 +253,10 @@ impl Workbench {
         let query = form.filter.read(cx).value().trim().to_lowercase();
         let mut list = col().max_h(px(230.));
         let mut shown = 0;
-        for bot in &self.bot_store.bots {
+        let mut selected_count = 0;
+        for bot in self.bot_store.visible_bots() {
             let selected = members.contains(&bot.id);
+            selected_count += usize::from(selected);
             let host = self.bot_host_label(bot);
             if !query.is_empty()
                 && ![bot.name.as_str(), bot.role.as_str(), host.as_str()]
@@ -315,6 +351,8 @@ impl Workbench {
                     .child(muted(
                         if self.bot_store.bots.is_empty() {
                             "还没有助手"
+                        } else if query.is_empty() {
+                            "所有助手均已隐藏"
                         } else {
                             "没有匹配的助手"
                         },
@@ -361,7 +399,7 @@ impl Workbench {
             .flex_shrink_0()
             .child(room_field_label(
                 "成员",
-                format!("已选 {} 位 · 默认勾选全部助手，可取消勾选", members.len()),
+                format!("已选 {selected_count} 位 · 仅显示未隐藏的助手"),
                 p,
             ))
             .child(
@@ -581,24 +619,18 @@ impl Workbench {
     ) {
         let title = form.title.read(cx).value();
         let choice = form.coordinator.borrow().clone();
-        let members = form.members.borrow().clone();
+        let members = form.members.borrow();
         let (instructions, directory) = form.conversation.values(cx);
         let previous_project = self.bot_store.active_project_id.clone();
         match self.change_bot_store(
             |store| {
-                let id = store.create_conversation_in_project(&form.project_id, &title)?;
+                let id = store.create_conversation_with_members(
+                    &form.project_id,
+                    &title,
+                    Some(&members),
+                )?;
                 store.choose_coordinator(Some(&id), choice)?;
                 store.configure_conversation(&id, instructions, directory)?;
-                let members = members
-                    .into_iter()
-                    .filter(|id| store.bots.iter().any(|b| &b.id == id))
-                    .collect();
-                let room = store
-                    .conversations
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .context("会话已不存在")?;
-                room.members = members;
                 store.select_project(&form.project_id)?;
                 Ok(id)
             },

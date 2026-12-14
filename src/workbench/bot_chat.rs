@@ -1416,9 +1416,21 @@ impl Workbench {
         if !changed {
             return;
         }
+        // Reports are covered by the output checkpoint. Dispatch and control
+        // actions still have to commit before publishing dependent work.
+        if actions
+            .iter()
+            .all(|action| matches!(action, WorkerAction::Progress { .. }))
+        {
+            self.bot_store = next;
+            cx.notify();
+            return;
+        }
         match next.save() {
             Ok(()) => {
                 self.bot_store = next;
+                self.bot_unsaved = false;
+                self.bot_save_again = false;
                 if let Some(live) = self.main_turns.get_mut(key) {
                     live.pending.extend(children);
                 }
@@ -2091,10 +2103,7 @@ impl Workbench {
             );
         } else {
             // A failed checkpoint must not prevent an explicit user stop.
-            if let Err(error) = self.bot_store.save() {
-                self.bot_unsaved = true;
-                self.bot_problem = Some(format!("无法保存本轮停止请求：{error:#}"));
-            }
+            self.save_bot_progress(cx);
             for run in runs {
                 self.cancel_bot_task(&run, cx);
             }
@@ -2184,10 +2193,7 @@ impl Workbench {
             turn.finished_at = Some(crate::config::sync_time());
             turn.detail = detail;
             turn.reply = reply;
-            if let Err(error) = self.bot_store.save() {
-                self.bot_unsaved = true;
-                self.bot_problem = Some(format!("无法保存主对话：{error:#}"));
-            }
+            self.save_bot_progress(cx);
         }
         cx.notify();
     }

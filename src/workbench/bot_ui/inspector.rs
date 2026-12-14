@@ -314,19 +314,20 @@ fn detail_viewport(
 }
 
 fn detail_content(
+    cache: &markdown::BotMarkdownCache,
     state: &Rc<InspectorState>,
-    id: &str,
-    text: &str,
+    turn: &MainTurn,
     max_height: Pixels,
     p: Palette,
     owner: WeakEntity<Workbench>,
     origin: Option<crate::workbench::bot_links::LinkOrigin>,
 ) -> Div {
-    let kind = match state.tab.get() {
-        DetailTab::Message => "prompt",
-        DetailTab::Reply => "reply",
+    let id = &turn.id;
+    let (kind, text) = match state.tab.get() {
+        DetailTab::Message => ("prompt", turn.prompt.as_str()),
+        DetailTab::Reply => ("reply", turn.reply.as_str()),
         DetailTab::Calls | DetailTab::Diagnostics => {
-            return detail_text(state, text, max_height, p);
+            return detail_text(state, &turn.detail, max_height, p);
         }
     };
     let source = SharedString::from(text);
@@ -341,7 +342,8 @@ fn detail_content(
             if source.is_empty() {
                 muted("暂无内容。", p).into_any_element()
             } else {
-                markdown::render_bot_linked("bot-inspector-markdown", text, owner, origin)
+                cache
+                    .render(format!("inspector-{id}-{kind}"), text, owner, origin)
                     .into_any_element()
             },
         ))

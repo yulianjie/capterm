@@ -179,6 +179,7 @@
     openProjects: new Set(P.get('projects') === 'expanded' ? projects.map((p) => p.id) : [defaultProject]),
     archivedProjects: new Set(P.has('archive') ? [defaultProject] : []),
     newProject: defaultProject,
+    newMembers: null,
     search: '',
     room: convs.find((c) => c.project === defaultProject && c.archived === P.has('archive'))?.id,
     drafts: new Map(),
@@ -576,7 +577,7 @@
     const head = t.status === 'waiting'
       ? `${st('waiting', false)}<span class="now caution-text">等待你回答</span><button class="linkbtn" data-act="goto-ask">跳到问题 ${ic('arrow-down', 'xs')}</button>`
       : `${st('running', false)}<span class="now" ${preview(w.now)}>${esc(w.now)}</span>`;
-    return `<div class="card work ${t.status}${sel ? ' sel' : ''}${all ? ' all' : ''}">
+    return `<div data-work="${id}" class="card work ${t.status}${sel ? ' sel' : ''}${all ? ' all' : ''}">
       <div class="card-h">${head}<span class="sp"></span><span class="loc" ${preview(fullLoc(b))}>${esc(locOf(b))}</span><span class="tm">${t.elapsed}</span></div>
       ${wlines(all ? w.all : w.lines, all)}
       <div class="card-f">
@@ -1183,21 +1184,23 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
 
   function newDialog() {
     const p = project(S.newProject);
-    const rows = Object.values(bots).filter((b) => !b.coordinator).map((b) => `
-      <div class="mpick-row" role="checkbox" aria-label="${esc(b.name)}" data-bot="${b.id}" aria-checked="true" tabindex="0">
-        <span class="check" aria-checked="true"></span>${av(b.id, 28, { pres: true })}<div class="mb">
-        <div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.hidden ? '已隐藏 · ' + b.stateText : b.stateText)}</span></div>
+    const visible = Object.values(bots).filter((b) => !b.coordinator && !b.hidden);
+    const selected = visible.filter((b) => S.newMembers === null || S.newMembers.includes(b.id));
+    const rows = visible.map((b) => `
+      <div class="mpick-row" role="checkbox" aria-label="${esc(b.name)}" data-bot="${b.id}" aria-checked="${selected.includes(b)}" tabindex="0">
+        <span class="check" aria-checked="${selected.includes(b)}"></span>${av(b.id, 28, { pres: true })}<div class="mb">
+        <div class="l1">${esc(b.name)}<span class="state${b.state === 'waiting' ? ' caution-text' : ''}">${esc(b.stateText)}</span></div>
         <div class="l2">${esc(b.role)}</div></div><span class="where">${esc(b.where)}</span>
       </div>`).join('');
     return `<div class="dialog ng" role="dialog" aria-modal="true" aria-labelledby="ng-title">
-      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="ng-title">新建协作会话</div><div class="dlg-desc">主助手只在会话成员之间派工；发送时 @ 其他助手会自动邀请。</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="ng-title">新建协作会话</div><div class="dlg-desc">${S.newMembers === null ? '主助手只在会话成员之间派工。发送时 @ 其他助手会自动邀请。' : '已复制原会话的可见成员，可继续调整。新会话不带入消息和任务。'}</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
       <div class="dlg-body">
         ${projectContext(p)}
         <div><label class="fl" for="room-title">标题<small>可留空，使用「新会话」</small></label><label class="field lg"><input id="room-title" placeholder="例如：准备下一版发布"></label></div>
         <div><div class="fl">主助手<small>负责拆解、分派和汇总</small></div>
           <div class="${p.directory ? '' : 'row2'}">${p.directory ? '' : '<select class="field lg" id="room-environment" aria-label="主助手运行位置"><option>本机</option><option>WSL · Ubuntu</option></select>'}<select class="field lg" id="room-cli" aria-label="主助手 CLI"><option>自动选择 CLI</option><option>Codex CLI</option><option>Claude Code</option></select></div></div>
         ${conversationFields({}, p)}
-        <div><div class="fl">成员<small>默认勾选全部助手，可取消勾选</small></div>
+        <div><div class="fl">成员<small>已选 <span id="room-member-count">${selected.length}</span> 位 · 仅显示未隐藏的助手</small></div>
           <div class="mpick"><label class="field">${ic('search', 'sm')}<input id="room-member-filter" placeholder="搜索助手、角色或主机"></label><div class="mpick-list">${rows}</div></div></div>
       </div>
       <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="room-create">创建会话</button></div>
@@ -1427,6 +1430,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function closeMenu() { if (S.menu) { S.menu.remove(); S.menu = null; } }
   const canArchive = (conversation) => conversation !== emptyRoom && !['running', 'waiting'].includes(conversation.status);
   const archiveAction = (conversation) => `<button data-act="archive-room" data-conv="${conversation.id}" ${canArchive(conversation) && SCENE !== 'dm' ? '' : 'disabled title="完成当前任务后可归档"'}>${ic('archive', 'sm')}归档</button>`;
+  const copyRoomAction = (conversation) => `<button data-act="new" data-conv="${SCENE === 'dm' ? 'dm' : conversation.id}">${ic('copy', 'sm')}复制会话配置…</button>`;
   function atMenu(anchor) {
     const mem = room().members.map((id) => bots[id]);
     const others = Object.values(bots).filter((b) => !b.coordinator && !b.hidden && !room().members.includes(b.id));
@@ -1594,9 +1598,19 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     },
     'retry-task': (a) => toast(`重新运行任务 #${a.dataset.task}`),
     'open-task': (a) => {
-      S.sel = { kind: 'task', id: +a.dataset.task };
+      const id = +a.dataset.task;
+      S.sel = { kind: 'task', id };
       S.dtab = 'activity';
       S.pzoom = false;
+      if (a.classList.contains('trow') && T(id).status === 'running') {
+        S.turns[T(id).turn] = true;
+        S.gfull = false;
+        if (panelMode() === 'docked') S.tab = 'detail';
+        S.panelOverlay = false;
+        renderAll();
+        flash($(`#thread [data-work="${id}"]`));
+        return;
+      }
       openPanel('detail');
     },
     'detail-back': () => { S.tab = 'tasks'; renderAll(); },
@@ -1623,7 +1637,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button><button>${ic('sparkles', 'sm')}模型：默认<span class="sub">指定…</span></button><button>${ic('paperclip', 'sm')}附件</button>`),
     'at-menu-from-plus': () => atMenu($('[data-act="plus-menu"]')),
     'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button data-act="assistant-new">${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
-    'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button><button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div>${archiveAction(room())}<button class="danger-text">${ic('trash', 'sm')}删除</button>`),
+    'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button>${copyRoomAction(room())}<button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div>${archiveAction(room())}<button class="danger-text">${ic('trash', 'sm')}删除</button>`),
     'project-toggle': (a) => {
       const id = a.dataset.project;
       if (!S.openProjects.delete(id)) S.openProjects.add(id);
@@ -1658,7 +1672,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     send: () => send(),
     new: (a) => {
       closeMenu();
-      S.newProject = a?.dataset.project || S.project;
+      const source = convs.find((c) => c.id === a?.dataset.conv);
+      S.newProject = source?.project || a?.dataset.project || S.project;
+      S.newMembers = a?.dataset.conv === 'dm' ? ['opsdev'] : source?.members || null;
       S.dlg = 'new';
       renderLayer();
       $('#room-title')?.focus();
@@ -1776,9 +1792,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const conversation = convs.find((c) => c.id === row.dataset.conv);
     if (!conversation) return;
     e.preventDefault();
-    openMenu(row, conversation.archived
+    openMenu(row, copyRoomAction(conversation) + (conversation.archived
       ? `<button data-act="restore" data-conv="${conversation.id}">${ic('archive-restore', 'sm')}恢复会话</button>`
-      : archiveAction(conversation));
+      : archiveAction(conversation)));
   });
   document.addEventListener('input', (e) => {
     const answerField = e.target.closest('.ask-reply input');
@@ -1817,6 +1833,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const on = r.getAttribute('aria-checked') !== 'true';
     r.setAttribute('aria-checked', on);
     $('.check', r).setAttribute('aria-checked', on);
+    $('#room-member-count').textContent = $$('.mpick-row[aria-checked="true"]').length;
   });
 
   /* ============ 键盘 ============ */

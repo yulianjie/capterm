@@ -365,6 +365,8 @@ struct Workbench {
     bot_store_lock: Option<std::fs::File>,
     bot_unsaved: bool,
     bot_checkpoint: Option<Task<()>>,
+    bot_saving: Option<Task<()>>,
+    bot_save_again: bool,
     bot_refresh: Option<Task<()>>,
     bot_ui: bot_ui::BotWorkspaceUi,
     bot_problem: Option<String>,
@@ -481,6 +483,8 @@ impl Workbench {
             bot_store_lock: None,
             bot_unsaved: false,
             bot_checkpoint: None,
+            bot_saving: None,
+            bot_save_again: false,
             bot_refresh: None,
             bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
             bot_problem: None,
@@ -546,7 +550,11 @@ impl Workbench {
         this.start_linked_config_sync(window, cx);
         this._subscriptions.push(cx.on_release(|view, _| {
             if view.bot_store_lock.is_some()
-                && (view.bot_unsaved || !view.bot_runs.is_empty() || !view.main_turns.is_empty())
+                && (view.bot_unsaved
+                    || view.bot_saving.is_some()
+                    || view.bot_checkpoint.is_some()
+                    || !view.bot_runs.is_empty()
+                    || !view.main_turns.is_empty())
                 && let Err(error) = view.bot_store.save()
             {
                 eprintln!("无法保存进行中的 Bot 任务：{error:#}");

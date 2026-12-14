@@ -64,30 +64,50 @@ impl Workbench {
         cx.notify();
     }
 
+    fn can_refresh_bot_store(&self) -> bool {
+        self.bot_store_lock.is_some()
+            && !self.bot_unsaved
+            && self.bot_saving.is_none()
+            && self.bot_checkpoint.is_none()
+            && self.main_turns.is_empty()
+            && self.bot_runs.is_empty()
+            && self.bot_handoffs.is_empty()
+            && !self.generating_bot_profile()
+    }
+
     fn start_bot_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let runtime = self.runtime.handle().clone();
         self.bot_refresh = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(snapshot) = view.update(cx, |view, _| {
+                    view.can_refresh_bot_store().then(|| view.bot_store.clone())
+                }) else {
+                    break;
+                };
+                let Some(snapshot) = snapshot else { continue };
+                let result = runtime
+                    .spawn_blocking(move || snapshot.refresh_snapshot())
+                    .await
+                    .context("后台读取任务已中断")
+                    .and_then(|r| r);
+                let result = match result {
+                    Ok(None) => continue,
+                    Ok(Some(refresh)) => Ok(refresh),
+                    Err(error) => Err(error),
+                };
                 if view
                     .update_in(cx, |view, window, cx| {
-                        if view.bot_store_lock.is_none() {
+                        if !view.can_refresh_bot_store() {
                             return;
                         }
-                        // Do not replace unsaved output or in-memory parser state.
-                        if view.bot_unsaved
-                            || !view.main_turns.is_empty()
-                            || !view.bot_runs.is_empty()
-                            || !view.bot_handoffs.is_empty()
-                            || view.generating_bot_profile()
-                        {
-                            return;
-                        }
-                        match view.bot_store.refresh_if_changed() {
-                            Ok(true) => {
-                                view.sync_bot_notices(window, cx);
-                                cx.notify();
+                        match result {
+                            Ok(refresh) => {
+                                if view.bot_store.accept_refresh(refresh) {
+                                    view.sync_bot_notices(window, cx);
+                                    cx.notify();
+                                }
                             }
-                            Ok(false) => {}
                             Err(error) => {
                                 view.bot_problem = Some(format!("无法刷新 Bot 工作台：{error:#}"));
                                 cx.notify();
@@ -140,6 +160,7 @@ impl Workbench {
     pub(super) fn release_idle_bot_store(&mut self) {
         if self.bot_mode
             || self.bot_store_lock.is_none()
+            || self.bot_saving.is_some()
             || !self.main_turns.is_empty()
             || !self.bot_runs.is_empty()
             || !self.bot_handoffs.is_empty()
@@ -147,7 +168,7 @@ impl Workbench {
         {
             return;
         }
-        if self.bot_unsaved {
+        if self.bot_unsaved || self.bot_checkpoint.is_some() {
             if let Err(error) = self.bot_store.save() {
                 self.bot_problem = Some(format!("无法保存 Bot 工作台：{error:#}"));
                 return;
@@ -308,6 +329,8 @@ impl Workbench {
         let result = next.transaction(change)?;
         self.bot_store = next;
         self.bot_unsaved = false;
+        self.bot_checkpoint.take();
+        self.bot_save_again = false;
         self.bot_problem = None;
         cx.notify();
         Ok(result)
@@ -1068,11 +1091,7 @@ impl Workbench {
                         cx.background_executor().timer(Duration::from_secs(5)).await;
                         let _ = view.update(cx, |view, cx| {
                             view.bot_checkpoint.take();
-                            if let Err(error) = view.bot_store.save() {
-                                view.bot_unsaved = true;
-                                view.bot_problem = Some(format!("无法保存进行中的任务：{error:#}"));
-                                cx.notify();
-                            }
+                            view.save_bot_progress(cx);
                         });
                     }));
                 }
@@ -1093,12 +1112,12 @@ impl Workbench {
                     worker_run_outcome(result, task.parser.failure(), stop_requested);
                 self.bot_store
                     .finish_run(&task.key.room, &id, status, detail);
-                self.bot_checkpoint.take();
-                if let Err(error) = self.bot_store.save() {
-                    self.bot_unsaved = true;
-                    self.bot_problem = Some(format!("无法保存任务结果：{error:#}"));
-                }
+                let was_live = self.main_turns.contains_key(&task.key);
                 self.worker_finished(&task.key, &id, window, cx);
+                // finish_main_turn already saved the last task together with its turn.
+                if !was_live || self.main_turns.contains_key(&task.key) {
+                    self.save_bot_progress(cx);
+                }
                 self.open_scheduled_bot_takeover(&id, status, window, cx);
             }
         }
@@ -1108,6 +1127,52 @@ impl Workbench {
         if self.bot_mode {
             cx.notify();
         }
+    }
+
+    /// Only one snapshot writes at a time. Coalesce intervening changes into
+    /// one fresh snapshot instead of queueing copies of the entire history.
+    pub(super) fn save_bot_progress(&mut self, cx: &mut Context<Self>) {
+        self.bot_checkpoint.take();
+        if self.bot_saving.is_some() {
+            self.bot_save_again = true;
+            return;
+        }
+        self.bot_unsaved = true;
+        let job = match self.bot_store.start_checkpoint(self.runtime.handle()) {
+            Ok(job) => job,
+            Err(error) => {
+                self.bot_problem = Some(format!("无法保存任务进度：{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.bot_saving = Some(cx.spawn(async move |view, cx| {
+            let result = job.await.context("后台保存任务已中断").and_then(|r| r);
+            let _ = view.update(cx, |view, cx| {
+                view.bot_saving.take();
+                // A definition-only edit can consume the checkpoint's base
+                // without saving task progress. A full commit clears the flag.
+                if view.bot_store.finish_checkpoint() || view.bot_unsaved {
+                    view.bot_unsaved = result.is_err();
+                    if let Err(error) = result {
+                        view.bot_problem = Some(format!("无法保存任务进度：{error:#}"));
+                        cx.notify();
+                    } else if view
+                        .bot_problem
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("无法保存任务进度："))
+                    {
+                        view.bot_problem = None;
+                        cx.notify();
+                    }
+                }
+                if std::mem::take(&mut view.bot_save_again) {
+                    view.save_bot_progress(cx);
+                } else if !view.bot_unsaved {
+                    view.release_idle_bot_store();
+                }
+            });
+        }));
     }
 }
 

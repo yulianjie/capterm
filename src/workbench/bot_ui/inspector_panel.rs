@@ -552,11 +552,6 @@ impl Workbench {
         if let (Some(room), Some(turn_id)) = (room, selected.turn.as_ref()) {
             if let Some(turn) = room.turns.iter().find(|turn| &turn.id == turn_id) {
                 let state = &self.bot_ui.panel.detail;
-                let text = match state.tab.get() {
-                    DetailTab::Reply => turn.reply.as_str(),
-                    DetailTab::Calls => turn.detail.as_str(),
-                    _ => turn.prompt.as_str(),
-                };
                 return col()
                     .flex_1()
                     .min_h_0()
@@ -576,9 +571,9 @@ impl Workbench {
                         p,
                     ))
                     .child(detail_content(
+                        &self.bot_ui.markdown,
                         state,
-                        &turn.id,
-                        text,
+                        turn,
                         (viewport.height - px(170.)).max(px(100.)),
                         p,
                         cx.weak_entity(),

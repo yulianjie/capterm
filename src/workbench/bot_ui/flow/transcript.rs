@@ -1,4 +1,5 @@
 use super::cards::flow_activity_lines;
+use super::viewport::{Rows, Viewport};
 use super::*;
 use crate::bot::conversation::TurnEventKind;
 use crate::workbench::bot_chat::TurnKey;
@@ -7,12 +8,46 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 enum TurnEntry<'a> {
     Work(&'a BoardTask, Option<&'a BotRun>),
     Question(&'a BoardTask, Option<&'a BotRun>),
-    PreviousAnswer(&'a BoardTask, &'a crate::bot::board::TaskQuestion),
+    PreviousAnswer(&'a BoardTask, usize, &'a crate::bot::board::TaskQuestion),
     Handoff(&'a BoardTask),
-    System(&'a crate::bot::conversation::TurnEvent),
+    System(usize, &'a crate::bot::conversation::TurnEvent),
     Run(&'a BotRun),
     ReplyPreview(&'a str),
     Reply,
+}
+
+impl TurnEntry<'_> {
+    fn row_key(&self, turn: &MainTurn) -> String {
+        match self {
+            Self::Work(task, _) => format!("work-{}", task.id),
+            Self::Question(task, _) => format!("question-{}", task.id),
+            Self::PreviousAnswer(task, index, _) => format!("answer-{}-{index}", task.id),
+            Self::Handoff(task) => format!("handoff-{}", task.id),
+            Self::System(index, _) => format!("system-{}-{index}", turn.id),
+            Self::Run(run) => format!("run-{}", run.id),
+            Self::ReplyPreview(_) | Self::Reply => format!("reply-{}", turn.id),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TaskPostKind<'a> {
+    Work,
+    Question,
+    Handoff { child_id: &'a str },
+}
+
+impl TaskPostKind<'_> {
+    fn identity(self, author_task_id: &str) -> (&'static str, String) {
+        // Sibling handoffs share an author and reply target, but each child
+        // needs its own GPUI subtree, including its hover actions.
+        let (kind, id) = match self {
+            Self::Work => ("work", author_task_id),
+            Self::Question => ("question", author_task_id),
+            Self::Handoff { child_id } => ("handoff", child_id),
+        };
+        (kind, format!("post-{kind}-{id}"))
+    }
 }
 
 fn prior_task_runs<'a>(
@@ -30,8 +65,28 @@ fn prior_task_runs<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{prior_task_runs, visible_run_activity, visible_run_reply};
+    use super::{TaskPostKind, prior_task_runs, visible_run_activity, visible_run_reply};
     use crate::bot::{BotRun, BotRunStatus};
+
+    #[test]
+    fn sibling_handoffs_have_distinct_post_and_hover_action_ids() {
+        let posts = [
+            TaskPostKind::Work,
+            TaskPostKind::Question,
+            TaskPostKind::Handoff { child_id: "a" },
+            TaskPostKind::Handoff { child_id: "b" },
+        ];
+        let ids = posts.map(|post| post.identity("parent").1);
+        assert_eq!(
+            ids,
+            [
+                "post-work-parent",
+                "post-question-parent",
+                "post-handoff-a",
+                "post-handoff-b"
+            ]
+        );
+    }
 
     #[test]
     fn streaming_off_hides_partial_replies_but_keeps_tool_activity() -> anyhow::Result<()> {
@@ -92,7 +147,6 @@ impl Workbench {
         &self,
         thread: Option<&BotConversation>,
         width: f32,
-        mono: &SharedString,
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
@@ -117,6 +171,29 @@ impl Workbench {
             let legacy_end = end.min(legacy_count);
             let turn_start = start.saturating_sub(legacy_count);
             let turns = &thread.turns[turn_start..end.saturating_sub(legacy_count)];
+            let viewport = self.transcript_viewport(width);
+            let mut legacy_rows = Rows::default();
+            for run in legacy.skip(legacy_start).take(legacy_end - legacy_start) {
+                legacy_rows.push(&viewport, format!("legacy-{}", run.id), false, |item| {
+                    let target = self.saved_assistant_avatar(&run.bot_id, &run.bot_name, 16., p);
+                    item.gap(px(14.))
+                        .child(
+                            self.bot_user_message(
+                                format!("legacy-{}-prompt", run.id),
+                                &run.prompt,
+                                run.started_at,
+                                row()
+                                    .gap(px(4.))
+                                    .child(target)
+                                    .child(muted(format!("@{}", run.bot_name), p)),
+                                avatar_size,
+                                p,
+                                cx,
+                            ),
+                        )
+                        .child(self.bot_transcript_run(thread, run, avatar_size, p, cx))
+                });
+            }
             return col()
                 .relative()
                 .flex_1()
@@ -152,44 +229,10 @@ impl Workbench {
                                 .pt(px(14.))
                                 .pb(px(20.))
                                 .children(history)
-                                .children(
-                                    legacy
-                                        .skip(legacy_start)
-                                        .take(legacy_end - legacy_start)
-                                        .map(|run| {
-                                            let target = self.saved_assistant_avatar(
-                                                &run.bot_id,
-                                                &run.bot_name,
-                                                16.,
-                                                p,
-                                            );
-                                            col()
-                                                .gap(px(14.))
-                                                .flex_shrink_0()
-                                                .child(self.bot_user_message(
-                                                    format!("legacy-{}-prompt", run.id),
-                                                    &run.prompt,
-                                                    run.started_at,
-                                                    row().gap(px(4.)).child(target).child(muted(
-                                                        format!("@{}", run.bot_name),
-                                                        p,
-                                                    )),
-                                                    avatar_size,
-                                                    p,
-                                                    cx,
-                                                ))
-                                                .child(self.bot_transcript_run(
-                                                    thread,
-                                                    run,
-                                                    avatar_size,
-                                                    p,
-                                                    cx,
-                                                ))
-                                        }),
-                                )
+                                .children(legacy_rows.finish(&viewport))
                                 .children(turns.iter().enumerate().map(|(index, turn)| {
                                     let number = turn_start + index + 1;
-                                    self.bot_turn(thread, turn, number, width, mono, p, cx)
+                                    self.bot_turn(thread, turn, number, width, &viewport, p, cx)
                                 })),
                         ),
                 )
@@ -422,7 +465,7 @@ impl Workbench {
         turn: &MainTurn,
         number: usize,
         width: f32,
-        _mono: &SharedString,
+        viewport: &Viewport,
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -606,37 +649,37 @@ impl Workbench {
         } else {
             true
         };
-        entry = entry
-            .when(show_date, |entry| {
-                if direct {
-                    let now = chrono::Local::now().format("%Y-%m-%d").to_string();
-                    let day = if flow_time(turn.started_at, "%Y-%m-%d").as_deref()
-                        == Some(now.as_str())
-                    {
-                        "今天".to_owned()
-                    } else {
-                        flow_time(turn.started_at, "%m-%d").unwrap_or_default()
-                    };
-                    entry.child(flow_divider(muted(day, p), p))
+        entry = entry.when(show_date, |entry| {
+            if direct {
+                let now = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let day = if flow_time(turn.started_at, "%Y-%m-%d").as_deref() == Some(now.as_str())
+                {
+                    "今天".to_owned()
                 } else {
-                    entry.child(flow_divider(
-                        Button::new(format!("{id}-round"))
-                            .ghost()
-                            .h(px(22.))
-                            .px(px(5.))
-                            .text_color(p.muted)
-                            .text_size(ui_text(11.5))
-                            .icon(flow_chevron(true, p))
-                            .label(format!(
-                                "第 {number} 轮 · {}",
-                                flow_time(turn.started_at, "%H:%M").unwrap_or_default()
-                            ))
-                            .on_click(fold),
-                        p,
-                    ))
-                }
-            })
-            .child(self.bot_user_message(
+                    flow_time(turn.started_at, "%m-%d").unwrap_or_default()
+                };
+                entry.child(flow_divider(muted(day, p), p))
+            } else {
+                entry.child(flow_divider(
+                    Button::new(format!("{id}-round"))
+                        .ghost()
+                        .h(px(22.))
+                        .px(px(5.))
+                        .text_color(p.muted)
+                        .text_size(ui_text(11.5))
+                        .icon(flow_chevron(true, p))
+                        .label(format!(
+                            "第 {number} 轮 · {}",
+                            flow_time(turn.started_at, "%H:%M").unwrap_or_default()
+                        ))
+                        .on_click(fold),
+                    p,
+                ))
+            }
+        });
+        let mut rows = Rows::default();
+        rows.push(viewport, format!("{id}-prompt"), pending, |item| {
+            item.child(self.bot_user_message(
                 format!("{id}-prompt"),
                 &turn.prompt,
                 turn.started_at,
@@ -644,7 +687,8 @@ impl Workbench {
                 avatar_size,
                 p,
                 cx,
-            ));
+            ))
+        });
         if !active && !direct && !tasks.is_empty() {
             let mut details = vec![format!("{} 项任务", tasks.len())];
             if plan {
@@ -658,43 +702,53 @@ impl Workbench {
             }
             let process_anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
             let attached = process_anchor.clone();
-            entry = entry.child(
-                flow_card(p).border_dashed().bg(p.base).ml(px(inset)).child(
-                    row()
-                        .id(format!("{id}-process"))
-                        .anchor_scroll(Some(attached))
-                        .min_h(px(31.))
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            process_anchor.scroll_to(window, cx);
-                            view.set_flow_pref(&process_key, !process, cx);
-                        }))
-                        .child(flow_chevron(process, p))
-                        .child(heading("执行过程").flex_shrink_0())
-                        .when(width >= 640., |head| {
-                            head.child(self.flow_participant_avatars(&tasks, p))
-                        })
-                        .child(muted(details.join(" · "), p).flex_1().min_w_0().truncate())
-                        .when_some(elapsed.as_ref(), |head, elapsed| {
-                            head.child(muted(format!("用时 {elapsed}"), p).flex_shrink_0())
-                        }),
-                ),
-            );
-        }
-        if process && plan {
-            entry = entry.child(
-                row()
-                    .items_start()
-                    .gap(px(10.))
-                    .child(self.coordinator_avatar(avatar_size, p))
-                    .child(
-                        self.bot_flow_plan(room, turn, &tasks, width, p, cx)
-                            .flex_1()
-                            .min_w_0(),
+            rows.push(viewport, format!("{id}-process"), false, |item| {
+                item.child(
+                    flow_card(p).border_dashed().bg(p.base).ml(px(inset)).child(
+                        row()
+                            .id(format!("{id}-process"))
+                            .anchor_scroll(Some(attached))
+                            .min_h(px(31.))
+                            .gap(px(8.))
+                            .px(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p.hover))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                process_anchor.scroll_to(window, cx);
+                                view.set_flow_pref(&process_key, !process, cx);
+                            }))
+                            .child(flow_chevron(process, p))
+                            .child(heading("执行过程").flex_shrink_0())
+                            .when(width >= 640., |head| {
+                                head.child(self.flow_participant_avatars(&tasks, p))
+                            })
+                            .child(muted(details.join(" · "), p).flex_1().min_w_0().truncate())
+                            .when_some(elapsed.as_ref(), |head, elapsed| {
+                                head.child(muted(format!("用时 {elapsed}"), p).flex_shrink_0())
+                            }),
                     ),
+                )
+            });
+        }
+        let target = self.bot_ui.flow.pending_scroll.as_deref();
+        if process && plan {
+            rows.push(
+                viewport,
+                format!("plan-{}", turn.id),
+                target.is_some(),
+                |row_container| {
+                    row_container.child(
+                        row()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(self.coordinator_avatar(avatar_size, p))
+                            .child(
+                                self.bot_flow_plan(room, turn, &tasks, width, p, cx)
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
+                    )
+                },
             );
         }
         let mut events = Vec::new();
@@ -714,13 +768,13 @@ impl Workbench {
                 if task.handoff.is_some() {
                     events.push((task.created_at, TurnEntry::Handoff(task)));
                 }
-                for answer in &task.answered_questions {
+                for (index, answer) in task.answered_questions.iter().enumerate() {
                     events.push((
                         answer
                             .answered_at
                             .or(answer.opened_at)
                             .unwrap_or(task.created_at),
-                        TurnEntry::PreviousAnswer(task, answer),
+                        TurnEntry::PreviousAnswer(task, index, answer),
                     ));
                 }
                 if let Some(question) = &task.question {
@@ -743,12 +797,15 @@ impl Workbench {
                 events.push((run.started_at, TurnEntry::Run(run)));
             }
         }
-        for event in turn
+        // Scope controls by the source record, not the task or its position
+        // after merging and sorting the live timeline.
+        for (index, event) in turn
             .events
             .iter()
-            .filter(|event| event.kind != TurnEventKind::Plan)
+            .enumerate()
+            .filter(|(_, event)| event.kind != TurnEventKind::Plan)
         {
-            events.push((event.at, TurnEntry::System(event)));
+            events.push((event.at, TurnEntry::System(index, event)));
         }
         if !turn.reply.trim().is_empty() {
             let at = if active {
@@ -766,8 +823,8 @@ impl Workbench {
                 match event {
                     TurnEntry::Handoff(_) => 0,
                     TurnEntry::Work(_, _) | TurnEntry::Run(_) => 1,
-                    TurnEntry::Question(_, _) | TurnEntry::PreviousAnswer(_, _) => 2,
-                    TurnEntry::System(_) => 3,
+                    TurnEntry::Question(_, _) | TurnEntry::PreviousAnswer(..) => 2,
+                    TurnEntry::System(..) => 3,
                     TurnEntry::Reply | TurnEntry::ReplyPreview(_) => 4,
                 },
             )
@@ -778,7 +835,20 @@ impl Workbench {
             .find(|task| task.handoff.is_some())
             .map(|task| task.id.as_str());
         let mut previous: Option<(&str, u64)> = None;
-        for (entry_index, (at, event)) in events.into_iter().enumerate() {
+        for (at, event) in events {
+            if let TurnEntry::Work(task, run) = &event
+                && task.status == TaskStatus::WaitingUser
+                && task.question.as_ref().is_some_and(|q| q.answer.is_none())
+                && run.is_none_or(|run| {
+                    let streaming = self.settings.bot_stream_replies;
+                    visible_run_reply(run, streaming).is_empty()
+                        && visible_run_activity(run, streaming).next().is_none()
+                })
+            {
+                // The question is the only post for a paused task with no output.
+                previous = None;
+                continue;
+            }
             let author = match event {
                 TurnEntry::Work(task, _) | TurnEntry::Question(task, _) => {
                     Some(task.bot_id.as_str())
@@ -789,7 +859,7 @@ impl Workbench {
                 },
                 TurnEntry::Run(run) => Some(run.bot_id.as_str()),
                 TurnEntry::Reply | TurnEntry::ReplyPreview(_) => Some("coordinator"),
-                TurnEntry::System(_) | TurnEntry::PreviousAnswer(_, _) => None,
+                TurnEntry::System(..) | TurnEntry::PreviousAnswer(..) => None,
             };
             let continuation = author
                 .zip(previous)
@@ -797,46 +867,38 @@ impl Workbench {
                     author == previous && at.saturating_sub(time) <= 120
                 });
             previous = author.map(|author| (author, at));
-            entry = match event {
-                TurnEntry::Work(task, run) => {
-                    // A paused task without any output or activity is represented by its question.
-                    if task.status == TaskStatus::WaitingUser
-                        && run.is_none_or(|run| {
-                            let streaming = self.settings.bot_stream_replies;
-                            visible_run_reply(run, streaming).is_empty()
-                                && visible_run_activity(run, streaming).next().is_none()
-                        })
-                        && task.question.as_ref().is_some_and(|q| q.answer.is_none())
-                    {
-                        previous = None;
-                        entry
-                    } else {
-                        entry.child(
-                            self.bot_task_post(
-                                room,
-                                task,
-                                "work",
-                                at,
-                                continuation,
-                                avatar_size,
-                                p,
-                                cx,
-                                col()
-                                    .gap(px(4.))
-                                    .children(run.map(|run| self.bot_run_content(run, p, cx)))
-                                    .child(self.bot_flow_work_card(room, task, run, width, p, cx)),
-                            ),
-                        )
-                    }
-                }
-                TurnEntry::PreviousAnswer(task, question) => entry.child(
+            let force = match &event {
+                TurnEntry::Work(task, _) => target == Some(task.id.as_str()),
+                TurnEntry::Question(..) => true, // Keep the active answer editor mounted.
+                TurnEntry::Reply => anchor_id,
+                _ => false,
+            };
+            rows.push(viewport, event.row_key(turn), force, |entry| match event {
+                TurnEntry::Work(task, run) => entry.child(
+                    self.bot_task_post(
+                        room,
+                        task,
+                        TaskPostKind::Work,
+                        at,
+                        continuation,
+                        avatar_size,
+                        p,
+                        cx,
+                        col()
+                            .gap(px(4.))
+                            .children(run.map(|run| self.bot_run_content(run, p, cx)))
+                            .child(self.bot_flow_work_card(room, task, run, width, p, cx)),
+                    ),
+                ),
+                TurnEntry::PreviousAnswer(task, index, question) => entry.child(
                     self.bot_flow_question(room, task, question, None, width < 640., p, cx)
+                        .id(format!("previous-answer-{}-{index}", task.id))
                         .ml(px(inset)),
                 ),
                 TurnEntry::Question(task, run) => entry.child(self.bot_task_post(
                     room,
                     task,
-                    "question",
+                    TaskPostKind::Question,
                     at,
                     continuation,
                     avatar_size,
@@ -866,7 +928,7 @@ impl Workbench {
                         entry.child(self.bot_task_post(
                             room,
                             parent,
-                            "handoff",
+                            TaskPostKind::Handoff { child_id: &task.id },
                             at,
                             continuation,
                             avatar_size,
@@ -899,20 +961,20 @@ impl Workbench {
                 TurnEntry::Run(run) => {
                     entry.child(self.bot_transcript_run(room, run, avatar_size, p, cx))
                 }
-                TurnEntry::System(event) if event.kind == TurnEventKind::Steering => {
-                    entry.child(self.bot_user_message(
-                        format!("{id}-steering-{entry_index}"),
+                TurnEntry::System(index, event) if event.kind == TurnEventKind::Steering => entry
+                    .child(self.bot_user_message(
+                        format!("{id}-steering-{index}"),
                         &event.message,
                         event.at,
                         muted("插话 · 主助手", p),
                         avatar_size,
                         p,
                         cx,
-                    ))
-                }
-                TurnEntry::System(event) => {
-                    entry.child(self.bot_turn_system_event(room, event, inset, p, cx))
-                }
+                    )),
+                TurnEntry::System(index, event) => entry.child(
+                    self.bot_turn_system_event(room, event, inset, p, cx)
+                        .id(("system-event", index)),
+                ),
                 TurnEntry::ReplyPreview(text) => entry.child(
                     row()
                         .items_start()
@@ -929,7 +991,7 @@ impl Workbench {
                                     turn.started_at,
                                     p,
                                 ))
-                                .child(markdown::render_bot_linked(
+                                .child(self.bot_ui.markdown.render(
                                     format!("synth-{}-block-0", turn.id),
                                     text,
                                     cx.weak_entity(),
@@ -950,8 +1012,9 @@ impl Workbench {
                     p,
                     cx,
                 )),
-            };
+            });
         }
+        entry = entry.children(rows.finish(viewport));
         let show_detail = !turn.detail.is_empty()
             && turn.status != BotRunStatus::Succeeded
             && (turn.status.is_running()
@@ -1137,7 +1200,7 @@ impl Workbench {
         &self,
         room: &BotConversation,
         task: &BoardTask,
-        kind: &'static str,
+        post: TaskPostKind<'_>,
         at: u64,
         continuation: bool,
         avatar_size: f32,
@@ -1145,15 +1208,18 @@ impl Workbench {
         cx: &Context<Self>,
         body: Div,
     ) -> impl IntoElement {
-        let id = format!("post-{kind}-{}", task.id);
-        let focusable =
-            kind == "question" || task.question.as_ref().is_none_or(|q| q.answer.is_some());
-        let pending = focusable
-            && kind != "handoff"
-            && self.bot_ui.flow.pending_scroll.as_deref() == Some(task.id.as_str());
-        let highlighted = focusable
-            && kind != "handoff"
-            && self.bot_ui.flow.highlight.as_deref() == Some(task.id.as_str());
+        let (kind, id) = post.identity(&task.id);
+        // A resumed task can have both an answered question and a current work post.
+        // Only one of them should request a scroll.
+        let focusable = if task.question.as_ref().is_some_and(|q| q.answer.is_none()) {
+            matches!(post, TaskPostKind::Question)
+        } else {
+            matches!(post, TaskPostKind::Work)
+        };
+        let pending =
+            focusable && self.bot_ui.flow.pending_scroll.as_deref() == Some(task.id.as_str());
+        let highlighted =
+            focusable && self.bot_ui.flow.highlight.as_deref() == Some(task.id.as_str());
         let anchor = ScrollAnchor::for_handle(self.bot_ui.scroll.clone());
         row()
             .id(id.clone())
@@ -1843,13 +1909,15 @@ impl Workbench {
             _ => format!("run-{}-reply-{index}", run.id),
         };
         if run.status.is_running() {
-            markdown::render_bot_linked(
-                format!("{id}-block-0"),
-                text,
-                cx.weak_entity(),
-                self.bot_run_link_origin(run),
-            )
-            .into_any_element()
+            self.bot_ui
+                .markdown
+                .render(
+                    format!("{id}-block-0"),
+                    text,
+                    cx.weak_entity(),
+                    self.bot_run_link_origin(run),
+                )
+                .into_any_element()
         } else {
             self.bot_markdown(id, text, p, cx, self.bot_run_link_origin(run))
         }
@@ -1898,7 +1966,7 @@ impl Workbench {
         };
         let mut content = col().min_w_0().gap(px(3.));
         if long && !expanded {
-            content = content.child(markdown::render_bot_linked(
+            content = content.child(self.bot_ui.markdown.render(
                 id.clone(),
                 display,
                 cx.weak_entity(),
@@ -1913,7 +1981,7 @@ impl Workbench {
                     content = content.child(
                         col()
                             .min_w_0()
-                            .child(markdown::render_bot_linked(
+                            .child(self.bot_ui.markdown.render(
                                 block_id.clone(),
                                 if open { segment } else { &preview },
                                 cx.weak_entity(),
@@ -1922,7 +1990,7 @@ impl Workbench {
                             .child(self.flow_expand_link(block_id, open, remaining, p, cx)),
                     );
                 } else if !segment.trim().is_empty() {
-                    content = content.child(markdown::render_bot_linked(
+                    content = content.child(self.bot_ui.markdown.render(
                         block_id,
                         segment,
                         cx.weak_entity(),

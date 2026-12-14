@@ -71,7 +71,7 @@ fn legacy_conversations_keep_their_runtime_in_the_default_project() -> Result<()
 }
 
 #[test]
-fn new_conversations_snapshot_all_saved_assistants_including_hidden_ones() -> Result<()> {
+fn new_conversations_snapshot_only_visible_assistants() -> Result<()> {
     let mut store = BotStore::default();
     let project = store.create_project("Project", "host", "/srv/project", Default::default())?;
     store.create_conversation("Existing room")?;
@@ -81,7 +81,10 @@ fn new_conversations_snapshot_all_saved_assistants_including_hidden_ones() -> Re
         let mut bot = definition(BotCli::Codex);
         bot.name = format!("Assistant {index}");
         bot.hidden = index == 17;
-        expected.push(store.save_definition(bot)?);
+        let id = store.save_definition(bot)?;
+        if index != 17 {
+            expected.push(id);
+        }
     }
 
     store.create_conversation("New default room")?;
@@ -95,6 +98,56 @@ fn new_conversations_snapshot_all_saved_assistants_including_hidden_ones() -> Re
     store.save_definition(bot)?;
     assert_eq!(store.conversations[1].members, expected);
     assert_eq!(store.conversations[2].members, expected);
+    Ok(())
+}
+
+#[test]
+fn copying_members_keeps_selection_order_and_creates_an_empty_conversation() -> Result<()> {
+    let mut store = BotStore::default();
+    let project = store.create_project("Project", "host", "/srv/project", Default::default())?;
+    let first = store.save_definition(definition(BotCli::Codex))?;
+    let hidden = store.save_definition(definition(BotCli::Claude))?;
+    let last = store.save_definition(definition(BotCli::Pi))?;
+    store.save_definition(definition(BotCli::OpenCode))?;
+    let source = store.create_conversation_in_project(&project, "Source")?;
+    let room = &mut store.conversations[0];
+    room.members = vec![last.clone(), hidden.clone(), first.clone()];
+    room.archived = true;
+    room.pinned = true;
+    room.instructions = "Source instructions".into();
+    room.turns.push(serde_json::from_value(serde_json::json!({
+        "id":"old", "prompt":"old message", "started_at":0, "status":"succeeded"
+    }))?);
+    store.bots[1].hidden = true;
+    let selected = store.new_conversation_members(Some(&store.conversations[0].members));
+    assert_eq!(selected, [last, first]);
+    let id = store.create_conversation_with_members(&project, "Copy", Some(&selected))?;
+    assert_ne!(source, id);
+    let copy = &store.conversations[1];
+    assert_eq!(copy.members, selected);
+    assert_eq!(copy.project_id, project);
+    assert_eq!(copy.working_dir, "/srv/project");
+    assert!(!copy.archived && !copy.pinned);
+    assert!(copy.instructions.is_empty());
+    assert!(copy.turns.is_empty() && copy.tasks.is_empty() && copy.runs.is_empty());
+    assert_eq!(store.conversations[0].members[1], hidden);
+    assert_eq!(store.conversations[0].turns.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn creating_a_room_rechecks_members_without_falling_back_to_all_visible_bots() -> Result<()> {
+    let mut store = BotStore::default();
+    let hidden = store.save_definition(definition(BotCli::Codex))?;
+    let deleted = store.save_definition(definition(BotCli::Claude))?;
+    store.save_definition(definition(BotCli::Pi))?;
+    let selected = [hidden, deleted.clone()];
+    store.bots[0].hidden = true;
+    store.delete_definition(&deleted)?;
+    assert!(store.new_conversation_members(Some(&[])).is_empty());
+    store.create_conversation_with_members(DEFAULT_PROJECT_ID, "", Some(&selected))?;
+    assert!(store.conversations[0].members.is_empty());
+    assert_eq!(store.new_conversation_members(None).len(), 1);
     Ok(())
 }
 
@@ -619,6 +672,125 @@ fn multiple_windows_merge_and_protect_concurrent_edits() -> Result<()> {
             .title,
         "first edit"
     );
+    Ok(())
+}
+
+#[test]
+fn delayed_background_refresh_cannot_overwrite_a_new_transaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    store.create_conversation("Original")?;
+    store.save()?;
+    let (mut other, _lease2) = BotStore::open_in(dir.path())?;
+    other.create_conversation("Other window")?;
+    other.save()?;
+    let refresh = store.clone().refresh_snapshot()?.unwrap();
+    store.transaction(|next| {
+        next.conversations[0].title = "Newer edit".into();
+        Ok(())
+    })?;
+    assert!(!store.accept_refresh(refresh));
+    assert_eq!(store.conversations[0].title, "Newer edit");
+    assert_eq!(store.conversations.len(), 2);
+    let refresh = other.clone().refresh_snapshot()?.unwrap();
+    assert!(other.accept_refresh(refresh));
+    assert_eq!(other.conversations[0].title, "Newer edit");
+    Ok(())
+}
+
+#[test]
+fn background_checkpoint_keeps_new_output_and_concurrent_window_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    let bot = local_bot(&mut store, "Runner")?;
+    let room = store.create_conversation("Work")?;
+    let (_, run) = start_local_task(&mut store, &room, &bot, "Check")?;
+    store.save()?;
+    let (mut other, _lease2) = BotStore::open_in(dir.path())?;
+    other.transaction(|next| {
+        next.conversations[0].title = "Renamed".into();
+        next.create_conversation("Second window")
+    })?;
+
+    store.run_mut(&room, &run.run_id).unwrap().output = "before".into();
+    // Hold the writer lock to guarantee that the checkpoint cannot have
+    // completed when the next chunk reaches the UI.
+    let lock = store_write_lock(dir.path())?;
+    let job = store.start_checkpoint(runtime.handle())?;
+    assert!(!job.is_finished());
+    assert!(store.start_checkpoint(runtime.handle()).is_err());
+    store
+        .run_mut(&room, &run.run_id)
+        .unwrap()
+        .output
+        .push_str(" after");
+    drop(lock);
+    runtime.block_on(job)??;
+    assert!(store.finish_checkpoint());
+    assert!(!store.finish_checkpoint());
+    assert_eq!(
+        store.run_mut(&room, &run.run_id).unwrap().output,
+        "before after"
+    );
+    let mut disk = BotStore::load_from(&dir.path().join(STATE_FILE), false)?;
+    assert_eq!(disk.run_mut(&room, &run.run_id).unwrap().output, "before");
+    store.save()?;
+    assert_eq!(store.conversations.len(), 2);
+    assert_eq!(store.conversations[0].title, "Renamed");
+    other.refresh_if_changed()?;
+    assert_eq!(
+        other.run_mut(&room, &run.run_id).unwrap().output,
+        "before after"
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_transaction_and_close_flush_wait_for_previous_checkpoint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    store.create_conversation("Original")?;
+    store.save()?;
+    store.conversations[0].title = "First".into();
+    let job = store.start_checkpoint(runtime.handle())?;
+    let mut staged = store.clone();
+    staged.conversations[0].title = "Second".into();
+    staged.save()?;
+    runtime.block_on(job)??;
+    assert!(!staged.finish_checkpoint());
+    staged.conversations[0].title = "Third".into();
+    let job = staged.start_checkpoint(runtime.handle())?;
+    staged.conversations[0].title = "Final".into();
+    staged.save()?;
+    runtime.block_on(job)??;
+    let disk = BotStore::load_from(&dir.path().join(STATE_FILE), false)?;
+    assert_eq!(disk.conversations[0].title, "Final");
+    Ok(())
+}
+
+#[test]
+fn failed_checkpoint_does_not_advance_the_merge_base() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    store.create_conversation("Original")?;
+    store.save()?;
+    let (mut other, _lease2) = BotStore::open_in(dir.path())?;
+    other.conversations[0].title = "Remote".into();
+    other.save()?;
+    store.conversations[0].title = "Local".into();
+    assert!(
+        runtime
+            .block_on(store.start_checkpoint(runtime.handle())?)?
+            .is_err()
+    );
+    assert!(store.finish_checkpoint());
+    assert!(store.save().is_err());
+    assert_eq!(store.conversations[0].title, "Local");
+    let disk = BotStore::load_from(&dir.path().join(STATE_FILE), false)?;
+    assert_eq!(disk.conversations[0].title, "Remote");
     Ok(())
 }
 

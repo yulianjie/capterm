@@ -664,7 +664,10 @@ impl Workbench {
         };
         let elapsed = task_elapsed(room, task);
         let status = task.status;
-        let tooltip = format!("#{} {title}\n{label} · {}\n{detail}", task.seq, status.label());
+        let mut tooltip = format!("#{} {title}\n{label} · {}\n{detail}", task.seq, status.label());
+        if status == TaskStatus::Running {
+            tooltip.push_str("\n点击定位到会话中的任务");
+        }
         row()
             .id(format!("bot-panel-task-{id}"))
             .group("bot-task-row")
@@ -865,9 +868,17 @@ impl Workbench {
                     .child(action_menu),
             )
             .on_click(cx.listener(move |view, event, window, cx| {
-                if !selecting_bot_text(event, window, cx) {
-                    view.open_bot_inspector(&bot_id, Some(&room_id), Some(&id), window, cx);
+                if selecting_bot_text(event, window, cx) {
+                    return;
                 }
+                if status == TaskStatus::Running {
+                    let overlay = view.bot_panel_is_overlay();
+                    view.jump_bot_task(&room_id, &id, window, cx);
+                    if overlay {
+                        return;
+                    }
+                }
+                view.open_bot_inspector(&bot_id, Some(&room_id), Some(&id), window, cx);
             }))
     }
 

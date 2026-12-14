@@ -461,7 +461,7 @@ impl Workbench {
                         div()
                             .px(px(14.))
                             .py(px(4.))
-                            .child(markdown::render_bot_linked("bot-inspector-markdown", output, cx.weak_entity(), run.and_then(|run| self.bot_run_link_origin(run)))),
+                            .child(self.bot_ui.markdown.render(format!("inspector-{}-reply", record.id()), output, cx.weak_entity(), run.and_then(|run| self.bot_run_link_origin(run)))),
                     )
                     .child(
                         row().px(px(10.)).justify_end().child(
