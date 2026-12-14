@@ -15,7 +15,7 @@ use crate::bot::{
     conversation::{MainTurn, TurnEvent, TurnEventKind, parse_message},
     local_agent::{
         CoordinatorBot, CoordinatorDecision, CoordinatorHistory, LocalEngine,
-        NativeCoordinatorMode, PlannedAssignment, UnconfirmedCoordinatorRequest, coordinate,
+        NativeCoordinatorMode, PlannedAssignment, coordinate,
     },
     native_coordinator::NativeCoordinatorStart,
 };
@@ -23,6 +23,7 @@ use crate::bot::{
 #[cfg(test)]
 mod handoff_flow_tests;
 mod revision;
+mod workspace_check;
 
 const MAX_IN_FLIGHT_ASSIGNMENTS: usize = 16;
 
@@ -48,6 +49,11 @@ struct Assignment {
     text: Option<String>,
 }
 
+struct PlanRevision<'a> {
+    stop_task_ids: &'a [String],
+    accept_handoff_proposal_ids: &'a [String],
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct TurnKey {
     pub(super) room: String,
@@ -64,6 +70,11 @@ impl TurnKey {
 }
 
 pub(super) enum ChatEvent {
+    WorkspaceChecked {
+        key: TurnKey,
+        ticket: u64,
+        result: Result<Box<workspace_check::PreparedWorker>>,
+    },
     CoordinatorConnected {
         key: TurnKey,
         attempt: u64,
@@ -76,7 +87,7 @@ pub(super) enum ChatEvent {
     Decision {
         key: TurnKey,
         attempt: u64,
-        result: Result<(LocalEngine, CoordinatorDecision)>,
+        result: Box<Result<(LocalEngine, CoordinatorDecision)>>,
     },
     ConnectionTimeout {
         key: TurnKey,
@@ -115,6 +126,16 @@ impl LiveTurn {
             self.retrying.remove(&ticket)
         }
     }
+
+    fn rebind_pending(&mut self, bound: BoundTask) {
+        self.connecting.retain(|_, entry| entry.task.id != bound.id);
+        self.retrying.retain(|_, entry| entry.id != bound.id);
+        if let Some(queued) = self.pending.iter_mut().find(|entry| entry.id == bound.id) {
+            *queued = bound;
+        } else {
+            self.pending.push_back(bound);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -125,7 +146,14 @@ struct BoundTask {
 
 struct WaitingAssignment {
     task: BoundTask,
-    profile: String,
+    // Directory waits consume no CLI slot. All waits share the same revocable ticket.
+    wait: AssignmentWait,
+}
+
+enum AssignmentWait {
+    Connection(String),
+    Checking,
+    Writer(String),
 }
 
 enum Phase {
@@ -137,7 +165,15 @@ enum Phase {
         bindings: HashMap<String, String>,
         reply: String,
         failure_review: bool,
+        revision_stamp: (usize, usize),
     },
+}
+
+fn revision_stamp(turn: &MainTurn) -> (usize, usize) {
+    (
+        turn.request_version(),
+        turn.pending_handoff_conflicts().count(),
+    )
 }
 
 impl Workbench {
@@ -206,6 +242,9 @@ impl Workbench {
             finished_at: None,
             started_at: crate::config::sync_time(),
         };
+        if addressed.assistants.is_empty() {
+            turn.begin_coordinator_decision();
+        }
         let key = TurnKey::new(room, &turn.id);
         let owned_here = self.has_live_bot_round(room);
         let native = self.change_bot_store(
@@ -264,7 +303,7 @@ impl Workbench {
                     .find(|r| r.id == room)
                     .is_some_and(|r| r.members.contains(&bot.id))
             })
-            .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
+            .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
             .collect();
         self.main_turns.insert(
             key.clone(),
@@ -308,6 +347,35 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let room = key.room.as_str();
+        if self.main_turns.get(key).is_none_or(|live| live.stopping) {
+            return;
+        }
+        let saved = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|thread| thread.id == key.room)
+            .and_then(|thread| thread.turns.iter().find(|turn| turn.id == key.turn))
+            .and_then(|turn| turn.coordinator_checkpoint())
+            .is_some_and(|event| event.kind == TurnEventKind::CoordinatorPending);
+        if !saved
+            && let Err(error) = self.change_bot_store(
+                |store| {
+                    store
+                        .conversations
+                        .iter_mut()
+                        .find(|thread| thread.id == key.room)
+                        .and_then(|thread| thread.turn_mut(&key.turn))
+                        .context("对话轮次已不存在。")?
+                        .begin_coordinator_decision();
+                    Ok(())
+                },
+                cx,
+            )
+        {
+            self.hold_coordinator_error(key, error.context("无法保存主助手决策进度"), cx);
+            return;
+        }
         let Some(live) = self.main_turns.get(key) else {
             return;
         };
@@ -330,16 +398,17 @@ impl Workbench {
                     let profile = self.bot_profile(&b.profile_id)?;
                     format!("{} ({})", profile.name, super::ui::target(profile))
                 };
-                bindings.insert(b.id.clone(), self.assistant_binding(b).ok()?);
+                bindings.insert(b.id.clone(), self.assignment_binding(room, b).ok()?);
                 Some(CoordinatorBot {
                     needs_project_rule: live.mentions.is_empty() && b.description.trim().is_empty(),
                     id: b.id.clone(),
                     name: b.name.clone(),
                     profile: format!(
-                        "{}\nHost: {}\nWorking directory: {}\nCLI: {}\nDefault model: {}",
+                        "{}\nHost: {}\nWorking directory: {}\nRead-only file sandbox: {}\nCLI: {}\nDefault model: {}",
                         b.description,
                         host,
-                        b.working_dir,
+                        self.bot_workspace_directory(b,Some(thread)).unwrap_or_else(|_|"Unresolved project mapping".into()),
+                        b.workspace_read_only,
                         b.cli.label(),
                         b.default_model
                     ),
@@ -354,13 +423,7 @@ impl Workbench {
         } else if let Some(project) = self.bot_store.project(&thread.project_id) {
             (project.profile_id.clone(), project.working_dir.clone())
         } else {
-            self.finish_main_turn(
-                key,
-                BotRunStatus::Failed,
-                "会话所属项目已不存在。".into(),
-                String::new(),
-                cx,
-            );
+            self.hold_coordinator_error(key, anyhow::anyhow!("会话所属项目已不存在。"), cx);
             return;
         };
         let model = thread
@@ -377,13 +440,10 @@ impl Workbench {
                 .map(str::to_owned)
             });
         let remaining_task_slots = thread.remaining_task_slots(&key.turn);
-        let revision = thread
-            .turns
-            .iter()
-            .find(|t| t.id == key.turn && t.revision_pending());
-        let revising = revision.is_some();
-        let resolving_handoff =
-            revision.is_some_and(|t| t.pending_handoff_conflicts().next().is_some());
+        let turn = thread.turns.iter().find(|t| t.id == key.turn);
+        let revising = turn.is_some_and(|t| t.revision_pending());
+        let stamp = turn.map_or((0, 0), |t| revision_stamp(t));
+        let resolving_handoff = stamp.1 > 0;
         let failure_review = if revising {
             None
         } else {
@@ -399,13 +459,7 @@ impl Workbench {
             match self.bot_store.native_coordinator_workspace(room) {
                 Ok(path) => Some(path),
                 Err(error) => {
-                    self.finish_main_turn(
-                        key,
-                        BotRunStatus::Failed,
-                        format!("{error:#}"),
-                        String::new(),
-                        cx,
-                    );
+                    self.hold_coordinator_error(key, error, cx);
                     return;
                 }
             }
@@ -418,6 +472,7 @@ impl Workbench {
             bindings,
             reply: String::new(),
             failure_review: failure_review.is_some(),
+            revision_stamp: stamp,
         };
         self.set_chat_progress(
             key,
@@ -517,7 +572,7 @@ impl Workbench {
                 .send(Event::MainChat(ChatEvent::Decision {
                     key,
                     attempt,
-                    result,
+                    result: Box::new(result),
                 }))
                 .await;
         });
@@ -530,6 +585,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ChatEvent::WorkspaceChecked {
+                key,
+                ticket,
+                result,
+            } => {
+                self.after_workspace_check(&key, ticket, result, window, cx);
+            }
             ChatEvent::CoordinatorConnected { key, attempt } => {
                 if self
                     .main_turns
@@ -556,6 +618,7 @@ impl Workbench {
                 attempt,
                 result,
             } => {
+                let result = *result;
                 let Some(live) = self
                     .main_turns
                     .get_mut(&key)
@@ -566,21 +629,27 @@ impl Workbench {
                 let Phase::Planning {
                     bindings,
                     failure_review,
+                    revision_stamp: expected_revision,
                     ..
                 } = std::mem::replace(&mut live.phase, Phase::Ready)
                 else {
                     return;
                 };
-                let revising = self
+                let turn = self
                     .bot_store
                     .conversations
                     .iter()
                     .find(|r| r.id == key.room)
-                    .is_some_and(|r| {
-                        r.turns
-                            .iter()
-                            .any(|t| t.id == key.turn && t.revision_pending())
-                    });
+                    .and_then(|r| r.turns.iter().find(|t| t.id == key.turn));
+                let revising = turn.is_some_and(|turn| turn.revision_pending());
+                if result.is_ok()
+                    && turn.is_some_and(|turn| revision_stamp(turn) != expected_revision)
+                {
+                    // A completed reply may be stale if another worker raised a
+                    // dispute while the coordinator was forming this decision.
+                    self.settle_bot_round(&key, window, cx);
+                    return;
+                }
                 let result = result.and_then(|(cli, decision)| {
                     ensure!(
                         matches!(decision, CoordinatorDecision::Revise { .. }) == revising,
@@ -614,16 +683,34 @@ impl Workbench {
                         .map(|(engine, _)| engine.usage_snapshot());
                 }
                 match result {
-                    Ok((_, CoordinatorDecision::Revise { text, stop_task_ids, assignments })) => {
-                        match self.queue_plan(&key, assignments, Some(text), &bindings, Some(&stop_task_ids), cx) {
+                    Ok((
+                        engine,
+                        CoordinatorDecision::Revise {
+                            text,
+                            stop_task_ids,
+                            accept_handoff_proposal_ids,
+                            assignments,
+                        },
+                    )) => {
+                        match self.queue_plan(
+                            &key,
+                            assignments,
+                            Some(text),
+                            &bindings,
+                            Some(PlanRevision {
+                                stop_task_ids: &stop_task_ids,
+                                accept_handoff_proposal_ids: &accept_handoff_proposal_ids,
+                            }),
+                            engine.project_rules_digest.as_deref(),
+                            cx,
+                        ) {
                             Ok(()) => {
                                 self.sync_withdrawals(&key, cx);
                                 self.settle_bot_round(&key, window, cx);
                             }
-                            Err(error) => self.hold_revision(&key, error, cx),
+                            Err(error) => self.hold_coordinator_error(&key, error, cx),
                         }
                     }
-                    Err(error) if revising => self.hold_revision(&key, error, cx),
                     Ok((cli, CoordinatorDecision::Reply { text })) => {
                         let (status, detail) =
                             coordinator_reply_outcome(&cli.label(), failure_review);
@@ -640,13 +727,7 @@ impl Workbench {
                             Err(anyhow::anyhow!("当前并非失败复盘，不能自动重试。"))
                         };
                         if let Err(error) = result {
-                            self.finish_main_turn(
-                                &key,
-                                BotRunStatus::Failed,
-                                "自动重试未执行。".into(),
-                                format!("无法按主助手的决定重试该任务。{error:#}"),
-                                cx,
-                            );
+                            self.hold_coordinator_error(&key, error.context("自动重试未执行"), cx);
                         } else {
                             self.settle_bot_round(&key, window, cx);
                         }
@@ -661,7 +742,7 @@ impl Workbench {
                         );
                     }
                     Ok((
-                        _,
+                        engine,
                         CoordinatorDecision::Assign {
                             bot_id,
                             task,
@@ -679,52 +760,36 @@ impl Workbench {
                         if let Err(error) = binding
                             .context("字段「assign.bot_id」指定的助手缺少可用的执行配置")
                             .and_then(|binding| {
-                                self.queue_assignment(&key, assignment, binding, cx)
+                                self.queue_assignment(
+                                    &key,
+                                    assignment,
+                                    binding,
+                                    engine.project_rules_digest.as_deref(),
+                                    cx,
+                                )
                             })
                         {
-                            self.finish_main_turn(
-                                &key,
-                                BotRunStatus::Failed,
-                                format!("{error:#}"),
-                                String::new(),
-                                cx,
-                            );
+                            self.hold_coordinator_error(&key, error, cx);
                         } else {
                             self.settle_bot_round(&key, window, cx);
                         }
                     }
-                    Ok((_, CoordinatorDecision::Plan { assignments, text })) => {
-                        if let Err(error) = self.queue_plan(&key, assignments, text, &bindings, None, cx)
-                        {
-                            self.finish_main_turn(
-                                &key,
-                                BotRunStatus::Failed,
-                                format!("{error:#}"),
-                                String::new(),
-                                cx,
-                            );
+                    Ok((engine, CoordinatorDecision::Plan { assignments, text })) => {
+                        if let Err(error) = self.queue_plan(
+                            &key,
+                            assignments,
+                            text,
+                            &bindings,
+                            None,
+                            engine.project_rules_digest.as_deref(),
+                            cx,
+                        ) {
+                            self.hold_coordinator_error(&key, error, cx);
                         } else {
                             self.settle_bot_round(&key, window, cx);
                         }
                     }
-                    Err(error) if failure_review => self.finish_main_turn(
-                        &key,
-                        BotRunStatus::Failed,
-                        "主助手无法完成失败复核。".into(),
-                        format!("本轮已停止。主助手复核失败任务时遇到错误：{error:#}。可在任务详情查看原始失败记录。"),
-                        cx,
-                    ),
-                    Err(error) => self.finish_main_turn(
-                        &key,
-                        if error.is::<UnconfirmedCoordinatorRequest>() {
-                            BotRunStatus::Interrupted
-                        } else {
-                            BotRunStatus::Failed
-                        },
-                        format!("主助手：{error:#}"),
-                        String::new(),
-                        cx,
-                    ),
+                    Err(error) => self.hold_coordinator_error(&key, error, cx),
                 }
             }
             ChatEvent::ConnectionTimeout { key, ticket } => {
@@ -735,7 +800,10 @@ impl Workbench {
                     self.record_dispatch_problem(
                         &key,
                         &waiting.task.id,
-                        Some(&waiting.profile),
+                        match &waiting.wait {
+                            AssignmentWait::Connection(profile) => Some(profile.as_str()),
+                            _ => None,
+                        },
                         "等待 SSH 连接超时，请连接助手所在主机后重试。",
                         cx,
                     );
@@ -842,17 +910,18 @@ impl Workbench {
         assignments: Vec<PlannedAssignment>,
         text: Option<String>,
         bindings: &HashMap<String, String>,
-        stop: Option<&[String]>,
+        revision: Option<PlanRevision<'_>>,
+        rules_digest: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let room = key.room.as_str();
         let live = self.main_turns.get(key).context("主对话已结束。")?;
         ensure!(
-            stop.is_some() || !assignments.is_empty(),
+            revision.is_some() || !assignments.is_empty(),
             "派工计划不能为空。"
         );
-        if let Some(ids) = stop {
-            for id in ids {
+        if let Some(revision) = &revision {
+            for id in revision.stop_task_ids {
                 self.check_stop_target(key, id)?;
             }
         }
@@ -869,27 +938,73 @@ impl Workbench {
                 .context("计划中的助手已删除。")?;
             ensure!(
                 bindings.get(&assignment.bot_id).is_some_and(|binding| self
-                    .assistant_binding(bot)
+                    .assignment_binding(room, bot)
                     .as_ref()
                     .is_ok_and(|current| current == binding)),
                 "计划中的助手配置已更改。"
             );
         }
-        let ids = self.change_bot_store(
+        let proposal_bindings = if revision
+            .as_ref()
+            .is_some_and(|rev| !rev.accept_handoff_proposal_ids.is_empty())
+        {
+            self.bot_store
+                .bots
+                .iter()
+                .filter(|bot| live.mentions.is_empty() || live.mentions.contains(&bot.id))
+                .filter_map(|bot| {
+                    let binding = bindings.get(&bot.id)?;
+                    (self.assignment_binding(room, bot).ok()?.as_str() == binding.as_str())
+                        .then(|| (bot.id.clone(), binding.clone()))
+                })
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
+        let (new, reassigned) = self.change_bot_store(
             |store| {
+                let mut adopted = HashSet::new();
+                if let Some(revision) = &revision {
+                    for proposal in revision.accept_handoff_proposal_ids {
+                        let id = store.accept_handoff_proposal(room, &key.turn, proposal)?;
+                        ensure!(adopted.insert(id), "同一接手任务只能采纳一份交接提案。");
+                    }
+                }
                 let ids = enqueue_plan_tasks(store, key, &assignments)?;
                 let room = store
                     .conversations
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("会话已不存在。")?;
+                let mut new = Vec::with_capacity(ids.len());
                 for (id, assignment) in ids.iter().zip(&assignments) {
-                    room.bind_queued(id, &bindings[&assignment.bot_id])?;
+                    let binding = bindings[&assignment.bot_id].clone();
+                    room.bind_queued(id, &binding)?;
+                    new.push(BoundTask {
+                        id: id.clone(),
+                        binding,
+                    });
                 }
                 let mut message =
                     text.unwrap_or_else(|| format!("本次派工分为 {} 项任务。", ids.len()));
-                if let Some(stop) = stop {
-                    room.withdraw_tasks(&key.turn, stop, "主助手调整计划")?;
+                let mut reassigned = Vec::new();
+                if let Some(revision) = &revision {
+                    room.withdraw_tasks(&key.turn, revision.stop_task_ids, "主助手调整计划")?;
+                    for id in adopted {
+                        let task = room
+                            .task(&id)
+                            .filter(|task| {
+                                task.status == TaskStatus::Queued && task.withdrawn.is_none()
+                            })
+                            .context("不能同时采纳交接并撤下同一任务或其依赖。")?;
+                        let binding = proposal_bindings
+                            .get(&task.bot_id)
+                            .context("接收交接的助手配置已更改或不可用。")?
+                            .clone();
+                        room.bind_queued(&id, &binding)?;
+                        reassigned.push(BoundTask { id, binding });
+                    }
+                    reassigned.sort_by_key(|bound| room.task(&bound.id).map(|task| task.seq));
                     if !ids.is_empty() {
                         let numbers = ids
                             .iter()
@@ -900,9 +1015,13 @@ impl Workbench {
                     }
                 }
                 let turn = room.turn_mut(&key.turn).context("对话轮次已不存在。")?;
-                ensure!(stop.is_some() == turn.revision_pending(), "调整计划已过期");
+                ensure!(
+                    revision.is_some() == turn.revision_pending(),
+                    "调整计划已过期"
+                );
                 turn.events.push(TurnEvent {
-                    kind: if stop.is_some() {
+                    proposal_id: None,
+                    kind: if revision.is_some() {
                         TurnEventKind::Revision
                     } else {
                         TurnEventKind::Plan
@@ -911,17 +1030,16 @@ impl Workbench {
                     message,
                     task_id: None,
                 });
-                Ok(ids)
+                turn.complete_coordinator_decision(rules_digest);
+                Ok((new, reassigned))
             },
             cx,
         )?;
         let live = self.main_turns.get_mut(key).unwrap();
-        for (item, id) in assignments.iter().zip(ids) {
-            live.pending.push_back(BoundTask {
-                id,
-                binding: bindings[&item.bot_id].clone(),
-            });
+        for bound in reassigned {
+            live.rebind_pending(bound);
         }
+        live.pending.extend(new);
         Ok(())
     }
 
@@ -944,6 +1062,7 @@ impl Workbench {
         key: &TurnKey,
         assignment: Assignment,
         expected: &str,
+        rules_digest: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let room = key.room.as_str();
@@ -958,7 +1077,7 @@ impl Workbench {
             .iter()
             .find(|b| b.id == assignment.bot_id)
             .context("接收任务的助手已删除。")?;
-        let binding = self.assistant_binding(bot)?;
+        let binding = self.assignment_binding(room, bot)?;
         ensure!(
             expected == binding,
             "派工期间助手的执行配置已更改，请重新发送。"
@@ -974,19 +1093,14 @@ impl Workbench {
                     assignment.model.as_deref(),
                     TaskCaller::Coordinator,
                 )?;
-                store
+                let thread = store
                     .conversations
                     .iter_mut()
                     .find(|r| r.id == room)
-                    .unwrap()
-                    .bind_queued(&id, &binding)?;
+                    .context("会话已不存在。")?;
+                thread.bind_queued(&id, &binding)?;
+                let turn = thread.turn_mut(&turn).context("对话轮次已不存在。")?;
                 if let Some(text) = assignment.text {
-                    let turn = store
-                        .conversations
-                        .iter_mut()
-                        .find(|item| item.id == room)
-                        .and_then(|room| room.turn_mut(&turn))
-                        .context("对话轮次已不存在。")?;
                     if turn
                         .events
                         .iter()
@@ -995,6 +1109,7 @@ impl Workbench {
                         turn.record_event(text, Some(id.clone()));
                     } else {
                         turn.events.push(TurnEvent {
+                            proposal_id: None,
                             kind: TurnEventKind::Plan,
                             at: crate::config::sync_time(),
                             message: text,
@@ -1002,6 +1117,7 @@ impl Workbench {
                         });
                     }
                 }
+                turn.complete_coordinator_decision(rules_digest);
                 Ok(id)
             },
             cx,
@@ -1035,7 +1151,7 @@ impl Workbench {
             .iter()
             .find(|bot| bot.id == task.bot_id)
             .context("助手已不存在。")?;
-        let binding = self.assistant_binding(bot)?;
+        let binding = self.assignment_binding(&key.room, bot)?;
         let taken_over = self.bot_handoffs.contains_key(task_id)
             || task
                 .run_id
@@ -1068,7 +1184,17 @@ impl Workbench {
             );
         }
         self.change_bot_store(
-            |store| store.retry_task_by_coordinator(&key.room, &key.turn, task_id, text),
+            |store| {
+                store.retry_task_by_coordinator(&key.room, &key.turn, task_id, text)?;
+                store
+                    .conversations
+                    .iter_mut()
+                    .find(|room| room.id == key.room)
+                    .and_then(|room| room.turn_mut(&key.turn))
+                    .context("对话轮次已不存在。")?
+                    .complete_coordinator_decision(None);
+                Ok(())
+            },
             cx,
         )?;
         let ticket = self.new_id();
@@ -1107,7 +1233,12 @@ impl Workbench {
             if thread.dispatch_paused(&key.turn) {
                 return Ok(());
             }
-            let in_flight = live.active.len() + live.connecting.len();
+            let in_flight = live.active.len()
+                + live
+                    .connecting
+                    .values()
+                    .filter(|entry| !matches!(entry.wait, AssignmentWait::Writer(_)))
+                    .count();
             let Some(index) = next_runnable(thread, &live.pending, in_flight) else {
                 return Ok(());
             };
@@ -1128,6 +1259,17 @@ impl Workbench {
         }
     }
 
+    fn task_host_matches(&self, room: &str, bot: &BotDefinition, profile: &str) -> bool {
+        bot.profile_id == profile
+            || self
+                .bot_store
+                .conversations
+                .iter()
+                .find(|r| r.id == room)
+                .and_then(|r| self.bot_store.project(&r.project_id))
+                .is_some_and(|p| p.profile_id == profile)
+    }
+
     fn dispatch_board_task(
         &mut self,
         key: &TurnKey,
@@ -1136,24 +1278,39 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let room = key.room.as_str();
-        let row = self
+        let thread = self
             .bot_store
             .conversations
             .iter()
             .find(|r| r.id == room)
-            .and_then(|r| r.task(&task.id))
-            .context("任务已不存在。")?;
+            .context("会话已不存在。")?;
+        let row = thread.task(&task.id).context("任务已不存在。")?;
         let bot = self
             .bot_store
             .bots
             .iter()
             .find(|b| b.id == row.bot_id)
             .context("任务指定的助手已删除。")?;
-        let profile = bot.profile_id.clone();
-        if crate::bot::on_device(&profile) || self.bot_online(&profile) {
-            return self.start_bound_assignment(key, &task, &profile, cx);
-        }
-        let name = bot.name.clone();
+        ensure!(
+            self.assignment_binding(room, bot)? == task.binding,
+            "等待执行期间助手或项目配置已变化，请重新核验。"
+        );
+        let source = self
+            .bot_store
+            .project(&thread.project_id)
+            .map(|p| p.profile_id.as_str());
+        let Some(profile) = next_offline_host(source, &bot.profile_id, |p| self.bot_online(p))
+        else {
+            let profile = bot.profile_id.clone();
+            self.check_assignment_workspace(key, &task, &profile, cx);
+            return Ok(());
+        };
+        let name = if profile == bot.profile_id {
+            format!("@{}", bot.name)
+        } else {
+            "项目规则".to_owned()
+        };
+        let profile = profile.to_owned();
         if !self.bot_connecting(&profile)
             && let Some(host) = self.bot_profile(&profile)
             && host.auth == crate::config::AuthMethod::Password
@@ -1169,10 +1326,10 @@ impl Workbench {
             ticket,
             WaitingAssignment {
                 task,
-                profile: profile.clone(),
+                wait: AssignmentWait::Connection(profile.clone()),
             },
         );
-        self.set_chat_progress(key, format!("正在连接 @{name} 的 SSH 主机…"), cx);
+        self.set_chat_progress(key, format!("正在连接 {name} 的 SSH 主机…"), cx);
         let events = self.events.clone();
         let key = key.clone();
         self.runtime.spawn(async move {
@@ -1190,39 +1347,6 @@ impl Workbench {
         Ok(())
     }
 
-    fn start_bound_assignment(
-        &mut self,
-        key: &TurnKey,
-        task: &BoundTask,
-        profile: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let room = key.room.as_str();
-        let row = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.task(&task.id))
-            .context("任务已不存在。")?;
-        let bot = self
-            .bot_store
-            .bots
-            .iter()
-            .find(|b| b.id == row.bot_id && b.profile_id == profile)
-            .context("等待执行期间助手的绑定已变化，请重新派工。")?;
-        ensure!(
-            self.assistant_binding(bot)? == task.binding,
-            "等待执行期间助手的执行配置已更改，请重新发送。"
-        );
-        let detail = format!("@{} 正在执行任务…", bot.name);
-        let run = self.start_addressed_task(room, &task.id, &task.binding, cx)?;
-        let live = self.main_turns.get_mut(key).unwrap();
-        live.active.insert(run);
-        self.set_chat_progress(key, detail, cx);
-        Ok(())
-    }
-
     pub(super) fn resume_chat_assignments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ready = self.connection_tickets(|profile| self.bot_online(profile));
         for (key, tickets) in ready {
@@ -1234,17 +1358,13 @@ impl Workbench {
                 else {
                     continue;
                 };
-                if let Err(error) =
-                    self.start_bound_assignment(&key, &waiting.task, &waiting.profile, cx)
-                {
-                    self.record_dispatch_problem(
-                        &key,
-                        &waiting.task.id,
-                        None,
-                        &format!("{error:#}"),
-                        cx,
-                    );
-                }
+                // The project rule source and worker may be on different SSH
+                // hosts. Re-evaluate both the routes and dependency state.
+                self.main_turns
+                    .get_mut(&key)
+                    .unwrap()
+                    .pending
+                    .push_back(waiting.task);
             }
             self.settle_bot_round(&key, window, cx);
         }
@@ -1285,7 +1405,7 @@ impl Workbench {
                 let mut tickets: Vec<_> = live
                     .connecting
                     .iter()
-                    .filter_map(|(&ticket, waiting)| matches(&waiting.profile).then_some(ticket))
+                    .filter_map(|(&ticket, waiting)| matches!(&waiting.wait,AssignmentWait::Connection(profile) if matches(profile)).then_some(ticket))
                     .collect();
                 tickets.sort_unstable();
                 (!tickets.is_empty()).then(|| (key.clone(), tickets))
@@ -1461,6 +1581,21 @@ impl Workbench {
         if !live.active.remove(id) {
             return;
         }
+        if let Some(room) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room)
+        {
+            // A read continuation may have been staged before the CLI failed,
+            // asked a question or was stopped. Never retain a spurious queue row.
+            live.pending.retain(|item| {
+                room.task(&item.id).is_some_and(|row| {
+                    row.status == TaskStatus::Queued
+                        || (row.status == TaskStatus::Running && row.has_queued_board_read())
+                })
+            });
+        }
         if live.stopping {
             if live.active.is_empty() {
                 let uncertain = self
@@ -1517,12 +1652,23 @@ impl Workbench {
                         .find(|t| t.id == key.turn && t.revision_pending())
                 })
         {
-            // A conflict can also be recorded while a failed caller finishes
-            // its retry. Hold pending SSH launches and collect the final worker
-            // outcomes before reviewing ownership. User steering stays immediate.
-            live.recall_connections();
-            if !turn.user_revision_pending() && !live.active.is_empty() {
-                return;
+            if turn.user_revision_pending() {
+                live.recall_connections();
+            } else {
+                // Only descendants of the disputed handoff are held. Independent
+                // branches can finish before requesting an ownership decision.
+                if let Err(error) = self.pump_assignments(key, window, cx) {
+                    self.bot_problem = Some(format!("{error:#}"));
+                    return;
+                }
+                if self.main_turns.get(key).is_none_or(|live| {
+                    live.stopping
+                        || !live.active.is_empty()
+                        || !live.connecting.is_empty()
+                        || !live.retrying.is_empty()
+                }) {
+                    return;
+                }
             }
             self.ask_coordinator(key, None, window, cx);
             return;
@@ -1620,9 +1766,12 @@ impl Workbench {
             .context("会话已不存在或已归档。")?;
         if let Some(live) = self.main_turns.get(&key) {
             ensure!(!live.stopping, "本轮正在停止。");
+            let held = matches!(live.phase, Phase::Held);
             let result = self.change_bot_store(change, cx)?;
             // A user action changes this round's inputs. Replan after the new work settles.
-            self.main_turns.get_mut(&key).unwrap().phase = Phase::Ready;
+            if !held {
+                self.main_turns.get_mut(&key).unwrap().phase = Phase::Ready;
+            }
             return Ok((key, result));
         }
         let turn = thread
@@ -1632,6 +1781,7 @@ impl Workbench {
             .context("任务所在轮次已不存在。")?;
         let text = turn.effective_request();
         let model = turn.model.clone();
+        let paused_coordinator = turn.coordinator_checkpoint().is_some();
         let mentions = if turn.has_steering() {
             Vec::new()
         } else {
@@ -1648,7 +1798,7 @@ impl Workbench {
             .bots
             .iter()
             .filter(|bot| thread.members.contains(&bot.id))
-            .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
+            .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
             .collect();
         let owned_here = self.has_live_bot_round(room);
         let result = self.change_bot_store(
@@ -1690,7 +1840,11 @@ impl Workbench {
                 retrying: HashMap::new(),
                 active: HashSet::new(),
                 stopping: false,
-                phase: Phase::Ready,
+                phase: if paused_coordinator {
+                    Phase::Held
+                } else {
+                    Phase::Ready
+                },
             },
         );
         Ok((key, result))
@@ -1741,7 +1895,8 @@ impl Workbench {
             .iter()
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?;
-        let binding = self.assistant_binding(bot)?;
+        let binding = self.assignment_binding(room, bot)?;
+        let bot_id = bot.id.clone();
         let (key, ()) = self.activate_task_round(
             room,
             task_id,
@@ -1750,11 +1905,19 @@ impl Workbench {
                     store.answer_task(room, task_id, text)
                 } else {
                     store.continue_task(room, task_id, text)
-                }
+                }?;
+                store
+                    .conversations
+                    .iter_mut()
+                    .find(|r| r.id == room)
+                    .context("会话已不存在。")?
+                    .bind_queued(task_id, &binding)
             },
             cx,
         )?;
         let live = self.main_turns.get_mut(&key).unwrap();
+        live.peers.insert(bot_id, binding.clone());
+        live.pending.retain(|row| row.id != task_id);
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),
             binding,
@@ -1797,7 +1960,11 @@ impl Workbench {
             .find(|b| b.id == row.bot_id)
             .context("助手已不存在。")?;
         ensure!(
-            self.assistant_binding(bot)? == binding,
+            self.task_host_matches(room, bot, &profile.id)
+                && self.assignment_binding(room, bot)? == binding
+                && self
+                    .bot_profile(&profile.id)
+                    .is_some_and(|current| super::bots::matches_bot_route(current, profile)),
             "助手或 SSH 航线已变更。"
         );
         if !self.bot_online(&profile.id) && !self.bot_connecting(&profile.id) {
@@ -1840,9 +2007,9 @@ impl Workbench {
                     .bot_store
                     .bots
                     .iter()
-                    .find(|b| b.id == row.bot_id && b.profile_id == profile.id)
+                    .find(|b| b.id == row.bot_id && self.task_host_matches(room, b, &profile.id))
                     .context("助手所在的主机已变更。")?;
-                let binding = self.assistant_binding(bot)?;
+                let binding = self.assignment_binding(room, bot)?;
                 if profile.auth == crate::config::AuthMethod::Password {
                     if let Some(password) = self.stored_password(&profile)? {
                         return self.connect_waiting_bot_task(
@@ -1889,18 +2056,24 @@ impl Workbench {
             .bot_store
             .bots
             .iter()
-            .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
+            .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
             .collect();
         let (key, tasks) = self.activate_task_round(
             room,
             task_id,
             |store| {
-                let ids = store.resolve_task_limit(room, task_id, answer)?;
+                let mut ids = store.resolve_task_limit(room, task_id, answer)?;
                 let thread = store
                     .conversations
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("会话已不存在。")?;
+                if thread
+                    .task(task_id)
+                    .is_some_and(|t| t.has_queued_board_read() && t.status == TaskStatus::Queued)
+                {
+                    ids.push(task_id.to_owned());
+                }
                 ids.into_iter()
                     .map(|id| {
                         let row = thread.task(&id).context("派工任务已不存在。")?;
@@ -1971,7 +2144,7 @@ impl Workbench {
             .iter()
             .find(|bot| bot.id == bot_id)
             .context("助手已不存在。")
-            .and_then(|bot| self.assistant_binding(bot));
+            .and_then(|bot| self.assignment_binding(room, bot));
         match binding {
             Ok(binding) => {
                 let live = self.main_turns.get_mut(&key).unwrap();
@@ -2005,7 +2178,7 @@ impl Workbench {
             .iter()
             .find(|bot| bot.id == bot_id)
             .context("助手已不存在。")?;
-        let binding = self.assistant_binding(bot)?;
+        let binding = self.assignment_binding(room, bot)?;
         let (key, ()) = self.activate_task_round(
             room,
             task_id,
@@ -2066,7 +2239,9 @@ impl Workbench {
             live.connecting
                 .retain(|_, waiting| waiting.task.id != task_id);
             live.retrying.retain(|_, task| task.id != task_id);
-            live.phase = Phase::Ready;
+            if !matches!(live.phase, Phase::Held) {
+                live.phase = Phase::Ready;
+            }
             self.settle_bot_round(&key, window, cx);
         }
         self.sync_bot_notices(window, cx);
@@ -2199,6 +2374,7 @@ impl Workbench {
             .find(|r| r.id == room)
             .and_then(|r| r.turn_mut(&key.turn))
         {
+            turn.complete_coordinator_decision(None);
             turn.status = status;
             turn.finished_at = Some(crate::config::sync_time());
             turn.detail = detail;
@@ -2235,6 +2411,9 @@ impl Workbench {
                     .find(|room| room.id == key.room)
                 {
                     engine.remember_history_location(room, &key.turn);
+                    if let Some(turn) = room.turn_mut(&key.turn) {
+                        turn.complete_coordinator_decision(None);
+                    }
                 }
                 Ok(())
             },
@@ -2449,6 +2628,17 @@ fn enqueue_plan_tasks(
     Ok(ids)
 }
 
+fn next_offline_host<'a>(
+    source: Option<&'a str>,
+    worker: &'a str,
+    online: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    source
+        .into_iter()
+        .chain(std::iter::once(worker))
+        .find(|profile| !crate::bot::on_device(profile) && !online(profile))
+}
+
 fn is_runnable(thread: &crate::bot::BotConversation, bound: &BoundTask) -> bool {
     thread
         .task(&bound.id)
@@ -2475,6 +2665,26 @@ mod scheduling_tests {
         json!({"id":id,"turn_id":"round","bot_id":bot,"bot_name":bot,"request":"work",
             "caller":{"kind":"user"},"status":status,"created_at":1,"depends_on":depends_on})
     }
+    #[test]
+    fn worker_preparation_connects_both_ssh_targets_before_dispatch() {
+        assert_eq!(
+            next_offline_host(Some("project"), "worker", |_| false),
+            Some("project")
+        );
+        assert_eq!(
+            next_offline_host(Some("project"), "worker", |p| p == "project"),
+            Some("worker")
+        );
+        assert_eq!(
+            next_offline_host(Some("project"), LOCAL_PROFILE, |_| true),
+            None
+        );
+        assert_eq!(
+            next_offline_host(Some("wsl:Ubuntu"), LOCAL_PROFILE, |_| false),
+            None
+        );
+    }
+
     fn pending(ids: &[&str]) -> VecDeque<BoundTask> {
         ids.iter()
             .map(|id| BoundTask {
@@ -2649,6 +2859,29 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn handoff_arbitration_rebinds_one_pending_task_and_retires_its_launch_ticket() {
+        let (_, mut live, _) = round_fixture(vec![task("child", "two", "queued", &[])]);
+        live.pending = pending(&["child", "independent"]);
+        live.connecting.insert(
+            10,
+            WaitingAssignment {
+                task: live.pending[0].clone(),
+                wait: AssignmentWait::Checking,
+            },
+        );
+        live.retrying.insert(11, live.pending[0].clone());
+        live.rebind_pending(BoundTask {
+            id: "child".into(),
+            binding: "reviewer".into(),
+        });
+        assert_eq!(live.pending.len(), 2);
+        assert_eq!(live.pending[0].binding, "reviewer");
+        assert_eq!(live.pending[1].id, "independent");
+        assert!(live.connecting.is_empty());
+        assert!(live.retrying.is_empty());
+    }
+
+    #[test]
     fn steering_invalidates_ssh_tickets_and_drains_only_withdrawn_work() -> Result<()> {
         let (mut room, mut live, key) = round_fixture(vec![
             task("remote", "one", "queued", &[]),
@@ -2663,7 +2896,7 @@ mod scheduling_tests {
             7,
             WaitingAssignment {
                 task: pending(&["remote"]).pop_front().unwrap(),
-                profile: "ssh".into(),
+                wait: AssignmentWait::Connection("ssh".into()),
             },
         );
         live.retrying
@@ -2687,6 +2920,7 @@ mod scheduling_tests {
         assert_eq!(live.pending.len(), 1);
         assert_eq!(live.pending[0].id, "kept");
         room.turn_mut(&key.turn).unwrap().events.push(TurnEvent {
+            proposal_id: None,
             at: 2,
             kind: TurnEventKind::Revision,
             message: "keep".into(),
@@ -2758,6 +2992,7 @@ mod scheduling_tests {
             bindings: HashMap::new(),
             reply: String::new(),
             failure_review: true,
+            revision_stamp: (0, 0),
         };
         assert!(!live.is_planning(6));
         assert!(live.is_planning(7));
@@ -2990,7 +3225,10 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => input += chunk);
 process.stdin.on('end', async () => {
   const args = process.argv.slice(2), index = args.indexOf('resume');
-  const id = index >= 0 ? args[index + 1] : input.trim();
+  const records = input.split('\n').filter(line=>line.startsWith('{')).map(JSON.parse);
+  const work = records.find(r=>r.kind==='execution_workspace');
+  if (!work || fs.realpathSync(work.working_directory)!==fs.realpathSync(process.cwd())) process.exit(6);
+  const id = index >= 0 ? args[index + 1] : records.find(r=>r.kind==='task_context').your_task_id;
   if (index >= 0) {
     if (!input.includes('yes')) process.exit(3);
     console.log(JSON.stringify({type:'thread.started',thread_id:id}));
@@ -3047,8 +3285,12 @@ process.stdin.on('end', async () => {
         let mut task_ids = Vec::new();
         for bot in &bots {
             let id = store.enqueue_task(&room, &turn, bot, "fixture", None, TaskCaller::User)?;
-            let mut invocation = store.begin_task(&room, &id, None)?;
-            invocation.native.input = id.as_bytes().to_vec();
+            let thread = &store.conversations[0];
+            let checked =
+                crate::bot::launch::LaunchSpec::new(&store, thread, thread.task(&id).unwrap())?
+                    .check(None, None)
+                    .await?;
+            let invocation = store.begin_bound_task(&room, &id, None, &checked)?;
             task_ids.push(id);
             invocations.push(invocation);
         }
@@ -3099,7 +3341,15 @@ process.stdin.on('end', async () => {
                 .all(|id| thread.task(id).unwrap().status == TaskStatus::WaitingUser)
         );
         store.answer_task(&room, &task_ids[0], "yes")?;
-        let resumed = store.begin_task(&room, &task_ids[0], None)?;
+        let thread = &store.conversations[0];
+        let checked = crate::bot::launch::LaunchSpec::new(
+            &store,
+            thread,
+            thread.task(&task_ids[0]).unwrap(),
+        )?
+        .check(None, None)
+        .await?;
+        let resumed = store.begin_bound_task(&room, &task_ids[0], None, &checked)?;
         assert!(
             resumed
                 .native

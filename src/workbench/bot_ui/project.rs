@@ -10,6 +10,51 @@ struct ProjectForm {
     error: RefCell<Option<String>>,
 }
 
+struct WorkspaceRootForm {
+    project: String,
+    profile: RefCell<String>,
+    original: RefCell<Option<String>>,
+    directory: Entity<InputState>,
+    error: RefCell<Option<String>>,
+}
+
+impl WorkspaceRootForm {
+    fn save(&self, owner: &WeakEntity<Workbench>, remove: bool, window: &mut Window, cx: &mut App) {
+        let profile = self.profile.borrow().clone();
+        let original = self.original.borrow().clone();
+        let path = self.directory.read(cx).value().trim().to_owned();
+        let result = owner.update(cx, |view, cx| {
+            view.change_bot_store(
+                |store| {
+                    let current = store
+                        .project(&self.project)
+                        .context("项目已不存在。")?
+                        .workspace_roots
+                        .get(&profile);
+                    anyhow::ensure!(
+                        current == original.as_ref(),
+                        "此工作目录映射已变更，请重新选择执行环境。"
+                    );
+                    store.set_project_workspace_root(
+                        &self.project,
+                        &profile,
+                        (!remove).then_some(path.as_str()),
+                    )
+                },
+                cx,
+            )
+        });
+        match result {
+            Ok(Ok(())) => window.close_dialog(cx),
+            Ok(Err(error)) => {
+                self.error.replace(Some(format!("{error:#}")));
+                window.refresh();
+            }
+            Err(_) => window.close_dialog(cx),
+        }
+    }
+}
+
 impl Workbench {
     pub(super) fn show_bot_project_archives(
         &mut self,
@@ -161,6 +206,210 @@ impl Workbench {
         });
     }
 
+    pub(super) fn open_bot_workspace_roots(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.bot_store.project(project_id) else {
+            return;
+        };
+        let mut profiles = vec![LOCAL_PROFILE.to_owned()];
+        profiles.extend(self.wsl_names.iter().map(|name| format!("wsl:{name}")));
+        profiles.extend(self.bot_hosts().into_iter().map(|host| host.id));
+        for profile in project.workspace_roots.keys() {
+            if !profiles.contains(profile) {
+                profiles.push(profile.clone());
+            }
+        }
+        profiles.retain(|id| *id != project.profile_id);
+        let choices: Vec<_> = profiles
+            .into_iter()
+            .map(|id| (self.bot_project_location(&id), id))
+            .collect();
+        let profile = choices
+            .iter()
+            .find(|(_, id)| project.workspace_roots.contains_key(id))
+            .or_else(|| choices.first())
+            .map_or_else(String::new, |(_, id)| id.clone());
+        let path = project.workspace_roots.get(&profile).cloned();
+        let source = format!(
+            "{} · {}",
+            self.bot_project_location(&project.profile_id),
+            display_path(&project.working_dir)
+        );
+        let project_name = project.name.clone();
+        let form = Rc::new(WorkspaceRootForm {
+            project: project.id.clone(),
+            profile: RefCell::new(profile),
+            original: RefCell::new(path.clone()),
+            directory: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("目标环境中的绝对路径")
+                    .default_value(path.as_deref().map(display_path).unwrap_or_default())
+            }),
+            error: RefCell::new(None),
+        });
+        let owner = cx.weak_entity();
+        let p = Palette::new(self.settings.light);
+        window.open_dialog(cx, move |dialog, window, _| {
+            let selected = form.profile.borrow().clone();
+            let caption = choices
+                .iter()
+                .find(|(_, id)| *id == selected)
+                .map_or("没有其他执行环境", |(label, _)| label.as_str());
+            let mapped = form.original.borrow().is_some();
+            let menu = form.clone();
+            let menu_owner = owner.clone();
+            let menu_choices = choices.clone();
+            let browse = form.clone();
+            let browse_owner = owner.clone();
+            let remove = form.clone();
+            let remove_owner = owner.clone();
+            let submit = form.clone();
+            let submit_owner = owner.clone();
+            bot_dialog(dialog, "工作目录映射", window, p)
+                .child(
+                    col()
+                        .p(px(14.))
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .gap(px(4.))
+                                .child(heading(project_name.clone()))
+                                .child(muted(source.clone(), p)),
+                        )
+                        .child(form_field(
+                            "执行环境",
+                            p,
+                            button("bot-project-mapping-environment", caption.to_owned(), p)
+                                .w_full()
+                                .disabled(choices.is_empty())
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut items, _, _| {
+                                    for (label, id) in &menu_choices {
+                                        let form = menu.clone();
+                                        let owner = menu_owner.clone();
+                                        let id = id.clone();
+                                        let selected = id == *form.profile.borrow();
+                                        items = items.item(
+                                            PopupMenuItem::new(label.clone())
+                                                .checked(selected)
+                                                .on_click(move |_, window, cx| {
+                                                    let directory = owner
+                                                        .read_with(cx, |view, _| {
+                                                            view.bot_store
+                                                                .project(&form.project)
+                                                                .and_then(|project| {
+                                                                    project.workspace_roots.get(&id)
+                                                                })
+                                                                .cloned()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    form.profile.replace(id.clone());
+                                                    let value = directory
+                                                        .as_deref()
+                                                        .map(display_path)
+                                                        .unwrap_or_default();
+                                                    form.original.replace(directory);
+                                                    form.directory.update(cx, |state, cx| {
+                                                        state.set_value(value, window, cx)
+                                                    });
+                                                    form.error.replace(None);
+                                                    window.refresh();
+                                                }),
+                                        );
+                                    }
+                                    items
+                                }),
+                        ))
+                        .when(!selected.is_empty(), |fields| {
+                            fields
+                                .child(form_field(
+                                    "目标项目根目录",
+                                    p,
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            input(&form.directory, "目标项目根目录", p)
+                                                .flex_1()
+                                                .min_w_0(),
+                                        )
+                                        .child(
+                                            button("browse-bot-project-mapping", "浏览…", p)
+                                                .on_click(move |_, window, cx| {
+                                                    let form = browse.clone();
+                                                    let profile = form.profile.borrow().clone();
+                                                    let expected = profile.clone();
+                                                    let _ = browse_owner.update(cx, |view, cx| {
+                                                        let input = form.directory.read(cx).value();
+                                                        let initial = if input.trim().is_empty() {
+                                                            view.bot_directory(&profile, cx)
+                                                        } else {
+                                                            input.trim().to_owned()
+                                                        };
+                                                        view.open_bot_folder_picker(
+                                                            profile,
+                                                            initial,
+                                                            move |path, window, cx| {
+                                                                if *form.profile.borrow()
+                                                                    == expected
+                                                                {
+                                                                    form.directory.update(
+                                                                        cx,
+                                                                        |state, cx| {
+                                                                            state.set_value(
+                                                                                path, window, cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    form.error.replace(None);
+                                                                    window.refresh();
+                                                                }
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
+                                ))
+                                .child(muted(
+                                    "助手从这里读取项目文件。请确认目标端已有所需项目和证据。",
+                                    p,
+                                ))
+                        })
+                        .children(
+                            form.error
+                                .borrow()
+                                .as_ref()
+                                .map(|error| muted(error.clone(), p).text_color(p.danger)),
+                        ),
+                )
+                .footer(
+                    dialog_buttons(p)
+                        .when(mapped, |row| {
+                            row.child(
+                                button("remove-bot-project-mapping", "清除映射", p).on_click(
+                                    move |_, window, cx| {
+                                        remove.save(&remove_owner, true, window, cx)
+                                    },
+                                ),
+                            )
+                        })
+                        .child(cancel_button(p))
+                        .child(
+                            primary("save-bot-project-mapping", "保存", p)
+                                .disabled(selected.is_empty())
+                                .on_click(move |_, window, cx| {
+                                    submit.save(&submit_owner, false, window, cx)
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn bot_project_fields(
         &self,
         form: &Rc<ProjectForm>,
@@ -174,7 +423,8 @@ impl Workbench {
                 self.settings
                     .profiles
                     .iter()
-                    .filter_map(|host| (host.protocol == Protocol::Ssh).then(|| host.id.clone())),
+                    .filter(|host| host.protocol == Protocol::Ssh)
+                    .map(|host| host.id.clone()),
             )
             .map(|id| (self.bot_project_location(&id), id))
             .collect();

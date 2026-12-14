@@ -907,7 +907,7 @@ impl Workbench {
             Vec::new()
         };
         let acknowledge = (!room.archived && task.status == TaskStatus::Interrupted
-            && room.turns.iter().any(|t| t.id == task.turn_id && !t.status.is_running()))
+            && room.turns.iter().any(|t| t.id == task.turn_id && t.allows_acknowledgement()))
             .then(|| task.run_id.clone());
         let selected_avatar = task.avatar.clone();
         let (room, task) = (room.id.clone(), task.id.clone());

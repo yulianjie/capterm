@@ -1,0 +1,409 @@
+//! Resolve the worker's path on the execution host, before opening a native
+//! session. Store file digests at the producer's exit, never on first consumer.
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+use super::{
+    BotConversation, BotStore, LOCAL_PROFILE,
+    board::BoardTask,
+    local_agent, shell_path, shell_quote,
+    workspace::{self, WorkspacePlan},
+    wsl,
+};
+use crate::ssh::Connection;
+
+pub(crate) type FileDigests = BTreeMap<String, String>;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ResolvedWorkspace {
+    pub(crate) plan: WorkspacePlan,
+    pub(crate) working_dir: String,
+    pub(crate) project_root: Option<String>,
+    account: String,
+    #[serde(default)]
+    pub(crate) read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchSpec {
+    pub(crate) plan: WorkspacePlan,
+    pub(crate) inputs: FileDigests,
+    pub(crate) version: usize,
+    pub(crate) owner: usize,
+    pub(crate) read_only: bool,
+}
+
+pub(crate) struct CheckedLaunch {
+    pub(crate) spec: LaunchSpec,
+    pub(crate) workspace: ResolvedWorkspace,
+    pub(crate) rules: Option<String>,
+}
+
+impl LaunchSpec {
+    pub(crate) fn new(store: &BotStore, room: &BotConversation, task: &BoardTask) -> Result<Self> {
+        let plan = workspace::plan(store, &room.id, &task.id)?;
+        let mut inputs = FileDigests::new();
+        for (id, report) in room.incoming_handoffs(task) {
+            if report.evidence_files.is_empty() {
+                continue;
+            }
+            let run = room
+                .runs
+                .iter()
+                .find(|run| run.id == id)
+                .context("找不到交接证据来源")?;
+            for path in &report.evidence_files {
+                let digest = run
+                    .produced_files
+                    .get(path)
+                    .with_context(|| format!("前序执行未核验交接文件 {path}"))?;
+                if let Some(old) = inputs.insert(path.clone(), digest.clone()) {
+                    ensure!(old == *digest, "前序任务提供的 {path} 版本不一致");
+                }
+            }
+        }
+        let turn = room
+            .turns
+            .iter()
+            .find(|t| t.id == task.turn_id)
+            .context("找不到任务轮次")?;
+        let bot = store
+            .bots
+            .iter()
+            .find(|b| b.id == task.bot_id)
+            .context("助手已不存在")?;
+        Ok(Self {
+            plan,
+            inputs,
+            version: turn.request_version(),
+            owner: task.ownership_version,
+            read_only: bot.workspace_read_only,
+        })
+    }
+
+    pub(crate) async fn check(
+        self,
+        connection: Option<&Connection>,
+        rules: Option<String>,
+    ) -> Result<CheckedLaunch> {
+        let mut workspace = ResolvedWorkspace::resolve(&self.plan, connection).await?;
+        workspace.read_only = self.read_only;
+        workspace.verify(&self.inputs, connection).await?;
+        Ok(CheckedLaunch {
+            spec: self,
+            workspace,
+            rules,
+        })
+    }
+}
+
+impl CheckedLaunch {
+    pub(super) fn record(&self, target: &str) -> String {
+        let work = &self.workspace;
+        let files: Vec<_> = self
+            .spec
+            .inputs
+            .iter()
+            .map(|(path, digest)| {
+                serde_json::json!({
+                    "project_relative":path,"absolute_path":work.file_name(path),"sha256":digest
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "kind":"execution_workspace",
+            "target":target,
+            "account":work.account,
+            "read_only":work.read_only,
+            "project_root":work.project_root,
+            "working_directory":work.working_dir,
+            "verified_inputs":files,
+            "scope":"Start in working_directory. Use the verified input paths on this host. Stay within the assigned scope. Do not infer permission from a handoff.",
+            "project_rules":self.rules,
+        }).to_string()
+    }
+}
+
+fn local_text(path: &Path) -> Result<String> {
+    let s = path.to_str().context("工作区路径不是 UTF-8")?;
+    super::validate_line(s, "工作区路径", 8192)?;
+    Ok(if cfg!(windows) {
+        crate::config::display_path(s)
+    } else {
+        s.to_owned()
+    })
+}
+
+async fn local_directory(path: &str) -> Result<std::path::PathBuf> {
+    let dir = super::worker::local_directory(path)?;
+    tokio::fs::canonicalize(&dir)
+        .await
+        .with_context(|| format!("无法核验本机目录 {path}"))
+}
+
+async fn guest_query(
+    profile: &str,
+    connection: Option<&Connection>,
+    script: &str,
+) -> Result<Vec<u8>> {
+    if let Some(distro) = wsl::distribution(profile) {
+        wsl::query(distro, script, 32768).await
+    } else {
+        local_agent::workspace_query(
+            connection.context("核验工作目录需要已连接的 SSH 主机")?,
+            script,
+            32768,
+        )
+        .await
+    }
+}
+
+// Validate the portable representation before handing the path to a host OS.
+pub(super) fn check_evidence_path(path: &str) -> Result<()> {
+    ensure!(
+        path.len() <= 1024
+            && !path.contains('\\')
+            && !path.starts_with('~')
+            && workspace::relative_subdirectory(path)? == path,
+        "交接文件必须使用项目内相对路径"
+    );
+    Ok(())
+}
+
+impl ResolvedWorkspace {
+    pub(crate) async fn resolve(
+        plan: &WorkspacePlan,
+        connection: Option<&Connection>,
+    ) -> Result<Self> {
+        let (working_dir, project_root, account) = if plan.profile_id == LOCAL_PROFILE {
+            let directory = local_directory(&plan.working_dir).await?;
+            let root = match &plan.project_root {
+                Some(root) => Some(local_directory(root).await?),
+                None => None,
+            };
+            if plan.within_project {
+                ensure!(
+                    root.as_ref().is_some_and(|r| directory.starts_with(r)),
+                    "工作目录解析后超出项目根目录"
+                );
+            }
+            (
+                local_text(&directory)?,
+                root.as_deref().map(local_text).transpose()?,
+                std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default(),
+            )
+        } else {
+            let dir = shell_path(&plan.working_dir, true);
+            let root = plan
+                .project_root
+                .as_deref()
+                .map(|s| shell_path(s, true))
+                .unwrap_or_else(|| dir.clone());
+            let script = format!(
+                r#"set -e
+root=$(CDPATH= cd -P {root} && pwd -P)
+cwd=$(CDPATH= cd -P {dir} && pwd -P)
+printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
+            );
+            let buf = guest_query(&plan.profile_id, connection, &script)
+                .await
+                .with_context(|| format!("请检查目标端目录 {} 和项目根目录", plan.working_dir))?;
+            let parts = std::str::from_utf8(&buf)?.split('\0').collect::<Vec<_>>();
+            let [root, dir, user, ""] = parts.as_slice() else {
+                anyhow::bail!("无法确认目标端工作目录和账号")
+            };
+            for path in [*root, *dir] {
+                super::validate_line(path, "目标端工作目录", 8192)?;
+                ensure!(path.starts_with('/'), "目标端工作目录必须是绝对路径");
+            }
+            super::validate_line(user, "目标账号", 512)?;
+            ensure!(
+                !plan.within_project
+                    || root == dir
+                    || dir.starts_with(&format!("{}/", root.trim_end_matches('/'))),
+                "工作目录解析后超出项目根目录"
+            );
+            (
+                dir.to_string(),
+                plan.project_root.as_ref().map(|_| root.to_string()),
+                user.to_string(),
+            )
+        };
+        Ok(Self {
+            plan: plan.clone(),
+            working_dir,
+            project_root,
+            account,
+            read_only: false,
+        })
+    }
+
+    /// Compare canonical paths in the target OS, including parent directories.
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
+        if (self.read_only && other.read_only)
+            || self.plan.profile_id != other.plan.profile_id
+            || self.plan.project_id == super::DEFAULT_PROJECT_ID
+            || other.plan.project_id == super::DEFAULT_PROJECT_ID
+        {
+            return false;
+        }
+        let normalize = |s: &str| {
+            if cfg!(windows) && self.plan.profile_id == LOCAL_PROFILE {
+                s.replace('\\', "/").to_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+        let left = normalize(&self.working_dir);
+        let right = normalize(&other.working_dir);
+        let contains =
+            |root: &str, dir: &str| dir.starts_with(&format!("{}/", root.trim_end_matches('/')));
+        left == right || contains(&left, &right) || contains(&right, &left)
+    }
+
+    pub(crate) fn file_name(&self, relative: &str) -> String {
+        let root = self.project_root.as_deref().unwrap_or(&self.working_dir);
+        if self.plan.profile_id == LOCAL_PROFILE {
+            Path::new(root)
+                .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            format!("{}/{relative}", root.trim_end_matches('/'))
+        }
+    }
+
+    pub(crate) async fn digests(
+        &self,
+        files: &[String],
+        connection: Option<&Connection>,
+    ) -> Result<FileDigests> {
+        let mut result = FileDigests::new();
+        for file in files {
+            check_evidence_path(file)?;
+            let path = self.file_name(file);
+            let digest = if self.plan.profile_id == LOCAL_PROFILE {
+                let resolved = tokio::fs::canonicalize(&path)
+                    .await
+                    .with_context(|| format!("无法读取交接文件 {path}"))?;
+                let root = self.project_root.as_deref().unwrap_or(&self.working_dir);
+                let base = tokio::fs::canonicalize(root).await?;
+                ensure!(
+                    resolved.starts_with(&base) && local_text(&base)? == root,
+                    "交接文件超出原项目目录 {path}"
+                );
+                ensure!(
+                    tokio::fs::metadata(&resolved).await?.is_file(),
+                    "交接证据不是普通文件 {path}"
+                );
+                let mut input = tokio::fs::File::open(&resolved).await?;
+                let mut hash = Sha256::new();
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let n = input.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                }
+                hex::encode(hash.finalize())
+            } else {
+                let root = shell_quote(self.project_root.as_deref().unwrap_or(&self.working_dir));
+                let name = shell_quote(file);
+                let script = format!(
+                    r#"set -e
+CDPATH= cd -P {root}
+test "$(pwd -P)" = {root}
+file=./{name}
+test ! -L "$file" && test -f "$file" || exit 45
+parent=$(CDPATH= cd -P "$(dirname "$file")" && pwd -P)
+base={root}
+case "$parent/" in "${{base%/}}/"*) ;; *) exit 46 ;; esac
+if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$file"; else shasum -a 256 < "$file"; fi"#
+                );
+                let bytes = guest_query(&self.plan.profile_id, connection, &script)
+                    .await
+                    .with_context(|| {
+                        format!("无法核验交接文件 {path}，请检查路径与 SHA-256 工具")
+                    })?;
+                let sha = std::str::from_utf8(&bytes)?
+                    .split_whitespace()
+                    .next()
+                    .context("目标端未返回摘要")?;
+                ensure!(
+                    sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+                    "目标端返回无效的文件摘要"
+                );
+                sha.to_ascii_lowercase()
+            };
+            result.insert(file.clone(), digest);
+        }
+        Ok(result)
+    }
+
+    async fn verify(&self, expected: &FileDigests, connection: Option<&Connection>) -> Result<()> {
+        let files = expected.keys().cloned().collect::<Vec<_>>();
+        let actual = self.digests(&files, connection).await?;
+        for (file, digest) in expected {
+            ensure!(
+                actual.get(file) == Some(digest),
+                "交接文件版本不一致，请核对目标端的 {}",
+                self.file_name(file)
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct RuleSource {
+    pub(crate) choice: super::CoordinatorChoice,
+    pub(crate) root: String,
+    pub(crate) connection: Option<Arc<Connection>>,
+}
+
+impl RuleSource {
+    pub(crate) async fn read(&self) -> Result<Option<String>> {
+        local_agent::read_project_instructions(&self.choice, self.connection.as_deref(), &self.root)
+            .await
+    }
+}
+
+/// A missing mapping remains a valid candidate, so the affected task can
+/// request a directory instead of silently disappearing from the roster.
+pub(crate) fn queue_stamp(
+    store: &BotStore,
+    room: &str,
+    bot: &super::BotDefinition,
+    base: String,
+) -> Result<String> {
+    let room = store
+        .conversations
+        .iter()
+        .find(|r| r.id == room)
+        .context("会话已不存在")?;
+    if room.project_id == super::DEFAULT_PROJECT_ID
+        && room.working_dir.is_empty()
+        && bot.workspace_mode == workspace::WorkspaceMode::Fixed
+    {
+        return Ok(base);
+    }
+    let plan = workspace::plan_for_bot(store, room, bot).ok();
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        &room.project_id,
+        bot.workspace_mode,
+        &bot.project_subdirectory,
+        plan,
+    ))?);
+    Ok(format!("{base}:{}", hex::encode(digest)))
+}
+
+pub(crate) fn short_problem(message: &str) -> String {
+    super::excerpt_head(message, 4096).into_owned()
+}

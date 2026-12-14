@@ -216,7 +216,9 @@ impl Workbench {
         let dm = bot.id.clone();
         let mention = bot.name.clone();
         let directory = bot.id.clone();
+        let workspace = self.bot_workspace_directory(bot, Some(room));
         let (room_id, member_id) = (room.id.clone(), bot.id.clone());
+        let directory_room = room_id.clone();
         col()
             .when(expanded, |el| {
                 el.bg(p.raised).border_y_1().border_color(p.line)
@@ -250,14 +252,23 @@ impl Workbench {
                         .pb(px(12.))
                         .gap(px(5.))
                         .child(panel_metadata("位置", self.bot_route_line(bot, p), 52., p))
-                        .when(!bot.working_dir.is_empty(), |el| {
-                            el.child(panel_metadata(
-                                "目录",
-                                copyable_text(format!("member-{}-directory", bot.id), "复制工作目录", bot.working_dir.clone(), |path| panel_mono(path, 11.5, p.ink)),
-                                52.,
-                                p,
-                            ))
-                        })
+                        .child(panel_metadata(
+                            "目录",
+                            match workspace {
+                                Ok(path) => copyable_text(
+                                    format!("member-{}-directory", bot.id),
+                                    "复制工作目录",
+                                    crate::config::display_path(&path),
+                                    |path| panel_mono(path, 11.5, p.ink),
+                                )
+                                .into_any_element(),
+                                Err(error) => {
+                                    panel_text(error.to_string(), 11.5, p.warn).into_any_element()
+                                }
+                            },
+                            52.,
+                            p,
+                        ))
                         .child(panel_metadata(
                             "CLI",
                             panel_text(bot_model_label(bot), 12., p.ink),
@@ -329,9 +340,12 @@ impl Workbench {
                                     .h(px(22.))
                                     .on_click(cx.listener(
                                         move |view, _, window, cx| {
-                                            if let Err(error) =
-                                                view.open_bot_directory(&directory, window, cx)
-                                            {
+                                            if let Err(error) = view.open_bot_directory_in_room(
+                                                &directory,
+                                                Some(&directory_room),
+                                                window,
+                                                cx,
+                                            ) {
                                                 view.show_bot_ui_error(error, cx);
                                             }
                                         },
@@ -374,6 +388,8 @@ impl Workbench {
         let dm = room.is_some_and(|room| room.direct_bot_id.as_deref() == Some(bot.id.as_str()));
         let presence = self.bot_presence(bot, self.active_bot_conversation());
         let waiting = presence.waiting_task().map(str::to_owned);
+        let workspace = self.bot_workspace_directory(bot, room);
+        let directory_room = room.map(|room| room.id.clone());
         let (edit_intro, edit, dm_bot, directory) = (
             bot.id.clone(),
             bot.id.clone(),
@@ -465,14 +481,28 @@ impl Workbench {
                         panel_profile_section(p)
                             .child(panel_profile_label("执行位置", p))
                             .child(self.bot_route_line(bot, p))
-                            .when(!bot.working_dir.is_empty(), |el| {
-                                el.child(copyable_text("bot-profile-directory", "复制工作目录", bot.working_dir.clone(), |path| panel_mono(path, 11.5, p.dim)))
+                            .child(match workspace {
+                                Ok(path) => copyable_text(
+                                    "bot-profile-directory",
+                                    "复制工作目录",
+                                    crate::config::display_path(&path),
+                                    |path| panel_mono(path, 11.5, p.dim),
+                                )
+                                .into_any_element(),
+                                Err(error) => {
+                                    panel_text(error.to_string(), 11.5, p.warn).into_any_element()
+                                }
                             }),
                     )
                     .child(
                         panel_profile_section(p)
                             .child(panel_profile_label("CLI 与模型", p))
-                            .child(copyable_text("bot-profile-model", "复制 CLI 与模型", bot_model_label(bot), |text| panel_text(text, 12., p.muted)))
+                            .child(copyable_text(
+                                "bot-profile-model",
+                                "复制 CLI 与模型",
+                                bot_model_label(bot),
+                                |text| panel_text(text, 12., p.muted),
+                            ))
                             .when(bot.bypass_permissions, |el| {
                                 let label = if matches!(bot.cli, BotCli::Pi | BotCli::Custom) {
                                     "执行权限 · Bypass 请求"
@@ -610,8 +640,12 @@ impl Workbench {
                         )
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
-                                if let Err(error) = view.open_bot_directory(&directory, window, cx)
-                                {
+                                if let Err(error) = view.open_bot_directory_in_room(
+                                    &directory,
+                                    directory_room.as_deref(),
+                                    window,
+                                    cx,
+                                ) {
                                     view.show_bot_ui_error(error, cx);
                                 }
                             },

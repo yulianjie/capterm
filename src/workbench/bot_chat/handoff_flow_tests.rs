@@ -263,6 +263,8 @@ fn conflicting_serial_owners_hold_dispatch_until_the_coordinator_decides() -> Re
         completed: None,
         outputs: None,
         evidence: None,
+        evidence_files: Vec::new(),
+        target_task_id: None,
         open_items: None,
     };
     assert_eq!(
@@ -279,7 +281,11 @@ fn conflicting_serial_owners_hold_dispatch_until_the_coordinator_decides() -> Re
     assert!(turn.revision_pending());
     assert_eq!(turn.request_version(), 0);
     assert_eq!(turn.effective_request(), SCOPE);
-    assert!(fixture.room().dispatch_paused(&fixture.key.turn));
+    assert!(
+        fixture
+            .room()
+            .task_waits_for_handoff_review(fixture.room().task(&child).unwrap())
+    );
     assert!(
         fixture
             .store
@@ -292,6 +298,7 @@ fn conflicting_serial_owners_hold_dispatch_until_the_coordinator_decides() -> Re
         .turn_mut(&fixture.key.turn)
         .unwrap();
     turn.events.push(TurnEvent {
+        proposal_id: None,
         kind: TurnEventKind::Revision,
         at: 2,
         message: "保留原定只读独审".into(),

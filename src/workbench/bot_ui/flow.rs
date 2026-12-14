@@ -607,7 +607,12 @@ impl Workbench {
         let edit = bot.id.clone();
         let profile = bot.id.clone();
         let room_id = room.map(|room| room.id.clone());
+        let terminal_room = room_id.clone();
         let presence = self.bot_presence(bot, room);
+        let workspace = self
+            .bot_workspace_directory(bot, room)
+            .map(|path| crate::config::display_path(&path))
+            .unwrap_or_else(|error| error.to_string());
         let color = presence.color(p);
         let cli = if bot.default_model.is_empty() {
             bot.cli.label().to_owned()
@@ -659,7 +664,7 @@ impl Workbench {
                         )
                         .when(width >= 1200., |meta| {
                             meta.child(
-                                flow_dm_chip(IconName::Folder, bot.working_dir.clone(), p)
+                                flow_dm_chip(IconName::Folder, workspace, p)
                                     .font_family(Theme::global(cx).mono_font_family.clone()),
                             )
                         })
@@ -678,7 +683,12 @@ impl Workbench {
                 )
                 .flex_shrink_0()
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if let Err(error) = view.open_bot_directory(&terminal, window, cx) {
+                    if let Err(error) = view.open_bot_directory_in_room(
+                        &terminal,
+                        terminal_room.as_deref(),
+                        window,
+                        cx,
+                    ) {
                         view.show_bot_ui_error(error, cx);
                     }
                 })),

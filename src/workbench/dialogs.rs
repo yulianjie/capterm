@@ -34,6 +34,7 @@ pub(super) enum CredentialTarget {
         binding: String,
     },
     BotTerminal {
+        working_dir: String,
         bot_id: String,
         resume: Option<super::bots::BotResume>,
         binding: String,
@@ -414,6 +415,7 @@ impl Workbench {
                             }
                         }
                         CredentialTarget::BotTerminal {
+                            working_dir,
                             bot_id,
                             resume,
                             binding,
@@ -422,6 +424,7 @@ impl Workbench {
                                 bot_id,
                                 resume.clone(),
                                 binding,
+                                working_dir,
                                 &profile,
                                 credential.unwrap(),
                                 window,

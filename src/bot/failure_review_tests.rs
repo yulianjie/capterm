@@ -832,6 +832,9 @@ fn codex_native_thread_is_not_promoted_by_a_late_reply_after_invalidation() -> R
                 description: String::new(),
                 profile_id: LOCAL_PROFILE.into(),
                 working_dir: data.path().to_string_lossy().into_owned(),
+                workspace_mode: Default::default(),
+                project_subdirectory: String::new(),
+                workspace_read_only: false,
                 cli: BotCli::Codex,
                 default_model: String::new(),
                 executable: String::new(),
@@ -929,6 +932,9 @@ fn scenario(
         default_model: String::new(),
         profile_id: LOCAL_PROFILE.into(),
         working_dir: directory.to_string_lossy().into_owned(),
+        workspace_mode: Default::default(),
+        project_subdirectory: String::new(),
+        workspace_read_only: false,
         cli: BotCli::Claude,
         executable: executable.to_string_lossy().into_owned(),
         bypass_permissions: false,
@@ -1264,6 +1270,7 @@ async fn offline_cli_revision_sees_all_work_and_only_latest_user_scope_can_dispa
     let thread = &mut store.conversations[0];
     let main = thread.turn_mut(&turn).unwrap();
     main.events.push(conversation::TurnEvent {
+        proposal_id: None,
         kind: conversation::TurnEventKind::HandoffConflict,
         task_id: Some(task.clone()),
         at: 1,

@@ -54,6 +54,26 @@ impl BotCli {
         )
     }
 
+    pub(crate) fn supports_workspace_read_only(self) -> bool {
+        self == Self::Codex
+    }
+
+    pub(super) fn validate_workspace_permissions(
+        self,
+        bypass: bool,
+        read_only: bool,
+    ) -> Result<()> {
+        if read_only {
+            ensure!(!bypass, "强制只读不能与 Bypass 同时使用。");
+            ensure!(
+                self.supports_workspace_read_only(),
+                "{} 暂不支持强制只读。",
+                self.label()
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn bypass_args(self) -> &'static [&'static str] {
         match self {
             Self::Codex => &["--dangerously-bypass-approvals-and-sandbox"],
@@ -144,6 +164,22 @@ impl BotCli {
         Ok(args)
     }
 
+    pub(crate) fn interactive_resume_args_with_workspace_permissions(
+        self,
+        session_id: &str,
+        model: Option<&str>,
+        bypass: bool,
+        read_only: bool,
+    ) -> Result<Vec<String>> {
+        self.validate_workspace_permissions(bypass, read_only)?;
+        // The interactive CLI can select a different sandbox after startup.
+        ensure!(
+            !read_only,
+            "强制只读任务请在工作台中继续，无法在终端中接管原生会话。"
+        );
+        self.interactive_resume_args(session_id, model, bypass)
+    }
+
     pub(crate) fn invocation(
         self,
         executable: &str,
@@ -152,6 +188,21 @@ impl BotCli {
         bypass: bool,
         input: Vec<u8>,
     ) -> Result<NativeInvocation> {
+        self.invocation_with_workspace_permissions(
+            executable, session_id, model, bypass, false, input,
+        )
+    }
+
+    pub(crate) fn invocation_with_workspace_permissions(
+        self,
+        executable: &str,
+        session_id: Option<&str>,
+        model: Option<&str>,
+        bypass: bool,
+        read_only: bool,
+        input: Vec<u8>,
+    ) -> Result<NativeInvocation> {
+        self.validate_workspace_permissions(bypass, read_only)?;
         let executable = executable.trim();
         let executable = if executable.is_empty() {
             self.executable()
@@ -193,6 +244,10 @@ impl BotCli {
             Self::Custom => (&[][..], ""),
         };
         let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_owned()).collect();
+        if read_only {
+            // exec owns --sandbox, including for its resume subcommand.
+            args.extend(["--sandbox".into(), "read-only".into()]);
+        }
         if bypass {
             // Codex's flag belongs to the root command, including exec resume.
             let index = if self == Self::Codex { 0 } else { args.len() };
@@ -210,6 +265,35 @@ impl BotCli {
         if let Some(session_id) = session_id {
             args.push(resume_flag.to_owned());
             args.push(session_id);
+        }
+        if read_only {
+            // Restate approvals on every execution so a saved session cannot
+            // restore an interactive approval policy. Execpolicy and auxiliary
+            // tools can otherwise execute outside the command sandbox.
+            args.extend(
+                [
+                    "--ignore-rules",
+                    "-c",
+                    "approval_policy=\"never\"",
+                    "-c",
+                    "web_search=\"disabled\"",
+                ]
+                .map(str::to_owned),
+            );
+            for feature in [
+                "apps",
+                "plugins",
+                "hooks",
+                "multi_agent",
+                "multi_agent_v2",
+                "browser_use",
+                "computer_use",
+                "image_generation",
+                "workspace_dependencies",
+                "request_permissions_tool",
+            ] {
+                args.extend(["-c".to_owned(), format!("features.{feature}=false")]);
+            }
         }
         if let Some(model) = model.filter(|_| !matches!(self, Self::Dsh | Self::Custom)) {
             args.push("--model".to_owned());
@@ -315,4 +399,69 @@ fn dsh_model_patch(model: &str) -> Result<String> {
         "config": { "provider": provider, "model": model },
     }])
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = "48f2c42d-2b55-4aef-bf00-ca621a880490";
+
+    #[test]
+    fn codex_file_sandbox_is_explicit_for_start_and_resume() -> Result<()> {
+        for session in [None, Some(SESSION)] {
+            let run = BotCli::Codex.invocation_with_workspace_permissions(
+                "codex",
+                session,
+                Some("gpt-6.3-astra"),
+                false,
+                true,
+                Vec::new(),
+            )?;
+            let args = &run.args;
+            let sandbox = args.iter().position(|arg| arg == "--sandbox").unwrap();
+            assert_eq!(args[sandbox + 1], "read-only");
+            assert!(args.iter().any(|arg| arg == "approval_policy=\"never\""));
+            assert!(args.iter().any(|arg| arg == "--ignore-rules"));
+            assert!(args.iter().any(|arg| arg == "features.hooks=false"));
+            assert!(!args.iter().any(|arg| arg == "--ignore-user-config"));
+            assert!(!args.iter().any(|arg| arg.contains("bypass")));
+            assert!(run.permission_env.is_none());
+            if session.is_some() {
+                let resume = args.iter().position(|arg| arg == "resume").unwrap();
+                assert!(sandbox < resume);
+                assert_eq!(args[resume + 1], SESSION);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_rejects_bypass_unsupported_cli_and_interactive_resume() {
+        for (cli, bypass) in [
+            (BotCli::Codex, true),
+            (BotCli::Claude, false),
+            (BotCli::OpenCode, false),
+            (BotCli::Pi, false),
+            (BotCli::Dsh, false),
+            (BotCli::Custom, false),
+        ] {
+            assert!(
+                cli.invocation_with_workspace_permissions(
+                    cli.executable(),
+                    None,
+                    None,
+                    bypass,
+                    true,
+                    Vec::new(),
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            BotCli::Codex
+                .interactive_resume_args_with_workspace_permissions(SESSION, None, false, true)
+                .is_err()
+        );
+    }
 }

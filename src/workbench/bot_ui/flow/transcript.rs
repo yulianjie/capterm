@@ -512,7 +512,10 @@ impl Workbench {
                     + usize::from(task.question.as_ref().is_some_and(|q| q.answer.is_some()))
             })
             .sum::<usize>();
-        let summary = if active {
+        let coordinator_resume = self.coordinator_resume_label(room, turn);
+        let summary = if coordinator_resume.is_some() {
+            format!("主助手已暂停 · {done} 项任务完成")
+        } else if active {
             if waits == 0 {
                 format!("运行中 {}", flow_elapsed(turn.started_at, None))
             } else {
@@ -572,18 +575,18 @@ impl Workbench {
                 )
             });
         let key = TurnKey::new(&room.id, &turn.id);
-        let resume_label = if self.revision_held(&key) {
-            Some("重试调整")
-        } else if !room.archived && tasks.iter().any(|t| t.restorable()) {
-            Some("恢复队列")
-        } else if !room.archived
-            && turn.revision_pending()
-            && turn.status == BotRunStatus::Interrupted
-        {
-            Some("恢复调整")
-        } else {
-            None
-        };
+        let resume_label = coordinator_resume.or_else(|| {
+            if !room.archived && tasks.iter().any(|t| t.restorable()) {
+                Some("恢复队列")
+            } else if !room.archived
+                && turn.revision_pending()
+                && turn.status == BotRunStatus::Interrupted
+            {
+                Some("恢复调整")
+            } else {
+                None
+            }
+        });
         let resume = resume_label.map(|label| {
             let key = key.clone();
             flow_link(format!("{id}-resume"), label, IconName::RotateCcw, p).on_click(cx.listener(
@@ -803,7 +806,7 @@ impl Workbench {
             .events
             .iter()
             .enumerate()
-            .filter(|(_, event)| event.kind != TurnEventKind::Plan)
+            .filter(|(_, event)| event.kind != TurnEventKind::Plan && event.kind.visible())
         {
             events.push((event.at, TurnEntry::System(index, event)));
         }

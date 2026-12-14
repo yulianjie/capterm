@@ -93,11 +93,15 @@ fn graph_links<'a>(tasks: &[&'a BoardTask]) -> Vec<(&'a str, &'a str, GraphLink)
         for id in &task.depends_on {
             links.push((id.as_str(), task.id.as_str(), GraphLink::Dependency));
         }
-        // Inspect creates a refresh job. The requester is the original task.
-        if let (Some(source), Some(target)) =
-            (task.parent_task_id(), task.inspect_target.as_deref())
-        {
-            links.push((source, target, GraphLink::Inspect));
+        let legacy_inspect = task.parent_task_id().zip(task.inspect_target.as_deref());
+        let current_inspections = task
+            .inspection_targets()
+            .map(|target| (task.id.as_str(), target));
+        for (source, target) in current_inspections.chain(legacy_inspect) {
+            let link = (source, target, GraphLink::Inspect);
+            if !links.contains(&link) {
+                links.push(link);
+            }
         }
         for id in &task.interrupted_by {
             links.push((id.as_str(), task.id.as_str(), GraphLink::Interrupt));
@@ -113,6 +117,9 @@ fn graph_task_activity(
 ) -> (String, Option<String>) {
     let summary = match task.status {
         TaskStatus::Running if task.withdrawn.is_some() => "正在停止，等待回执".to_owned(),
+        TaskStatus::Running | TaskStatus::Queued if task.has_queued_board_read() => {
+            "等待补查".to_owned()
+        }
         TaskStatus::Running => {
             let run = task.run_id.as_deref().and_then(|id| {
                 room.runs
@@ -327,7 +334,10 @@ impl<'a> CallGraph<'a> {
             }
         }
         if tasks.iter().any(|t| {
-            !t.depends_on.is_empty() || t.inspect_target.is_some() || !t.interrupted_by.is_empty()
+            !t.depends_on.is_empty()
+                || t.inspect_target.is_some()
+                || t.inspection_targets().next().is_some()
+                || !t.interrupted_by.is_empty()
         }) {
             graph.width += 34.;
             graph.height += 8.;
@@ -1142,6 +1152,55 @@ mod call_graph_tests {
                 .nodes
                 .iter()
                 .any(|n| n.task.is_some_and(|t| t.id == "refresh"))
+        );
+    }
+
+    #[test]
+    fn same_task_inspections_link_the_original_task_without_a_refresh_node() {
+        let mut state = serde_json::to_value(room()).unwrap();
+        let tasks = state["tasks"].as_array_mut().unwrap();
+        tasks.retain(|task| task["id"] != "refresh");
+        let inspecting = tasks
+            .iter_mut()
+            .find(|task| task["id"] == "sender")
+            .unwrap();
+        inspecting["inspection_history"] = json!(["target"]);
+        inspecting["board_read"] = json!({"run_id":"run","target":"second-peer","queued":true});
+        tasks.push(json!({
+            "id":"second-peer", "turn_id":"first", "request":"check", "status":"succeeded",
+            "created_at":3, "bot_id":"b", "bot_name":"B", "caller":{"kind":"coordinator"}
+        }));
+        let room: BotConversation = serde_json::from_value(state).unwrap();
+        let tasks = room
+            .tasks
+            .iter()
+            .filter(|task| task.turn_id == "first")
+            .map(Arc::as_ref)
+            .collect::<Vec<_>>();
+        let checked = graph_links(&tasks)
+            .into_iter()
+            .filter(|&(_, _, kind)| kind == GraphLink::Inspect)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            checked,
+            [
+                ("sender", "target", GraphLink::Inspect),
+                ("sender", "second-peer", GraphLink::Inspect)
+            ]
+        );
+        let graph = CallGraph::new(&tasks, &Default::default(), false);
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.task.is_some())
+                .count(),
+            3
+        );
+        assert_eq!(
+            graph_task_activity(&room, room.task("sender").unwrap(), true).0,
+            "等待补查"
         );
     }
 

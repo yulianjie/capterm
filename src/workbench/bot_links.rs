@@ -37,9 +37,11 @@ impl Workbench {
         let profile = if crate::bot::on_device(&bot.profile_id) {
             None
         } else {
-            Some(self.bot_profile(&bot.profile_id)?)
+            let mut profile = self.bot_profile(&bot.profile_id)?.clone();
+            self.settings.resolve_jump_references(&mut profile);
+            Some(profile)
         };
-        if !run.matches_binding(bot, profile).ok()? {
+        if !run.matches_binding(bot, profile.as_ref()).ok()? {
             return None;
         }
         Some(LinkOrigin {

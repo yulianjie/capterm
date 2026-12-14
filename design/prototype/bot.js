@@ -16,6 +16,7 @@
   const review = P.get('review');
   const interrupted = SCENE === 'done' && review === 'interrupted';
   const approvalReview = SCENE === 'group' && review === 'approval';
+  const decisionReview = SCENE === 'done' && review === 'decision';
 
   /* ============ 小工具 ============ */
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -30,9 +31,12 @@
   const projects = [
     { id: 'default', name: '默认项目' },
     { id: 'capterm', name: 'CapTerm', environment: '本机', directory: 'C:\\Projects\\CapTerm' },
-    { id: 'shop-api', name: 'shop-api', environment: 'WSL · Ubuntu', directory: '/home/dev/projects/shop-api' }
+    { id: 'shop-api', name: 'shop-api', environment: 'WSL · Ubuntu', directory: '/home/dev/projects/shop-api',
+      mappings: { 'SSH · db-staging': '/opt/shop-api' } }
   ];
   const projectEnvironments = ['本机', 'WSL · Ubuntu', 'SSH · db-staging', 'SSH · npu-01'];
+  const directoryModes = { project: '跟随项目', subdir: '项目子目录', fixed: '固定目录' };
+  const accessModes = { default: 'CLI 默认', bypass: 'Bypass', readOnly: 'Codex 文件只读沙箱' };
   const emptyRoom = { title: '', members: [], created: true };
   const catalogProject = P.get('project');
   for (const c of convs) {
@@ -82,6 +86,7 @@
       if (!b.coordinator && b.state !== 'offline') { b.state = 'idle'; b.stateText = '待命 · ' + b.where; }
     }
     Object.assign(featuredConversation, { status: 'done', time: '09:29', preview: '主助手：v0.2.2 已部署到 staging，冒烟测试 24 项通过' });
+    if (decisionReview) Object.assign(featuredConversation, { status: 'interrupted', preview: '主助手决策已暂停 · 6 项任务完成' });
     if (interrupted) {
       Object.assign(featuredConversation, {
         title: '发布 shop-api v0.2.2 · 核对远端进程与复测记录',
@@ -111,6 +116,13 @@
     { id: 12, title: 'bf16 精度比对', owner: 'opsdev', caller: 'coord', status: 'done', elapsed: '6:02', conv: '算子 bf16 支持', report: '助手报告：已完成 · 36 组全部通过' },
     { id: 9, title: 'add_custom tiling 设计', owner: 'opsdev', caller: 'coord', status: 'done', elapsed: '11:40', conv: '算子 bf16 支持', report: '助手报告：已完成 · 设计写入 docs/tiling.md' }
   ];
+  [...tasks, ...dmTasks, ...D.earlierTasks].forEach((task) => {
+    if (task.status !== 'queued') {
+      const bot = bots[task.owner];
+      task.location = fullTaskLocation(bot);
+      task.locationShort = compactTaskLocation(bot);
+    }
+  });
   const listTasks = () => (SCENE === 'dm' ? dmTasks : tasks);
   const T = (id) => listTasks().find((t) => t.id === id) || tasks.find((t) => t.id === id) || D.earlierTasks.find((t) => t.id === id);
 
@@ -139,7 +151,7 @@
     const cells = m.map((id, i) => `<i data-tone="${bots[id].tone}"${m.length === 3 && i === 0 ? ' style="grid-row:span 2"' : ''}>${bots[id].avatarImage ? avatarPicture(bots[id].avatarImage, '') : bots[id].initial.charAt(0)}</i>`).join('');
     return `<span class="gav${size === 32 ? ' s32' : ''}" style="${style}">${cells}${badge || ''}</span>`;
   }
-  const convIcon = (s) => (s === 'waiting' ? st('waiting', false) : s === 'running' ? st('running', false) : s === 'failed' ? st('failed', false) : '');
+  const convIcon = (s) => ['waiting', 'running', 'failed', 'interrupted'].includes(s) ? st(s, false) : '';
   function route(b) {
     if (b.coordinator) return `<span class="mroute"><span class="rhop origin">${ic('folder')}${esc(room().environment || '本机')}</span></span>`;
     if (b.kind !== 'ssh') return `<span class="mroute"><span class="rhop origin">${ic(b.kind === 'wsl' ? 'square-terminal' : 'laptop')}${esc(b.host)}</span></span>`;
@@ -147,8 +159,12 @@
       ? `<span class="rhop origin">${ic('laptop')}${h}</span>`
       : `<span class="rleg"><span class="rseg"></span><span class="rhop${i === b.route.length - 1 ? ' target' : ''}"><span class="nd"></span>${h}</span></span>`)).join('')}</span>`;
   }
-  const locOf = (b) => (b.kind === 'ssh' ? `${b.where}:${b.dir}` : b.kind === 'wsl' ? `WSL:${b.dir}` : b.dir);
-  const fullLoc = (b) => (b.kind === 'ssh' ? `${b.host}:${b.dir}` : b.kind === 'wsl' ? `WSL · ${b.dir}` : `本机 · ${b.dir}`);
+  function compactTaskLocation(bot) {
+    return bot.kind === 'ssh' ? `${bot.where}:${bot.dir}` : bot.kind === 'wsl' ? `WSL:${bot.dir}` : bot.dir;
+  }
+  function fullTaskLocation(bot) {
+    return bot.kind === 'local' ? `本机 · ${bot.dir}` : `${bot.host} · ${bot.dir}`;
+  }
 
   /* ============ 尺寸档位与面板形态（bot.md 第 7 节） ============ */
   const TIERS = ['xs', 's', 'm', 'l', 'xl'];
@@ -199,6 +215,7 @@
     zoom: null, pan: { x: 0, y: 0 },
     gfull: false, pzoom: false,
     takeovers: new Set(),
+    decisionResumed: false,
     dlg: SCENE === 'new' ? 'new' : P.get('dialog') === 'settings' && SCENE !== 'dm' ? 'settings' : null,
     menu: null
   };
@@ -355,6 +372,7 @@
             title="${esc(p.directory ? p.name + ' · ' + p.environment + ' · ' + p.directory : p.name)}">
             ${ic(open ? 'chevron-down' : 'chevron-right', 'xs')}${ic(open ? 'folder-open' : 'folder', 'sm')}<span>${esc(p.name)}</span>
           </button>
+          ${p.directory ? `<button class="icon-btn sm project-action" data-act="project-mappings" data-project="${p.id}" title="工作目录映射 · ${esc(p.name)}" aria-label="工作目录映射 · ${esc(p.name)}">${ic('settings', 'sm')}</button>` : ''}
           <button class="icon-btn sm project-action" data-act="new" data-project="${p.id}" title="新建协作会话 · ${esc(p.name)}">${ic('plus', 'sm')}</button>
           <button class="icon-btn sm project-action" data-act="archive-toggle" data-project="${p.id}" title="${archiveLabel} · ${esc(p.name)}" aria-pressed="${archived}">${ic(archived ? 'arrow-left' : 'archive', 'sm')}</button>
         </div>
@@ -449,6 +467,10 @@
     if (SCENE === 'dm' || S.stripGone || room().created || room().archived) { el.className = 'strip'; el.innerHTML = ''; return; }
     if (SCENE === 'done') {
       el.className = 'strip';
+      if (decisionReview && !S.decisionResumed) {
+        el.innerHTML = `<div class="strip-h"><span class="run waiting">${ic('circle-pause')}第 3 轮 · 决策暂停</span><span class="summary">6 项任务完成</span><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
+        return;
+      }
       const status = interrupted ? 'failed' : 'done';
       el.innerHTML = `<div class="strip-h"><span class="run ${status}">${ic(ST[status][0])}第 3 轮${ST[status][1]}</span><span class="summary">6 项任务 · 5 位助手 · 用时 14 分 08 秒</span><button class="linkbtn" data-act="goto-synth">查看汇总</button><span class="sp"></span><button class="icon-btn sm" data-act="strip-close" title="关闭，下一轮开始时再出现">${ic('x', 'sm')}</button></div>`;
       return;
@@ -505,7 +527,13 @@
   };
   function turnSum(n) {
     const t = TURNS[n];
-    const meta = n === 3 ? (LIVE ? (approvalReview && !S.answered ? '1 项等待你' : S.answered ? '运行中 03:12' : '运行中 03:12 · 1 项等待你') : interrupted ? '5 项任务完成 · 用时 14 分 08 秒' : '6 项任务全部完成 · 用时 14 分 08 秒') : t.meta;
+    let meta = t.meta;
+    if (n === 3) {
+      if (LIVE) meta = approvalReview && !S.answered ? '1 项等待你' : S.answered ? '运行中 03:12' : '运行中 03:12 · 1 项等待你';
+      else if (interrupted) meta = '5 项任务完成 · 用时 14 分 08 秒';
+      else if (decisionReview && !S.decisionResumed) meta = '6 项任务完成 · 决策暂停';
+      else meta = '6 项任务全部完成 · 用时 14 分 08 秒';
+    }
     return `<button class="turn-sum" data-key="turn${n}" data-act="turn" data-turn="${n}" title="展开第 ${n} 轮">${ic('chevron-right', 'chev')}<b>第 ${n} 轮</b><span class="tx">你：${esc(t.ask)}</span><span class="avg">${t.bots.map((id) => av(id, 16)).join('')}</span><span class="meta">${meta}</span></button>`;
   }
   const turnSep = (n) => `<div class="turn-sep" data-key="sep${n}"><button data-act="turn" data-turn="${n}" title="收起第 ${n} 轮">${ic('chevron-right', 'chev')}第 ${n} 轮 · ${TURNS[n].time}</button></div>`;
@@ -578,7 +606,7 @@
       ? `${st('waiting', false)}<span class="now caution-text">等待你回答</span><button class="linkbtn" data-act="goto-ask">跳到问题 ${ic('arrow-down', 'xs')}</button>`
       : `${st('running', false)}<span class="now" ${preview(w.now)}>${esc(w.now)}</span>`;
     return `<div data-work="${id}" class="card work ${t.status}${sel ? ' sel' : ''}${all ? ' all' : ''}">
-      <div class="card-h">${head}<span class="sp"></span><span class="loc" ${preview(fullLoc(b))}>${esc(locOf(b))}</span><span class="tm">${t.elapsed}</span></div>
+      <div class="card-h">${head}<span class="sp"></span><span class="loc" ${preview(t.location || fullTaskLocation(b))}>${esc(t.locationShort || compactTaskLocation(b))}</span><span class="tm">${t.elapsed}</span></div>
       ${wlines(all ? w.all : w.lines, all)}
       <div class="card-f">
         ${w.all ? `<button class="btn xs ghost" data-act="work-all" data-task="${id}">${ic('chevron-right', 'xs chev')}${all ? '只看最近 3 条' : `展开全部动态（${w.total} 条）`}</button>` : `<span class="muted cnt-note">最近 3 条 · 共 ${w.total} 条</span>`}
@@ -654,6 +682,10 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
     if (interrupted) {
       h += `<div class="sysline" data-key="ssh-closed">${ic('info')}<span class="tx">SSH 通道意外关闭。请核对任务锁和远端进程的退出状态，并在确认没有未完成的写入后检查扫描目录。日志和已有扫描结果可在任务详情中查看。</span>${room().archived ? '' : `<button class="linkbtn" data-act="retry-task" data-task="26">${ic('rotate-ccw')}重新运行</button>`}</div>`;
     }
+    if (decisionReview && !S.decisionResumed) {
+      h += `<div class="sysline" data-key="decision-pause">${ic('info')}<span class="tx caution-text">主助手决策已暂停。这次汇总的送达或完成状态未知。已有 6 项任务及证据保留在任务板中。</span><button class="linkbtn" data-act="continue-decision">${ic('rotate-ccw', 'sm')}核对后继续决策</button></div>`;
+      return h;
+    }
     h += msg('syn', 'coord', {
       time: '09:29:08',
       cards: synthCard({
@@ -663,7 +695,7 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
         rows: [
           [21, '迁移 0042 改为分批回填，6 分 12 秒完成，未锁表'],
           [22, '镜像 registry.example.test/shop/api:0.2.2，128 项单测通过'],
-          [26, '没有高危漏洞，2 个中危已记入 docs/security/v0.2.2.md'],
+          [26, interrupted ? '扫描未确认完成，查看远端进程和落盘记录' : '没有高危漏洞，2 个中危已记入 docs/security/v0.2.2.md'],
           [23, 'staging 部署完成，3/3 副本健康'],
           [24, '冒烟测试 24 项通过'],
           [25, interrupted ? '已核对发布说明和本轮的落盘结果，补齐了镜像构建、测试设备队列和上线验证的记录。完整文件在 docs/releases/v0.2.2.md，仍有两处描述待审阅。' : '发布说明草稿 docs/releases/v0.2.2.md，2 处待确认']
@@ -1033,7 +1065,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         <dt>状态</dt><dd>${st(t.status)}${description ? `<span class="muted detail-status">${esc(description)}</span>` : ''}</dd>
         <dt>负责</dt><dd><span class="detail-owner">${taskAvatar(t, 16)}<span>${esc(b.name)}</span></span><button class="linkbtn" data-act="task-avatar-menu" data-task="${id}">更换头像</button></dd>
         <dt>发起</dt><dd>${caller}</dd>
-        <dt>位置</dt><dd class="mono">${esc(fullLoc(b))}</dd>
+        <dt>位置</dt><dd class="mono">${esc(t.location || fullTaskLocation(b))}</dd>
         <dt>模型</dt><dd>${esc(b.cli)} · ${esc(b.model)}<span class="muted">助手默认</span></dd>
         <dt>时间</dt><dd>${time}</dd>
         ${SESS[id] && SESS[id] !== '—' ? `<dt>会话</dt><dd class="mono">${SESS[id]}<button class="icon-btn copy" title="复制原生会话 ID">${ic('copy', 'xs')}</button></dd>` : ''}
@@ -1154,8 +1186,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
 
   /* ============ 浮层：会话表单、放大 ============ */
-  function directoryField(directory = '', isProject = false) {
-    return `<div><label class="fl" for="room-directory">${isProject ? '项目文件夹' : '工作目录<small>可选</small>'}</label>
+  function directoryField(directory = '', isProject = false, label) {
+    return `<div><label class="fl" for="room-directory">${label || (isProject ? '项目文件夹' : '工作目录<small>可选</small>')}</label>
       <div class="room-path"><label class="field lg mono"><input id="room-directory" placeholder="${isProject ? '当前运行环境中的绝对路径' : '留空时使用临时目录'}" value="${esc(directory)}" aria-describedby="room-directory-error" ${isProject ? 'required' : ''}></label><button class="btn" data-act="room-browse">浏览…</button></div>
       <div id="room-directory-error" class="hint danger-text" role="alert" hidden>请输入当前运行环境中的绝对路径。</div></div>`;
   }
@@ -1180,6 +1212,42 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       </div>
       <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="project-save">添加项目</button></div>
     </div>`;
+  }
+
+  function mappingDialog() {
+    const p = project(S.mappingProject);
+    const environments = projectEnvironments.filter((env) => env !== p.environment);
+    const selected = environments.find((env) => p.mappings?.[env]) || environments[0];
+    const directory = directoryField(p.mappings?.[selected] || '', true, '目标项目根目录');
+    return `<div class="dialog ng room-settings" role="dialog" aria-modal="true" aria-labelledby="mapping-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="mapping-title">工作目录映射</div></div><button class="icon-btn" data-act="dlg-close" title="关闭 (Esc)">${ic('x')}</button></div>
+      <div class="dlg-body">
+        ${projectContext(p)}
+        <div><label class="fl" for="room-environment">执行环境</label><select class="field lg" id="room-environment">${environments.map((env) => `<option${env === selected ? ' selected' : ''}>${esc(env)}</option>`).join('')}</select></div>
+        ${directory}
+        <div class="hint">助手从这里读取项目文件。请确认目标端已有所需项目和证据。</div>
+      </div>
+      <div class="dlg-foot"><button class="btn ghost" data-act="mapping-clear"${p.mappings?.[selected] ? '' : ' hidden'}>清除映射</button><span class="sp"></span><button class="btn" data-act="dlg-close">取消</button><button class="btn primary" data-act="mapping-save">保存</button></div>
+    </div>`;
+  }
+
+  function openMappingDialog(projectId, environment) {
+    S.mappingProject = projectId;
+    S.dlg = 'mapping';
+    renderLayer();
+    const select = $('#room-environment');
+    if (environment && Array.from(select.options).some((option) => option.value === environment)) {
+      select.value = environment;
+      updateMappingDirectory();
+    }
+    select.focus();
+  }
+
+  function updateMappingDirectory() {
+    const existing = project(S.mappingProject).mappings?.[$('#room-environment').value];
+    $('#room-directory').value = existing || '';
+    $('#room-directory-error').hidden = true;
+    $('[data-act="mapping-clear"]').hidden = !existing;
   }
 
   function newDialog() {
@@ -1221,6 +1289,38 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const draft = S.assistantDraft;
     return `<span class="av s40" data-tone="${esc(draft.tone || 'indigo')}">${draft.avatarImage ? avatarPicture(draft.avatarImage, '助手头像预览') : esc(Array.from(draft.name.trim())[0] || '助')}</span>`;
   }
+
+  function validProjectSubdirectory(directory) {
+    const path = directory.trim();
+    return Boolean(path && !/^(?:[\\/]|[a-z]:|~)/i.test(path) && !path.split(/[\\/]/).includes('..'));
+  }
+
+  function assistantDirectoryField() {
+    const { dir, directoryMode, where } = S.assistantDraft;
+    const p = project();
+    const environment = where === '本机' || where.startsWith('WSL · ') ? where : 'SSH · ' + where;
+    const root = p.environment === environment ? p.directory : p.mappings?.[environment];
+    const hint = !p.directory
+      ? '文件夹项目使用项目绑定。默认项目未设置工作目录时沿用助手目录。'
+      : root ? `当前项目 · ${root}` : '当前项目尚未为此执行环境配置工作目录映射。';
+    if (directoryMode === 'project') return `<div class="hint">${esc(hint)}</div>`;
+    const isFixed = directoryMode === 'fixed';
+    return `<div>
+      <label class="fl" for="assistant-dir">${isFixed ? '目录路径' : '项目内相对路径'}</label>
+      <div class="room-path">
+        <label class="field lg mono"><input id="assistant-dir" name="dir" value="${esc(dir)}" placeholder="${isFixed ? '选择助手的工作目录' : '例如 operators/cummin'}" aria-describedby="assistant-dir-error"${isFixed ? ' readonly' : ''}></label>
+        ${isFixed ? '<button class="btn" data-act="room-browse" data-directory-input="assistant-dir">浏览…</button>' : ''}
+      </div>
+      <div id="assistant-dir-error" class="hint danger-text" role="alert" hidden>请输入项目内的相对路径。</div>
+    </div>`;
+  }
+
+  function assistantAccessField() {
+    const draft = S.assistantDraft;
+    const supportsReadOnly = /^codex(?: cli)?$/i.test(draft.cli.trim());
+    return `<label class="fl" for="assistant-access">执行权限</label><select class="field lg" id="assistant-access" name="access">${Object.entries(accessModes).map(([mode, label]) =>
+      `<option value="${mode}"${mode === draft.access ? ' selected' : ''}${mode === 'readOnly' && !supportsReadOnly ? ' disabled' : ''}>${label}</option>`).join('')}</select>`;
+  }
   function assistantFormDialog() {
     const draft = S.assistantDraft;
     const title = draft.id ? '编辑助手' : '新建助手';
@@ -1232,8 +1332,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
           <div class="assistant-avatar-actions"><div data-assistant-avatar>${assistantAvatarPreview()}</div><button class="btn" data-act="assistant-avatar-file">${ic('folder-open', 'sm')}选择图片…</button><button class="btn ghost" data-act="assistant-avatar-reset" ${draft.avatarImage ? '' : 'hidden'}>恢复默认头像</button></div>
           <div class="hint">PNG、JPG 或 WebP，最多 8 MiB。</div></div>
         ${field('where', '运行环境', draft.where)}
-        ${field('dir', '工作目录', draft.dir, '选择助手的工作目录')}
+        <div><label class="fl" for="assistant-directory-mode">目录模式</label><select class="field lg" id="assistant-directory-mode" name="directoryMode">${Object.entries(directoryModes).map(([mode, label]) => `<option value="${mode}"${mode === draft.directoryMode ? ' selected' : ''}>${label}</option>`).join('')}</select></div>
+        <div id="assistant-directory-field">${assistantDirectoryField()}</div>
         <div class="row2">${field('cli', 'CLI', draft.cli)}${field('model', '默认模型', draft.model)}</div>
+        <div id="assistant-access-field">${assistantAccessField()}</div>
         ${field('name', '助手名称', draft.name, '例如 部署助手')}
         ${field('role', '角色', draft.role, '例如 发布验证')}
         <div><label class="fl" for="assistant-tone">默认头像颜色</label><select class="field lg" id="assistant-tone" name="tone">${Object.entries(ASSISTANT_COLORS).map(([key, value]) => `<option value="${key}" ${draft.tone === key ? 'selected' : ''}>${value}</option>`).join('')}</select></div>
@@ -1245,7 +1347,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
 
   function openAssistantForm(id, sample = false) {
     closeMenu();
-    S.assistantDraft = id ? { ...bots[id] } : { name: '', role: '', where: '本机', dir: '', cli: 'Codex CLI', model: '', tone: 'indigo', desc: '' };
+    S.assistantDraft = id ? { directoryMode: 'fixed', access: 'default', ...bots[id] } : {
+      name: '', role: '', where: '本机', dir: '', directoryMode: 'project', cli: 'Codex CLI', model: '', access: 'default', tone: 'indigo', desc: ''
+    };
     if (sample) S.assistantDraft.avatarImage = '../icon/archive/captain-cap.png';
     S.dlg = 'assistant';
     renderLayer();
@@ -1295,12 +1399,17 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     input.click();
   }
 
-  function roomDirectoryPicker() {
-    const environment = $('#room-environment')?.value || room().environment || '本机';
+  function roomDirectoryPicker(trigger) {
+    const input = $('#' + (trigger.dataset.directoryInput || 'room-directory'));
+    const assistantEnvironment = S.assistantDraft?.where;
+    const environment = $('#room-environment')?.value
+      || (assistantEnvironment && assistantEnvironment !== '本机' && !assistantEnvironment.startsWith('WSL') ? 'SSH · ' + assistantEnvironment : assistantEnvironment)
+      || room().environment || '本机';
     const paths = environment === '本机' ? ['C:\\Projects', 'C:\\Projects\\shop-api', 'C:\\Projects\\CapTerm']
       : environment.startsWith('SSH') ? ['/srv', '/srv/shop-api', '/opt/shop/migrations']
         : ['/home/dev/projects', '/home/dev/projects/shop-api', '/home/dev/projects/capterm'];
-    const current = $('#room-directory').value.trim() || paths[0];
+    const current = input.value.trim() || paths[0];
+    S.directoryPicker = { input, trigger };
     $('.ng', $('#layer')).inert = true;
     $('#layer').insertAdjacentHTML('beforeend', `<div class="room-picker-layer"><div class="dialog room-picker ng" role="dialog" aria-modal="true" aria-labelledby="room-picker-title">
       <div class="dlg-head"><div class="tt"><div class="dlg-title" id="room-picker-title">选择工作目录</div></div><button class="icon-btn" data-act="room-browse-close" title="关闭 (Esc)">${ic('x')}</button></div>
@@ -1313,7 +1422,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function closeRoomDirectoryPicker() {
     $('.room-picker-layer').remove();
     $('.ng', $('#layer')).inert = false;
-    $('[data-act="room-browse"]').focus();
+    S.directoryPicker.trigger.focus();
+    S.directoryPicker = null;
   }
 
   function checkedDirectory(environment, p = project()) {
@@ -1367,6 +1477,18 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     selectRoom(null, id);
   }
 
+  function savePrototypeMapping(clear = false) {
+    const p = project(S.mappingProject);
+    const environment = $('#room-environment').value;
+    const directory = clear ? '' : checkedDirectory(environment, p);
+    if (directory === null) return;
+    p.mappings ||= {};
+    if (clear) delete p.mappings[environment];
+    else p.mappings[environment] = directory;
+    closeForm();
+    $('[data-act="project-mappings"][data-project="' + p.id + '"]')?.focus();
+  }
+
   function savePrototypeRoom(create) {
     const p = project(create ? S.newProject : S.project);
     const environment = p.environment || $('#room-environment')?.value || room().environment || '本机';
@@ -1404,7 +1526,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       layer.dataset.form = S.dlg;
       layer.className = 'layer open';
       const dialog = S.dlg === 'settings' ? settingsDialog : S.dlg === 'assistant' ? assistantFormDialog
-        : S.dlg === 'project' ? projectDialog : newDialog;
+        : S.dlg === 'project' ? projectDialog : S.dlg === 'mapping' ? mappingDialog : newDialog;
       layer.innerHTML = dialog();
       return;
     }
@@ -1646,6 +1768,15 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     },
     'project-new': () => { closeMenu(); S.dlg = 'project'; renderLayer(); $('#project-name').focus(); },
     'project-save': savePrototypeProject,
+    'project-mappings': (a) => openMappingDialog(a.dataset.project),
+    'mapping-save': () => savePrototypeMapping(),
+    'mapping-clear': () => savePrototypeMapping(true),
+    'continue-decision': () => {
+      S.decisionResumed = true;
+      Object.assign(featuredConversation, { status: 'done', preview: '主助手：冒烟测试 24 项通过' });
+      renderAll();
+      jumpLatest();
+    },
     'archive-toggle': (a) => {
       const id = a.dataset.project;
       if (!S.archivedProjects.delete(id)) S.archivedProjects.add(id);
@@ -1684,8 +1815,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'room-browse-close': closeRoomDirectoryPicker,
     'room-pick-path': (a) => { $('#room-picked-path').value = a.dataset.path; },
     'room-browse-use': () => {
-      $('#room-directory').value = $('#room-picked-path').value.trim();
-      $('#room-directory-error').hidden = true;
+      const { input } = S.directoryPicker;
+      input.value = $('#room-picked-path').value.trim();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       closeRoomDirectoryPicker();
     },
     'room-create': () => savePrototypeRoom(true),
@@ -1722,6 +1854,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'assistant-avatar-reset': () => updateAssistantAvatar(null),
     'assistant-save': () => {
       const draft = S.assistantDraft;
+      if (draft.directoryMode === 'subdir' && !validProjectSubdirectory(draft.dir)) {
+        $('#assistant-dir-error').hidden = false;
+        $('#assistant-dir').focus();
+        return;
+      }
       const id = draft.id || `assistant-${Object.keys(bots).length}`;
       if (bots[id]?.avatarImage !== draft.avatarImage) revokeAvatar(bots[id]?.avatarImage);
       bots[id] = { state: 'idle', stateText: '待命 · 本机', kind: 'local', host: '本机', ...draft, id,
@@ -1806,8 +1943,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       $('.nav-scroll', $('#nav')).innerHTML = navSections();
       return;
     }
-    if (S.dlg === 'assistant' && e.target.closest('.assistant-fields') && e.target.name) {
+    if (S.dlg === 'assistant' && e.target.closest('.assistant-fields') && e.target.name && e.target.name !== 'directoryMode') {
       S.assistantDraft[e.target.name] = e.target.value;
+      if (e.target.name === 'dir') $('#assistant-dir-error').hidden = true;
+      if (e.target.name === 'where' && S.assistantDraft.directoryMode === 'project') {
+        $('#assistant-directory-field').innerHTML = assistantDirectoryField();
+      }
+      if (e.target.name === 'cli') {
+        if (!/^codex(?: cli)?$/i.test(e.target.value.trim()) && S.assistantDraft.access === 'readOnly') S.assistantDraft.access = 'default';
+        $('#assistant-access-field').innerHTML = assistantAccessField();
+      }
       updateAssistantPreview();
     }
     if (e.target.id === 'room-directory') $('#room-directory-error').hidden = true;
@@ -1823,8 +1968,16 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   });
   document.addEventListener('change', (e) => {
     if (e.target.id === 'room-environment') {
-      $('#room-directory').value = '';
-      $('#room-directory-error').hidden = true;
+      if (S.dlg === 'mapping') updateMappingDirectory();
+      else {
+        $('#room-directory').value = '';
+        $('#room-directory-error').hidden = true;
+      }
+    }
+    if (e.target.id === 'assistant-directory-mode') {
+      S.assistantDraft.directoryMode = e.target.value;
+      S.assistantDraft.dir = e.target.value === 'fixed' ? bots[S.assistantDraft.id]?.dir || '' : '';
+      $('#assistant-directory-field').innerHTML = assistantDirectoryField();
     }
   });
   document.addEventListener('click', (e) => {
@@ -2032,6 +2185,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (P.get('dialog') === 'new-assistant') openAssistantForm();
     if (P.get('dialog') === 'edit-assistant') openAssistantForm('opsdev', true);
     if (P.get('dialog') === 'project') ACT['project-new']();
+    if (P.get('dialog') === 'mapping' && project()?.directory) openMappingDialog(S.project, 'SSH · db-staging');
     const sc = $('#thread-scroll');
     sc.addEventListener('scroll', syncLatest, { passive: true });
     sc.scrollTop = sc.scrollHeight;

@@ -12,7 +12,7 @@
 
 ## 配置前先确认执行环境
 
-1. 在 Bot 左栏新建助手，或右键已有助手选择「编辑助手」。核对执行机器、系统用户和工作目录。在对应的本机、WSL 发行版或 SSH 主机上进入同一目录做检查。
+1. 在 Bot 左栏新建助手，或右键已有助手选择「编辑助手」。核对执行环境、系统用户和目录模式。跟随项目的助手在不同环境运行时，需要为该环境配置项目根目录映射。使用任务详情中的实际工作目录核对 CLI 和项目文件。参见 [工作目录与执行位置](design/bot-mode.md#工作目录与执行位置)。
 2. 在「CLI 与模型」里选择 CLI。找不到命令时填写该机器上的完整路径。Windows 本机可以识别受支持的 npm 启动器和 DeepSeek Harness 桌面安装中的 CLI。下文的 Shell 示例适用于 Linux、macOS 和 WSL。
 3. 默认模型先留空，权限选「CLI 默认」。切换 CLI 时，检查并清空或更换旧的程序路径和模型。保存后发一条新任务，验证能否使用项目需要的技能和工具。
 
@@ -81,7 +81,7 @@ printf '%s\n' '{"type":"get_commands"}' | pi --offline --no-session --mode rpc
 | OpenCode | 传入 `--auto`，保留显式拒绝规则。 | 使用隔离配置，限制工具和项目资源。WSL、SSH 上核对原生会话数据库需要目标端的 Python 3 和 `sqlite3` 标准库。 |
 | DSH | 设置 `DSH_PERMISSION_MODE=danger-full-access`，并传入 `--permission-mode danger-full-access --approval-policy never`。 | 每轮使用临时 `DSH_HOME`，禁用项目指令和文件系统技能。使用官方提供方时需让主助手进程能读取 `DEEPSEEK_API_KEY`。 |
 
-优先使用「CLI 默认」。遇到技能缺失、启动参数错误或登录失败时，先查配置。需要访问项目工具的任务可交给已配置的成员执行。主助手续聊和隔离细节见 [Bot 工作台说明](design/bot-mode.md)。
+优先使用「CLI 默认」。只读审查可给 Codex 成员选择「Codex 文件只读沙箱」。CapTerm 在启动和工作台内续聊时使用该沙箱，终端接管不可用。外部工具和服务仍使用各自的访问权限。遇到技能缺失、启动参数错误或登录失败时，先查配置。主助手续聊和隔离细节见 [Bot 工作台说明](design/bot-mode.md)。
 
 ## 启动失败怎么查
 

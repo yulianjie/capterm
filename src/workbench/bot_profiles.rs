@@ -6,7 +6,10 @@ use gpui_kit::{Context, Window};
 use tokio::sync::oneshot;
 
 use super::{Event, Workbench};
-use crate::bot::{local_agent::summarize_agent, on_device, shell_path, wsl};
+use crate::bot::{
+    BotConversation, BotDefinition, local_agent::summarize_agent, on_device, shell_path, workspace,
+    wsl,
+};
 use crate::ssh::{Connection, TaskExit, TaskOutput};
 
 pub(super) enum ProfileEvent {
@@ -28,6 +31,27 @@ enum SummaryStage {
 }
 
 impl Workbench {
+    pub(super) fn bot_workspace_directory(
+        &self,
+        bot: &BotDefinition,
+        room: Option<&BotConversation>,
+    ) -> Result<String> {
+        if let Some(room) = room {
+            return Ok(workspace::plan_for_bot(&self.bot_store, room, bot)?.working_dir);
+        }
+        let root = self
+            .active_bot_project()
+            .map(|project| workspace::project_root(project, &bot.profile_id))
+            .transpose()?;
+        workspace::working_directory(
+            &bot.profile_id,
+            bot.workspace_mode,
+            root,
+            &bot.working_dir,
+            &bot.project_subdirectory,
+        )
+    }
+
     pub(super) fn generating_bot_profile(&self) -> bool {
         self.bot_summaries
             .values()
@@ -57,8 +81,24 @@ impl Workbench {
             return;
         };
         let profile = bot.profile_id.clone();
-        let directory = bot.working_dir.clone();
+        let directory = self.bot_workspace_directory(bot, self.active_bot_conversation());
         let ticket = self.new_id();
+        let directory = match directory {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.bot_summaries.insert(
+                    id.to_owned(),
+                    SummaryJob {
+                        ticket,
+                        profile,
+                        directory: String::new(),
+                        stage: SummaryStage::Failed(format!("{error:#}")),
+                    },
+                );
+                cx.notify();
+                return;
+            }
+        };
         self.bot_summaries.insert(
             id.to_owned(),
             SummaryJob {

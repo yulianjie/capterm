@@ -17,12 +17,17 @@ pub(super) struct BotResume {
 pub(super) struct ActiveRun {
     key: TurnKey,
     parser: BotOutputParser,
+    connection: Option<Arc<Connection>>,
     cancel: Option<oneshot::Sender<()>>,
 }
 
 pub(super) enum RunEvent {
     Output(String, TaskOutput, SemaphorePermit<'static>),
     Finished(String, Result<TaskExit>),
+    Evidence(
+        String,
+        Result<(crate::bot::launch::FileDigests, Vec<String>)>,
+    ),
 }
 
 impl Workbench {
@@ -456,6 +461,7 @@ impl Workbench {
         thread: &str,
         task_id: &str,
         binding: &str,
+        checked: &crate::bot::launch::CheckedLaunch,
         cx: &mut Context<Self>,
     ) -> Result<String> {
         let room = self
@@ -492,7 +498,7 @@ impl Workbench {
             .iter()
             .find(|item| item.id == bot)
             .context("请选择接收任务的 Bot。")?;
-        let directory = definition.working_dir.clone();
+        let directory = checked.workspace.working_dir.clone();
         let distribution = crate::bot::wsl::distribution(&definition.profile_id).map(str::to_owned);
         let (profile, connection) = if crate::bot::on_device(&definition.profile_id) {
             (None, None)
@@ -519,10 +525,15 @@ impl Workbench {
                     .find(|item| item.id == bot && item.id == queued.bot_id)
                     .context("任务指定的助手已变化。")?;
                 ensure!(
-                    current.queue_binding(profile.as_ref())? == binding,
+                    crate::bot::launch::queue_stamp(
+                        store,
+                        thread,
+                        current,
+                        current.queue_binding(profile.as_ref())?
+                    )? == binding,
                     "等待执行期间助手的执行配置已更改，请重试任务。"
                 );
-                store.begin_task(thread, task_id, profile.as_ref())
+                store.begin_bound_task(thread, task_id, profile.as_ref(), checked)
             },
             cx,
         )?;
@@ -533,6 +544,7 @@ impl Workbench {
             ActiveRun {
                 key,
                 parser: BotOutputParser::new(invocation.cli),
+                connection: connection.clone(),
                 cancel: Some(cancel),
             },
         );
@@ -705,11 +717,21 @@ impl Workbench {
             run.matches_binding(bot, profile.as_ref())? && run.model == task.model,
             "助手的执行位置、CLI、目录、模型或权限已变化，无法安全恢复原会话。"
         );
+        if let Some(workspace) = &run.workspace {
+            ensure!(
+                workspace.plan == crate::bot::workspace::plan(&self.bot_store, room, task_id)?,
+                "项目或目录映射已改变，无法安全恢复原会话。"
+            );
+        }
         let session = run
             .native_session_id()
             .context("该任务没有可恢复的原生 CLI 会话。")?;
-        bot.cli
-            .interactive_resume_args(session, run.model.as_deref(), bot.bypass_permissions)?;
+        bot.cli.interactive_resume_args_with_workspace_permissions(
+            session,
+            run.model.as_deref(),
+            bot.bypass_permissions,
+            bot.workspace_read_only,
+        )?;
         ensure!(
             run.status != BotRunStatus::Interrupted,
             "无法确认原执行已退出。"
@@ -741,29 +763,53 @@ impl Workbench {
             .find(|r| r.id == room)
             .context("会话已不存在。")?;
         let task = thread.task(task_id).context("任务已不存在。")?;
-        let bot = self
+        let mut bot = self
             .bot_store
             .bots
             .iter()
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?
             .clone();
+        if let Some(run) = thread
+            .runs
+            .iter()
+            .find(|run| Some(&run.id) == task.run_id.as_ref())
+        {
+            ensure!(
+                self.bot_run_link_origin(run).is_some(),
+                "执行环境或助手配置已变化，无法定位到原执行目录。"
+            );
+            bot.working_dir = run.working_dir.clone();
+        } else {
+            bot.working_dir = self.bot_workspace_directory(&bot, Some(thread))?;
+        }
         self.open_bot_terminal(bot, resume, None, window, cx)
     }
 
-    pub(in crate::workbench) fn open_bot_directory(
+    pub(in crate::workbench) fn open_bot_directory_in_room(
         &mut self,
         bot_id: &str,
+        room_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let bot = self
+        let mut bot = self
             .bot_store
             .bots
             .iter()
             .find(|bot| bot.id == bot_id)
             .context("助手已不存在。")?
             .clone();
+        let room = room_id
+            .map(|id| {
+                self.bot_store
+                    .conversations
+                    .iter()
+                    .find(|r| r.id == id)
+                    .context("会话已不存在。")
+            })
+            .transpose()?;
+        bot.working_dir = self.bot_workspace_directory(&bot, room)?;
         self.open_bot_terminal(bot, None, None, window, cx)
     }
 
@@ -772,12 +818,13 @@ impl Workbench {
         bot_id: &str,
         resume: Option<BotResume>,
         binding: &str,
+        working_dir: &str,
         expected_profile: &ConnectionProfile,
         password: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let bot = self
+        let mut bot = self
             .bot_store
             .bots
             .iter()
@@ -795,6 +842,7 @@ impl Workbench {
             matches_bot_route(profile, expected_profile),
             "输入密码期间 SSH 连接配置已变化。"
         );
+        bot.working_dir = working_dir.to_owned();
         self.open_bot_terminal(bot, resume, Some(password), window, cx)
     }
 
@@ -848,10 +896,11 @@ impl Workbench {
         };
         let args = session
             .map(|id| {
-                bot.cli.interactive_resume_args(
+                bot.cli.interactive_resume_args_with_workspace_permissions(
                     id,
                     model.map(String::as_str),
                     bot.bypass_permissions,
+                    bot.workspace_read_only,
                 )
             })
             .transpose()?
@@ -940,10 +989,17 @@ impl Workbench {
                 match password.or(self.stored_password(&profile)?) {
                     Some(password) => Some(password),
                     None => {
-                        let binding = self.assistant_binding(&bot)?;
+                        let definition = self
+                            .bot_store
+                            .bots
+                            .iter()
+                            .find(|b| b.id == bot.id)
+                            .context("助手已不存在。")?;
+                        let binding = self.assistant_binding(definition)?;
                         self.credential_dialog(
                             profile,
                             dialogs::CredentialTarget::BotTerminal {
+                                working_dir: bot.working_dir.clone(),
                                 bot_id: bot.id.clone(),
                                 resume: resume.clone(),
                                 binding,
@@ -1084,7 +1140,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut update_notices = matches!(&event, RunEvent::Finished(..));
+        let mut update_notices = matches!(&event, RunEvent::Finished(..) | RunEvent::Evidence(..));
         match event {
             RunEvent::Output(id, output, _budget) => {
                 let Some(task) = self.bot_runs.get_mut(&id) else {
@@ -1128,15 +1184,87 @@ impl Workbench {
                 }
                 let (status, detail) =
                     worker_run_outcome(result, task.parser.failure(), stop_requested);
-                self.bot_store
-                    .finish_run(&task.key.room, &id, status, detail);
-                let was_live = self.main_turns.contains_key(&task.key);
-                self.worker_finished(&task.key, &id, window, cx);
-                // finish_main_turn already saved the last task together with its turn.
-                if !was_live || self.main_turns.contains_key(&task.key) {
-                    self.save_bot_progress(cx);
+                if status == BotRunStatus::Succeeded
+                    && let Some(room) = self
+                        .bot_store
+                        .conversations
+                        .iter()
+                        .find(|r| r.id == task.key.room)
+                    && room
+                        .task_for_run(&id)
+                        .is_some_and(|source| source.can_publish_evidence())
+                    && let Some(work) = room
+                        .runs
+                        .iter()
+                        .find(|r| r.id == id)
+                        .and_then(|r| r.workspace.clone())
+                    && let files = room.outgoing_evidence_files(&id)
+                    && let proposals = room.proposal_evidence_files(&id)
+                    && (!files.is_empty() || !proposals.is_empty())
+                {
+                    let mut paths: Vec<_> = files.into_iter().map(str::to_owned).collect();
+                    let optional: std::collections::BTreeSet<_> =
+                        proposals.into_iter().map(str::to_owned).collect();
+                    paths.sort();
+                    paths.dedup();
+                    let connection = task.connection.clone();
+                    let events = self.events.clone();
+                    self.bot_runs.insert(id.clone(), task);
+                    self.runtime.spawn(async move {
+                        let result = async {
+                            let mut valid = work.digests(&paths, connection.as_deref()).await?;
+                            let mut unavailable = Vec::new();
+                            for file in optional {
+                                if valid.contains_key(&file) {
+                                    continue;
+                                }
+                                match work
+                                    .digests(std::slice::from_ref(&file), connection.as_deref())
+                                    .await
+                                {
+                                    Ok(digests) => valid.extend(digests),
+                                    Err(_) => unavailable.push(file),
+                                }
+                            }
+                            Ok((valid, unavailable))
+                        }
+                        .await;
+                        let _ = events
+                            .send(Event::Bot(RunEvent::Evidence(id, result)))
+                            .await;
+                    });
+                } else {
+                    self.settle_worker_exit(&task.key, &id, status, detail, window, cx);
                 }
-                self.open_scheduled_bot_takeover(&id, status, window, cx);
+            }
+            RunEvent::Evidence(id, result) => {
+                let Some(task) = self.bot_runs.remove(&id) else {
+                    return;
+                };
+                let (status, detail) = match result {
+                    _ if task.cancel.is_none() => (BotRunStatus::Cancelled, None),
+                    Ok((files, unavailable)) => {
+                        if let Some(run) = self.bot_store.run_mut(&task.key.room, &id) {
+                            run.produced_files = files;
+                            if !unavailable.is_empty() {
+                                run.diagnostics.push_str(&format!(
+                                    "\n备选交接文件未核验，不能采纳该提案 · {}",
+                                    unavailable.join("、")
+                                ));
+                                let skip = run.diagnostics.ceil_char_boundary(
+                                    run.diagnostics.len().saturating_sub(16 * 1024),
+                                );
+                                run.diagnostics.drain(..skip);
+                            }
+                        }
+                        (BotRunStatus::Succeeded, None)
+                    }
+                    Err(error) => (
+                        BotRunStatus::Failed,
+                        Some(format!("交接证据核验失败：{error:#}")),
+                    ),
+                };
+                self.settle_worker_exit(&task.key, &id, status, detail, window, cx);
             }
         }
         if update_notices {
@@ -1145,6 +1273,26 @@ impl Workbench {
         if self.bot_mode {
             cx.notify();
         }
+    }
+
+    fn settle_worker_exit(
+        &mut self,
+        key: &TurnKey,
+        id: &str,
+        status: BotRunStatus,
+        detail: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_store.finish_run(&key.room, id, status, detail);
+        let was_live = self.main_turns.contains_key(key);
+        self.worker_finished(key, id, window, cx);
+        self.release_workspace_waiters(id, status, window, cx);
+        // The next launch transaction also persists this completed predecessor.
+        if !was_live || self.main_turns.contains_key(key) {
+            self.save_bot_progress(cx);
+        }
+        self.open_scheduled_bot_takeover(id, status, window, cx);
     }
 
     /// Only one snapshot writes at a time. Coalesce intervening changes into
@@ -1287,7 +1435,10 @@ async fn relay_bot_output(id: &str, events: &async_channel::Sender<Event>, outpu
     }
 }
 
-fn matches_bot_route(connected: &ConnectionProfile, selected: &ConnectionProfile) -> bool {
+pub(super) fn matches_bot_route(
+    connected: &ConnectionProfile,
+    selected: &ConnectionProfile,
+) -> bool {
     crate::credentials::same_target(connected, selected)
         && connected.jumps == selected.jumps
         && connected.ssh == selected.ssh

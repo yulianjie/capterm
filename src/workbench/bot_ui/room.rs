@@ -190,12 +190,23 @@ impl Workbench {
             let _ = writeln!(md, "\n## 第 {} 轮\n\n{}\n", i + 1, t.prompt);
             for event in &t.events {
                 use crate::bot::conversation::TurnEventKind;
+                if !event.kind.visible() {
+                    continue;
+                }
                 let label = match event.kind {
                     TurnEventKind::Steering => "你 · 插话",
                     TurnEventKind::HandoffConflict => "系统 · 交接冲突",
                     TurnEventKind::Revision => "主助手 · 调整计划",
                     TurnEventKind::Plan => "主助手 · 派工",
-                    TurnEventKind::System | TurnEventKind::Stop => "系统",
+                    TurnEventKind::CoordinatorPaused | TurnEventKind::CoordinatorUnconfirmed => {
+                        "主助手 · 决策暂停"
+                    }
+                    TurnEventKind::RulesChanged => "系统 · 项目规则变化",
+                    TurnEventKind::System
+                    | TurnEventKind::Stop
+                    | TurnEventKind::CoordinatorPending
+                    | TurnEventKind::CoordinatorResolved
+                    | TurnEventKind::ProjectRules => "系统",
                 };
                 let _ = writeln!(md, "**{label}**  {}\n", event.message);
             }

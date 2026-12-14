@@ -77,7 +77,7 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn hold_revision(
+    pub(super) fn hold_coordinator_error(
         &mut self,
         key: &TurnKey,
         error: anyhow::Error,
@@ -87,14 +87,57 @@ impl Workbench {
             return;
         };
         live.phase = Phase::Held;
-        let message = format!("调整失败，已暂停新派工。{error:#}");
-        self.set_chat_progress(key, message, cx);
+        live.recall_connections();
+        let (unknown, mut detail) = crate::bot::local_agent::coordinator_error_notice(&error);
+        detail.truncate(detail.floor_char_boundary(4096));
+        let record = |store: &mut BotStore| -> Result<()> {
+            let turn = store
+                .conversations
+                .iter_mut()
+                .find(|room| room.id == key.room)
+                .and_then(|room| room.turn_mut(&key.turn))
+                .context("对话轮次已不存在。")?;
+            turn.pause_coordinator_decision(unknown, detail.clone());
+            turn.detail = detail.clone();
+            Ok(())
+        };
+        if let Err(error) = self.change_bot_store(record, cx) {
+            // The preceding pending marker remains on disk even if saving the
+            // visible error fails, so restart still requires explicit recovery.
+            let _ = record(&mut self.bot_store);
+            self.bot_problem = Some(format!("无法保存主助手暂停状态 · {error:#}"));
+            cx.notify();
+        }
     }
 
-    pub(in crate::workbench) fn revision_held(&self, key: &TurnKey) -> bool {
-        self.main_turns
-            .get(key)
-            .is_some_and(|live| matches!(live.phase, Phase::Held))
+    pub(in crate::workbench) fn coordinator_resume_label(
+        &self,
+        room: &BotConversation,
+        turn: &MainTurn,
+    ) -> Option<&'static str> {
+        if room.archived || room.direct_bot_id.is_some() {
+            return None;
+        }
+        let key = TurnKey::new(&room.id, &turn.id);
+        let stopped = match self.main_turns.get(&key) {
+            Some(live) => matches!(live.phase, Phase::Held) && !live.stopping,
+            None => turn.status == BotRunStatus::Interrupted,
+        };
+        if !stopped {
+            return None;
+        }
+        if let Some(checkpoint) = turn.coordinator_checkpoint() {
+            return Some(match checkpoint.kind {
+                TurnEventKind::CoordinatorPending | TurnEventKind::CoordinatorUnconfirmed => {
+                    "核对后继续决策"
+                }
+                _ => "继续主助手决策",
+            });
+        }
+        if interrupted_before_decision(room, turn) {
+            return Some("继续主助手决策");
+        }
+        None
     }
 
     pub(super) fn check_stop_target(&self, key: &TurnKey, id: &str) -> Result<()> {
@@ -154,15 +197,34 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if self.revision_held(key) {
-            self.ask_coordinator(key, None, window, cx);
-            return Ok(());
-        }
+        let room = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room && !room.archived)
+            .context("会话已不存在或已归档。")?;
+        let turn = room
+            .turns
+            .iter()
+            .find(|turn| turn.id == key.turn)
+            .context("对话轮次已不存在。")?;
+        let resume_decision = self.coordinator_resume_label(room, turn).is_some();
+        ensure!(
+            self.main_turns.get(key).is_none_or(|live| {
+                !live.stopping && !matches!(live.phase, Phase::Planning { .. })
+            }),
+            "本轮已有主助手决策在执行。"
+        );
         let bindings = self
             .bot_store
             .bots
             .iter()
-            .filter_map(|bot| Some((bot.id.clone(), self.assistant_binding(bot).ok()?)))
+            .filter_map(|bot| {
+                Some((
+                    bot.id.clone(),
+                    self.assignment_binding(&key.room, bot).ok()?,
+                ))
+            })
             .collect();
         let (_, pending) = self.activate_round(
             key.clone(),
@@ -172,25 +234,70 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == key.room)
                     .context("会话已不存在。")?;
-                restore_queue(room, &key.turn, &bindings)
+                restore_queue_with_decision(room, &key.turn, &bindings, resume_decision)
             },
             cx,
         )?;
-        self.main_turns
-            .get_mut(key)
-            .unwrap()
-            .pending
-            .extend(pending);
-        self.settle_bot_round(key, window, cx);
+        let live = self.main_turns.get_mut(key).unwrap();
+        if let Some(room) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|r| r.id == key.room)
+        {
+            live.reconcile_withdrawals(room, &key.turn);
+        }
+        live.pending.extend(pending);
+        live.phase = Phase::Ready;
+        if resume_decision
+            && live.pending.is_empty()
+            && live.connecting.is_empty()
+            && live.active.is_empty()
+            && live.retrying.is_empty()
+        {
+            self.ask_coordinator(key, None, window, cx);
+        } else {
+            self.settle_bot_round(key, window, cx);
+        }
         self.sync_bot_notices(window, cx);
         Ok(())
     }
 }
 
+#[cfg(test)]
 pub(super) fn restore_queue(
     room: &mut BotConversation,
     turn: &str,
     bindings: &HashMap<String, String>,
+) -> Result<Vec<BoundTask>> {
+    restore_queue_with_decision(room, turn, bindings, false)
+}
+
+fn interrupted_before_decision(room: &BotConversation, turn: &MainTurn) -> bool {
+    turn.status == BotRunStatus::Interrupted
+        && !turn
+            .events
+            .iter()
+            .any(|event| event.kind == TurnEventKind::Stop)
+        && room.tasks.iter().any(|task| {
+            task.turn_id == turn.id
+                && matches!(task.caller, TaskCaller::Coordinator)
+                && matches!(task.status, TaskStatus::Succeeded | TaskStatus::Failed)
+        })
+        && room.tasks.iter().all(|task| {
+            task.turn_id != turn.id
+                || matches!(
+                    task.status,
+                    TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
+                )
+        })
+}
+
+fn restore_queue_with_decision(
+    room: &mut BotConversation,
+    turn: &str,
+    bindings: &HashMap<String, String>,
+    resume_decision: bool,
 ) -> Result<Vec<BoundTask>> {
     let mut pending = Vec::new();
     for task in room
@@ -223,7 +330,10 @@ pub(super) fn restore_queue(
         .turns
         .iter()
         .any(|t| t.id == turn && t.revision_pending());
-    ensure!(!pending.is_empty() || revising, "没有可以恢复的排队任务。");
+    ensure!(
+        !pending.is_empty() || revising || resume_decision,
+        "没有可以恢复的排队任务。"
+    );
     for task in room
         .tasks
         .iter_mut()
@@ -240,4 +350,82 @@ pub(super) fn restore_queue(
             .record_event(format!("已恢复 {} 项尚未下发的任务。", pending.len()), None);
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+mod coordinator_recovery_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn room_with_tasks(tasks: serde_json::Value) -> Result<BotConversation> {
+        Ok(serde_json::from_value(json!({
+            "id": "room",
+            "title": "recover",
+            "members": ["bot"],
+            "turns": [{
+                "id": "round",
+                "prompt": "Review the existing result.",
+                "status": "interrupted",
+                "started_at": 1
+            }],
+            "tasks": tasks
+        }))?)
+    }
+
+    #[test]
+    fn decision_recovery_keeps_existing_results_and_restores_only_admitted_queue() -> Result<()> {
+        let mut room = room_with_tasks(json!([
+            {"id":"finished", "turn_id":"round", "bot_id":"bot", "bot_name":"bot",
+            "caller":{"kind":"coordinator"}, "status":"succeeded", "request":"Ready", "created_at":1,
+            "run_id":"done"},
+            {"id":"waiting", "turn_id":"round", "bot_id":"bot", "bot_name":"bot",
+            "caller":{"kind":"coordinator"}, "status":"interrupted", "request":"Next", "created_at":1,
+            "queued_binding":"current"}
+        ]))?;
+        room.turn_mut("round")
+            .unwrap()
+            .pause_coordinator_decision(false, "refused".into());
+        assert!(restore_queue_with_decision(&mut room, "round", &HashMap::new(), true).is_err());
+        let pending = restore_queue_with_decision(
+            &mut room,
+            "round",
+            &HashMap::from([("bot".into(), "current".into())]),
+            true,
+        )?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "waiting");
+        assert_eq!(room.task("finished").unwrap().status, TaskStatus::Succeeded);
+        assert_eq!(
+            room.task("finished").unwrap().run_id.as_deref(),
+            Some("done")
+        );
+        assert_eq!(room.task("waiting").unwrap().status, TaskStatus::Queued);
+        assert!(room.turns[0].coordinator_checkpoint().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn decision_recovery_does_not_replay_a_worker_with_unknown_outcome() -> Result<()> {
+        let mut room = room_with_tasks(json!([
+            {"id":"running", "turn_id":"round", "bot_id":"bot", "bot_name":"bot",
+            "caller":{"kind":"coordinator"}, "status":"interrupted", "request":"Write", "created_at":1,
+            "run_id":"maybe-running"}
+        ]))?;
+        room.turn_mut("round").unwrap().begin_coordinator_decision();
+        assert!(restore_queue_with_decision(&mut room, "round", &HashMap::new(), true).is_err());
+        assert_eq!(
+            room.task("running").unwrap().status,
+            TaskStatus::Interrupted
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decision_without_worker_queue_can_be_restored() -> Result<()> {
+        let mut room = room_with_tasks(json!([]))?;
+        room.turn_mut("round").unwrap().begin_coordinator_decision();
+        assert!(restore_queue_with_decision(&mut room, "round", &HashMap::new(), true)?.is_empty());
+        assert!(room.turns[0].coordinator_checkpoint().is_some());
+        Ok(())
+    }
 }

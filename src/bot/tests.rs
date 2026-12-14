@@ -451,6 +451,9 @@ fn definition(cli: BotCli) -> BotDefinition {
         default_model: String::new(),
         profile_id: profile().id,
         working_dir: "~/dev box's $HOME".into(),
+        workspace_mode: Default::default(),
+        project_subdirectory: String::new(),
+        workspace_read_only: false,
         cli,
         executable: String::new(),
         bypass_permissions: false,
@@ -974,6 +977,7 @@ fn project_selection_stays_local_and_only_explicit_selection_is_persisted() -> R
                 name: id.into(),
                 profile_id: LOCAL_PROFILE.into(),
                 working_dir: dir.path().to_string_lossy().into_owned(),
+                workspace_roots: Default::default(),
                 coordinator: CoordinatorChoice::default(),
             });
         }
@@ -1443,6 +1447,8 @@ pub(super) fn delegate_action(task_id: &str, assistant: &str, request: &str) -> 
         completed: None,
         outputs: None,
         evidence: None,
+        evidence_files: Vec::new(),
+        target_task_id: None,
         open_items: None,
     }
 }
@@ -2877,8 +2883,9 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
     assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
     let next = store.begin_task(&room, &child, None)?;
     let next_input = String::from_utf8(next.native.input)?;
-    assert!(next_input.contains(&root) && next_input.contains(&child));
-    assert!(next_input.contains("Continue after reading"));
+    assert_eq!(root, child);
+    assert!(next_input.contains(&root));
+    assert!(next_input.contains("Continue the original assignment"));
     assert!(next_input.contains("\"kind\":\"task_board\""));
     assert!(next_input.contains("Current turn peers"));
     let snapshot_lines = next_input
@@ -2887,7 +2894,7 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
         .take_while(|line| line.starts_with('{'))
         .collect::<Vec<_>>();
     let size = store.conversations[0].runs[1].board_snapshot_size.unwrap();
-    assert_eq!(size.tasks, 2);
+    assert_eq!(size.tasks, 1);
     assert_eq!(size.bytes, snapshot_lines.join("\n").len());
     let WorkerActionEffect::Refresh(second_refresh) = store.apply_worker_action(
         &room,
@@ -2929,14 +2936,9 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
             .find(|run| run.id == third.run_id)
             .unwrap()
     ));
-    assert!(Arc::ptr_eq(
-        &run.prompt,
-        &store.conversations[0]
-            .task(&second_refresh)
-            .unwrap()
-            .request
-    ));
-
+    assert_eq!(second_refresh, root);
+    assert_eq!(run.task_id.as_deref(), Some(root.as_str()));
+    assert!(run.prompt.contains("Continue the original assignment"));
     let tmp = tempfile::tempdir()?;
     serde_json::to_writer(File::create(tmp.path().join(STATE_FILE))?, &store)?;
     let (reloaded, _guard) = BotStore::open_in(tmp.path())?;
@@ -2947,13 +2949,15 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
         conversation.task(&queued).unwrap().status,
         TaskStatus::Interrupted
     );
-    assert_eq!(restored.parent_task_id(), Some(child.as_str()));
+    assert_eq!(restored.parent_task_id(), None);
     let run = conversation
         .runs
         .iter()
         .find(|run| run.id == third.run_id)
         .unwrap();
-    assert!(Arc::ptr_eq(&run.prompt, &restored.request));
+    assert_eq!(&*restored.request, "Read task board");
+    assert_eq!(run.task_id.as_deref(), Some(root.as_str()));
+    assert!(!restored.restorable());
     Ok(())
 }
 
@@ -3022,6 +3026,7 @@ fn assigned_worker_gets_direct_dependencies_and_scheduled_follow_ups() -> Result
     let main = store.conversations[0].turn_mut(&turn).unwrap();
     main.steer("Only read and verify artifacts")?;
     main.events.push(conversation::TurnEvent {
+        proposal_id: None,
         kind: conversation::TurnEventKind::Revision,
         at: config::sync_time(),
         message: "Plan updated".into(),
@@ -3131,6 +3136,8 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
         completed: None,
         outputs: None,
         evidence: None,
+        evidence_files: Vec::new(),
+        target_task_id: None,
         open_items: None,
     };
     assert!(
@@ -3193,6 +3200,8 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
         completed: None,
         outputs: None,
         evidence: None,
+        evidence_files: Vec::new(),
+        target_task_id: None,
         open_items: None,
     };
     assert!(
@@ -3429,6 +3438,17 @@ fn peer_assignment_runs_now_but_delegate_and_inspect_wait_for_success() -> Resul
     );
     assert!(text.contains("\"kind\":\"inspected_task\""));
     assert!(!text.contains("\"kind\":\"task_board\"") && !text.contains("Current turn peers"));
+    assert_eq!(refresh, root);
+    assert!(store.begin_task(&room, &handoff, None).is_err());
+    assert_eq!(
+        store.apply_worker_action(
+            &room,
+            &updated.run_id,
+            &delegate_action(&root, "@Beta", "Follow up")
+        )?,
+        WorkerActionEffect::Updated
+    );
+    assert!(store.finish_run(&room, &updated.run_id, BotRunStatus::Succeeded, None));
     assert!(store.begin_task(&room, &handoff, None).is_ok());
     Ok(())
 }
@@ -3666,6 +3686,7 @@ fn steering_is_durable_blocks_old_authority_and_never_replays_an_unconfirmed_sto
         .unwrap()
         .events
         .push(conversation::TurnEvent {
+            proposal_id: None,
             at: 1,
             kind: conversation::TurnEventKind::Revision,
             message: "Change".into(),

@@ -46,7 +46,9 @@ export const boards = [
   { file: '31-bot-interrupted-summary-dark', page: 'bot.html', query: 'scene=done&review=interrupted&theme=dark&right=closed', size: [1200, 820] },
   { file: '32-bot-approval-narrow-light', page: 'bot.html', query: 'scene=group&review=approval&theme=light&strip=open', size: [520, 760] },
   { file: '33-bot-interrupted-task-dark', page: 'bot.html', query: 'scene=done&review=interrupted&theme=dark&tab=detail&right=docked', size: [1200, 800] },
-  { file: '34-bot-summary-hover-light', page: 'bot.html', query: 'scene=done&review=interrupted&theme=light&hover=result', size: [520, 760] }
+  { file: '34-bot-summary-hover-light', page: 'bot.html', query: 'scene=done&review=interrupted&theme=light&hover=result', size: [520, 760] },
+  { file: '35-bot-workspace-mapping-dark', page: 'bot.html', query: 'scene=done&theme=dark&project=shop-api&dialog=mapping', size: [1024, 720] },
+  { file: '36-bot-decision-paused-light', page: 'bot.html', query: 'scene=done&theme=light&review=decision', size: [960, 720] }
 ];
 
 const candidates = [

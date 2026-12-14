@@ -81,6 +81,7 @@ impl Workbench {
         let active = id == self.bot_store.active_project_id;
         let new_project = id.to_owned();
         let archive_project = id.to_owned();
+        let mapping_project = id.to_owned();
         let label = location.map_or_else(
             || name.to_owned(),
             |location| format!("{name} · {location}"),
@@ -179,6 +180,23 @@ impl Workbench {
                     row()
                         .gap(px(1.))
                         .child(title)
+                        .when(project.is_some(), |row| {
+                            row.child(
+                                icon_tool(
+                                    format!("bot-project-mapping-{id}"),
+                                    IconName::Settings,
+                                    "工作目录映射",
+                                    p,
+                                )
+                                .size(px(24.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.open_bot_workspace_roots(&mapping_project, window, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .child(add_room)
                         .child(archives),
                 )

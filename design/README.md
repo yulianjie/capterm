@@ -6,7 +6,7 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | --- | --- |
 | 全部画板与设计要点 | [`index.html`](index.html) |
 | 可点击的交互原型 | [`prototype/index.html`](prototype/index.html) |
-| Bot 协作工作台：多助手协作、尺寸响应、调整大小与折叠 | [设计说明](bot.md) · [交互原型](prototype/bot.html) · [Bot 画板](bot.md#14-画板) |
+| Bot 协作工作台 | [任务调度与工作目录](bot.md#421-运行中改计划与协作调度) · [交互原型](prototype/bot.html) · [Bot 画板](bot.md#14-画板) |
 | 首次启动模式选择 | [交互原型](prototype/startup.html) · [画板 24](exports/24-startup-mode-dark.png) |
 | Windows 安装完成页 | [设计说明](#windows-安装完成) |
 | 导出的 PNG 画板（2 倍图） | [`exports/`](exports/) |
@@ -20,7 +20,7 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 
 原型直接双击打开即可，不需要服务器。用 URL 参数切换场景：`prototype/index.html?scene=agent&theme=light`。可选场景：`workbench`、`search`、`agent`、`tui`、`editor`、`upload`、`session`、`import`、`connect`、`settings`。浏览器会占用部分 Ctrl+Shift 组合键（如 Ctrl+Shift+N/T/W），原型里这几个快捷键无法演示。
 
-Bot 原型同样用 URL 参数切换：`prototype/bot.html?scene=group&theme=dark`，可选场景 `group`、`task`、`dm`、`done`、`new`；直接拖动浏览器窗口宽度可以看到五档布局，详见 [bot.md](bot.md)。
+Bot 原型可在窗口调整大小时切换五档布局，支持协作、任务详情、私聊、已完成和新建场景。可打开[工作目录映射](prototype/bot.html?scene=done&theme=dark&project=shop-api&dialog=mapping)或[主助手决策暂停](prototype/bot.html?scene=done&review=decision)查看相应交互。
 
 ```
 design/
@@ -29,7 +29,7 @@ design/
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
 │                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
-├── exports/               PNG 画板（12–23、25–34 为 Bot，24 为首次启动）
+├── exports/               PNG 画板（12–23、25–36 为 Bot，24 为首次启动）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
 └── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标

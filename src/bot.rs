@@ -19,11 +19,13 @@ pub(crate) mod board;
 mod cli;
 pub(crate) mod context_usage;
 pub(crate) mod conversation;
+pub(crate) mod launch;
 pub(crate) mod local_agent;
 pub(crate) mod models;
 pub(crate) mod native_coordinator;
 mod output;
 pub(crate) mod worker;
+pub(crate) mod workspace;
 pub(crate) mod wsl;
 pub(crate) use cli::{BotCli, NativeInvocation};
 pub(crate) use output::{AgentOutput, BotOutputParser};
@@ -102,6 +104,8 @@ pub(crate) struct BotProject {
     pub(crate) name: String,
     pub(crate) profile_id: String,
     pub(crate) working_dir: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) workspace_roots: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) coordinator: CoordinatorChoice,
 }
@@ -145,6 +149,12 @@ pub(crate) struct BotDefinition {
     pub(crate) profile_id: String,
     pub(crate) working_dir: String,
     #[serde(default)]
+    pub(crate) workspace_mode: workspace::WorkspaceMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) project_subdirectory: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) workspace_read_only: bool,
+    #[serde(default)]
     pub(crate) cli: BotCli,
     #[serde(default)]
     pub(crate) executable: String,
@@ -157,6 +167,11 @@ impl BotDefinition {
         validate_line(&self.name, "机器人名称", 256)?;
         validate_line(&self.profile_id, "执行位置", 1024)?;
         validate_line(&self.working_dir, "工作目录", 4096)?;
+        if self.workspace_mode == workspace::WorkspaceMode::ProjectSubdirectory {
+            workspace::relative_subdirectory(&self.project_subdirectory)?;
+        }
+        self.cli
+            .validate_workspace_permissions(self.bypass_permissions, self.workspace_read_only)?;
         ensure!(self.description.len() <= 2048, "机器人简介过长");
         ensure!(
             !self
@@ -206,6 +221,9 @@ impl BotDefinition {
         if self.bypass_permissions {
             // Preserve the scope of saved runs launched with default permissions.
             scope.extend_from_slice(b"\0bypass_permissions");
+        }
+        if self.workspace_read_only {
+            scope.extend_from_slice(b"\0workspace_read_only");
         }
         hex::encode(Sha256::digest(scope))
     }
@@ -279,6 +297,10 @@ pub(crate) struct BotRun {
     pub(crate) target: String,
     #[serde(default)]
     pub(crate) working_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace: Option<launch::ResolvedWorkspace>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) produced_files: launch::FileDigests,
     pub(crate) prompt: Arc<str>,
     #[serde(default)]
     pub(crate) output: String,
@@ -937,6 +959,7 @@ pub(crate) struct BotInvocation {
 }
 
 struct RunRequest<'a> {
+    checked: Option<&'a launch::CheckedLaunch>,
     bot_id: &'a str,
     prompt: Arc<str>,
     profile: Option<&'a ConnectionProfile>,
@@ -1017,6 +1040,7 @@ impl BotStore {
             name: name.to_owned(),
             profile_id: profile_id.to_owned(),
             working_dir,
+            workspace_roots: Default::default(),
             coordinator,
         });
         Ok(id)
@@ -1276,10 +1300,15 @@ impl BotStore {
         {
             let turn = Arc::make_mut(turn);
             turn.status = BotRunStatus::Interrupted;
-            turn.detail = if interrupted_coordinator.as_deref() == Some(turn.id.as_str()) {
-                "主助手上次请求的送达状态未知，已中断。".into()
-            } else {
-                "CapTerm 已重新启动，执行状态未知。".into()
+            turn.detail = match turn.coordinator_checkpoint() {
+                Some(event) if event.kind == conversation::TurnEventKind::CoordinatorPending => {
+                    "CapTerm 已重新启动，上次主助手决策的完成状态未知。".into()
+                }
+                Some(event) => event.message.clone(),
+                None if interrupted_coordinator.as_deref() == Some(turn.id.as_str()) => {
+                    "主助手上次请求的送达状态未知，已中断。".into()
+                }
+                None => "CapTerm 已重新启动，执行状态未知。".into(),
             };
             changed = true;
         }
@@ -1615,6 +1644,12 @@ impl BotStore {
         bot.description = bot.description.trim().to_owned();
         bot.default_model = bot.default_model.trim().to_owned();
         bot.working_dir = bot.working_dir.trim().to_owned();
+        bot.project_subdirectory =
+            if bot.workspace_mode == workspace::WorkspaceMode::ProjectSubdirectory {
+                workspace::relative_subdirectory(bot.project_subdirectory.trim())?
+            } else {
+                String::new()
+            };
         bot.executable = bot.executable.trim().to_owned();
         bot.validate()?;
 
@@ -1842,6 +1877,7 @@ impl BotStore {
         self.begin_run(
             conversation_id,
             RunRequest {
+                checked: None,
                 bot_id,
                 prompt: Arc::from(prompt),
                 profile: Some(profile),
@@ -1852,11 +1888,42 @@ impl BotStore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_task(
         &mut self,
         conversation_id: &str,
         task_id: &str,
         profile: Option<&ConnectionProfile>,
+    ) -> Result<BotInvocation> {
+        self.begin_task_inner(conversation_id, task_id, profile, None)
+    }
+
+    pub(crate) fn begin_bound_task(
+        &mut self,
+        conversation_id: &str,
+        task_id: &str,
+        profile: Option<&ConnectionProfile>,
+        checked: &launch::CheckedLaunch,
+    ) -> Result<BotInvocation> {
+        let room = self
+            .conversations
+            .iter()
+            .find(|room| room.id == conversation_id)
+            .context("会话已不存在")?;
+        let task = room.task(task_id).context("任务已不存在")?;
+        ensure!(
+            launch::LaunchSpec::new(self, room, task)? == checked.spec,
+            "执行目标、输入或任务版本已变化，请重新核验。"
+        );
+        self.begin_task_inner(conversation_id, task_id, profile, Some(checked))
+    }
+
+    fn begin_task_inner(
+        &mut self,
+        conversation_id: &str,
+        task_id: &str,
+        profile: Option<&ConnectionProfile>,
+        checked: Option<&launch::CheckedLaunch>,
     ) -> Result<BotInvocation> {
         let room = self
             .conversations
@@ -1882,6 +1949,7 @@ impl BotStore {
         self.begin_run(
             conversation_id,
             RunRequest {
+                checked,
                 bot_id: &task.bot_id,
                 prompt: if task.pending_coordinator_retry().is_some() {
                     Arc::clone(&task.request)
@@ -1905,6 +1973,7 @@ impl BotStore {
         request: RunRequest<'_>,
     ) -> Result<BotInvocation> {
         let RunRequest {
+            checked,
             bot_id,
             prompt,
             profile,
@@ -1921,6 +1990,14 @@ impl BotStore {
             .context("机器人已不存在")?;
         bot.validate()?;
         let execution_scope = bot.binding_scope(profile)?;
+        let target = profile.map_or_else(
+            || {
+                wsl::distribution(&bot.profile_id)
+                    .map_or_else(|| "本机".into(), |d| format!("WSL · {d}"))
+            },
+            |profile| config::ssh_address(&profile.user, &profile.host, Some(profile.port)),
+        );
+        let workspace = checked.map(|c| &c.workspace);
         let model = model_override
             .map(str::trim)
             .filter(|model| !model.is_empty());
@@ -1952,6 +2029,7 @@ impl BotStore {
         );
 
         let task = task_id.and_then(|id| conversation.task(id));
+        let board_read = task.is_some_and(board::BoardTask::has_queued_board_read);
         let manual_retry = task.is_some_and(|task| task.manual_retry_pending);
         let coordinator_retry = task.and_then(|task| task.pending_coordinator_retry());
         let preserve_task_runs = task.is_some_and(|task| !task.coordinator_retries.is_empty());
@@ -1970,6 +2048,7 @@ impl BotStore {
                 !fresh_retry
                     && (task_id.is_none() || continuation_run.is_some())
                     && run.execution_scope == execution_scope
+                    && run.workspace.as_ref() == workspace
                     && run.model.as_deref() == model
                     && continuation_run.is_none_or(|id| run.id == id)
                     && (!manual_retry
@@ -1986,6 +2065,7 @@ impl BotStore {
             continuation_run.is_none()
                 || resume.is_some()
                 || manual_retry
+                || board_read
                 || coordinator_retry.is_some(),
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
         );
@@ -2012,12 +2092,17 @@ impl BotStore {
             let user_scope = turn
                 .filter(|turn| turn.has_steering() || turn.prompt != prompt.as_ref())
                 .map(|turn| turn.effective_request());
-            let context = conversation.worker_task_context(
+            let mut context = conversation.worker_task_context(
                 task,
                 &run_id,
                 turn.map_or(0, |turn| turn.request_version()),
             );
-            let full_board = (task.board_refresh && task.inspect_target.is_none())
+            if let Some(checked) = checked {
+                context.push_str(&checked.record(&target));
+                context.push('\n');
+            }
+            let full_board = task
+                .requests_full_board()
                 .then(|| conversation.launch_snapshot(Some(&task.turn_id), &task.id, &run_id));
             let peer_index = full_board
                 .as_ref()
@@ -2049,11 +2134,12 @@ impl BotStore {
             input.extend_from_slice(retry.instructions.as_bytes());
         }
         let coordinator_retry_pending = coordinator_retry.is_some();
-        let invocation = bot.cli.invocation(
+        let invocation = bot.cli.invocation_with_workspace_permissions(
             bot.effective_executable(),
             resume.as_ref().map(|(_, id)| id.as_str()),
             model,
             bot.bypass_permissions,
+            bot.workspace_read_only,
             input,
         )?;
 
@@ -2081,6 +2167,7 @@ impl BotStore {
                 .map_or(0, |turn| turn.request_version());
             let task = conversation.task_mut(task_id).context("任务已不存在")?;
             task.request_version = version;
+            task.clear_board_read();
             task.queued_binding = None;
             task.run_id = Some(run_id.clone());
             task.status = board::TaskStatus::Running;
@@ -2114,14 +2201,11 @@ impl BotStore {
             turn_id: turn_id.map(str::to_owned),
             task_id: task_id.map(str::to_owned),
             model: model.map(str::to_owned),
-            target: profile.map_or_else(
-                || {
-                    wsl::distribution(&bot.profile_id)
-                        .map_or_else(|| "本机".into(), |d| format!("WSL · {d}"))
-                },
-                |profile| config::ssh_address(&profile.user, &profile.host, Some(profile.port)),
-            ),
-            working_dir: bot.working_dir.clone(),
+            target,
+            working_dir: workspace
+                .map_or_else(|| bot.working_dir.clone(), |w| w.working_dir.clone()),
+            workspace: workspace.cloned(),
+            produced_files: launch::FileDigests::new(),
             prompt,
             output: String::new(),
             diagnostics: String::new(),
@@ -2171,32 +2255,6 @@ impl BotStore {
         } else {
             status
         };
-        let reported_failure = (status == BotRunStatus::Succeeded)
-            .then(|| {
-                let conversation = self
-                    .conversations
-                    .iter()
-                    .find(|room| room.id == conversation_id)?;
-                let task = conversation.task_for_run(run_id)?;
-                if task.status != board::TaskStatus::Running
-                    || task
-                        .question
-                        .as_ref()
-                        .is_some_and(|q| q.answer.is_none() && (!q.system || q.limit_approval))
-                {
-                    return None;
-                }
-                let label = match task.reported_status? {
-                    board::ReportedStatus::Blocked => "助手报告受阻",
-                    board::ReportedStatus::Failed => "助手报告失败",
-                    _ => return None,
-                };
-                Some(format!(
-                    "{label}：{}",
-                    task.progress.as_deref().unwrap_or("未提供原因")
-                ))
-            })
-            .flatten();
         let Some(run) = self.run_mut(conversation_id, run_id) else {
             return false;
         };
@@ -2219,56 +2277,7 @@ impl BotStore {
                 .iter_mut()
                 .find(|room| room.id == conversation_id)
             {
-                if status != BotRunStatus::Succeeded || reported_failure.is_some() {
-                    conversation
-                        .pending_delegations
-                        .retain(|pending| pending.run_id != run_id);
-                }
-                if let Some(task) = conversation.task_mut(&id)
-                    && task.run_id.as_deref() == Some(run_id)
-                    && task.status == board::TaskStatus::Running
-                {
-                    let interrupted = status == BotRunStatus::Interrupted;
-                    let event = interrupted.then(|| {
-                        (
-                            task.turn_id.clone(),
-                            format!(
-                                "{} · #{} 已中断",
-                                detail.as_deref().unwrap_or("执行连接中断"),
-                                task.seq
-                            ),
-                        )
-                    });
-                    if status == BotRunStatus::Succeeded
-                        && reported_failure.is_none()
-                        && task.question.as_ref().is_some_and(|q| q.answer.is_none())
-                    {
-                        task.status = board::TaskStatus::WaitingUser;
-                        task.detail = None;
-                    } else {
-                        if task.question.as_ref().is_some_and(|q| q.limit_approval) {
-                            task.clear_question();
-                        }
-                        task.finish(
-                            if reported_failure.is_some() {
-                                board::TaskStatus::Failed
-                            } else {
-                                status.into()
-                            },
-                            if status == BotRunStatus::Cancelled {
-                                task.withdrawn.clone().or(detail)
-                            } else {
-                                reported_failure.or(detail)
-                            },
-                        );
-                    }
-                    if let Some((turn_id, message)) = event
-                        && let Some(turn) = conversation.turn_mut(&turn_id)
-                    {
-                        turn.record_event(message, Some(id.clone()));
-                    }
-                }
-                conversation.finish_unconfirmed_handoffs(&id);
+                conversation.finish_task_run(&id, run_id, status, detail);
             }
         }
         true

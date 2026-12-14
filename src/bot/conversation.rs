@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{BotConversation, BotDefinition, BotRun, BotRunStatus, excerpt_head, excerpt_tail};
 
+mod coordinator_checkpoint;
+
 pub(super) const FALLBACK_HISTORY_BYTES: usize = 40 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +34,12 @@ pub(crate) enum TurnEventKind {
     HandoffConflict,
     Revision,
     Stop,
+    CoordinatorPending,
+    CoordinatorPaused,
+    CoordinatorUnconfirmed,
+    CoordinatorResolved,
+    ProjectRules,
+    RulesChanged,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,9 +50,21 @@ pub(crate) struct TurnEvent {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
 }
 
 impl MainTurn {
+    pub(crate) fn allows_acknowledgement(&self) -> bool {
+        !self.status.is_running()
+            || self.coordinator_checkpoint().is_some_and(|event| {
+                matches!(
+                    event.kind,
+                    TurnEventKind::CoordinatorPaused | TurnEventKind::CoordinatorUnconfirmed
+                )
+            })
+    }
+
     fn pending_changes(&self) -> impl Iterator<Item = &TurnEvent> {
         self.events
             .iter()
@@ -60,8 +80,12 @@ impl MainTurn {
     }
 
     pub(crate) fn user_revision_pending(&self) -> bool {
-        self.pending_changes()
-            .any(|e| e.kind == TurnEventKind::Steering)
+        self.pending_changes().any(|e| {
+            matches!(
+                e.kind,
+                TurnEventKind::Steering | TurnEventKind::RulesChanged
+            )
+        })
     }
 
     pub(crate) fn revision_pending(&self) -> bool {
@@ -71,7 +95,12 @@ impl MainTurn {
     pub(crate) fn request_version(&self) -> usize {
         self.events
             .iter()
-            .filter(|e| e.kind == TurnEventKind::Steering)
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    TurnEventKind::Steering | TurnEventKind::RulesChanged
+                )
+            })
             .count()
     }
 
@@ -98,6 +127,7 @@ impl MainTurn {
         ensure!(self.status.is_running(), "本轮已结束。");
         super::validate_prompt(instruction)?;
         self.events.push(TurnEvent {
+            proposal_id: None,
             kind: TurnEventKind::Steering,
             at: crate::config::sync_time(),
             message: instruction.trim().to_owned(),
@@ -114,6 +144,7 @@ impl MainTurn {
 
     pub(crate) fn record_event(&mut self, message: String, task_id: Option<String>) {
         self.events.push(TurnEvent {
+            proposal_id: None,
             kind: TurnEventKind::System,
             at: crate::config::sync_time(),
             message,
@@ -459,22 +490,31 @@ impl BotConversation {
         // that made it. A retry, withdrawal or parallel assignment cannot
         // stand in for another run's result.
         let mut handoffs = HashMap::new();
-        for next in self.tasks.iter().filter(|task| task.withdrawn.is_none()) {
-            for (id, report) in &next.dependency_handoffs {
-                handoffs.insert(id.as_str(), (next, report));
-            }
-            if !next.parallel
-                && !next.board_refresh
-                && let super::board::TaskCaller::Assistant { run_id, .. } = &next.caller
-                && let Some(report) = &next.handoff
-                && report != &super::board::Handoff::default()
-            {
-                handoffs.insert(run_id.as_str(), (next, report));
+        for next in self.tasks.iter().filter(|task| {
+            task.withdrawn.is_none() && task.status != super::board::TaskStatus::Cancelled
+        }) {
+            for (id, report) in self.incoming_handoffs(next) {
+                if report != &super::board::Handoff::default() {
+                    handoffs.insert(id, (next, report));
+                }
             }
         }
         let mut by_turn = HashMap::<&str, Vec<&BotRun>>::new();
         let mut unassigned = Vec::new();
+        let tasks_by_id: HashMap<_, _> = self
+            .tasks
+            .iter()
+            .map(|task| (task.id.as_str(), task.as_ref()))
+            .collect();
         for run in self.runs.iter().rev() {
+            if run
+                .task_id
+                .as_deref()
+                .and_then(|id| tasks_by_id.get(id))
+                .is_some_and(|task| task.run_id.as_deref() != Some(run.id.as_str()))
+            {
+                continue;
+            }
             if let Some(id) = run.turn_id.as_deref() {
                 by_turn.entry(id).or_default().push(run);
             } else if history_start.is_none() {
@@ -499,14 +539,15 @@ impl BotConversation {
         'history: for turn in self.turns[start..end].iter().rev() {
             let is_current = Some(turn.id.as_str()) == current;
             for run in by_turn.get(turn.id.as_str()).into_iter().flatten() {
-                let handoff = handoffs.get(run.id.as_str()).filter(|(next, _)| {
-                    run.status == BotRunStatus::Succeeded
-                        && next.turn_id == turn.id
-                        && run.task_id.as_ref().is_some_and(|source| {
-                            next.parent_task_id() == Some(source.as_str())
-                                || next.depends_on.contains(source)
-                        })
-                });
+                // A prior attempt, including a successful process that reported a
+                // business failure, cannot represent the current task result.
+                let source = run
+                    .task_id
+                    .as_deref()
+                    .and_then(|id| tasks_by_id.get(id).copied());
+                let handoff = handoffs
+                    .get(run.id.as_str())
+                    .filter(|(next, _)| next.turn_id == turn.id);
                 let retry = run
                     .task_id
                     .as_deref()
@@ -527,14 +568,23 @@ impl BotConversation {
                     let summary = handoff
                         .and_then(|(_, report)| report.completed.as_deref())
                         .filter(|text| !text.trim().is_empty());
+                    if share < 512 {
+                        return serde_json::json!({
+                            "kind":"assistant_task","task_id":run.task_id,
+                            "assistant":excerpt_head(&run.bot_name,48),
+                            "status":source.map_or(run.status.label(),|t|t.status.label()),
+                            "result":summary.map_or_else(||excerpt_tail(&run.output,result),|text|excerpt_head(text,result)),
+                            "current_turn":is_current,
+                        }).to_string();
+                    }
                     let mut record = serde_json::json!({
                         "kind": "assistant_task",
                         "turn_id": turn.id,
                         "task_id": run.task_id,
                         "run_id": run.id,
                         "assistant": excerpt_head(&run.bot_name, 96),
-                        "task": excerpt_head(&run.prompt, task),
-                        "status": run.status.label(),
+                        "task": excerpt_head(source.map_or(run.prompt.as_ref(),|t|t.request.as_ref()), task),
+                        "status": source.map_or(run.status.label(), |task| task.status.label()),
                         "result": summary.map_or_else(|| excerpt_tail(&run.output, result), |text| excerpt_head(text, result)),
                         "current_turn": is_current,
                         "coordinator_retry": retry.map(|r| serde_json::json!({
@@ -555,6 +605,7 @@ impl BotConversation {
                             "task_id": next.id,
                             "to": excerpt_head(&next.bot_name, 96),
                             "evidence": field(&report.evidence),
+                            "evidence_files": report.excerpt((limit/8).min(4096)).evidence_files,
                             "outputs": field(&report.outputs),
                             "open_items": field(&report.open_items),
                         });
@@ -761,8 +812,8 @@ mod tests {
             "turns": [{"id": turn, "prompt": "Review", "status": "running", "started_at": 1}],
             "tasks": tasks, "runs": runs,
         }))?;
-        let context = room.coordinator_context(Some(&turn), FALLBACK_HISTORY_BYTES);
-        assert!(context.len() <= FALLBACK_HISTORY_BYTES);
+        let context = room.coordinator_context(Some(&turn), 32 * 1024);
+        assert!(serde_json::to_string(&context)?.len() <= 32 * 1024 + 2);
         let results = context
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
@@ -795,6 +846,9 @@ mod tests {
             default_model: String::new(),
             cli: BotCli::Codex,
             working_dir: "~/test".into(),
+            workspace_mode: Default::default(),
+            project_subdirectory: String::new(),
+            workspace_read_only: false,
             executable: String::new(),
             bypass_permissions: false,
         }

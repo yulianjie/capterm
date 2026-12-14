@@ -322,6 +322,8 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
 
   // Bot 协作画板（prototype/bot.html 导出）
   const botBoards = [
+    ['35', '项目工作目录映射 · 深色', '确认项目默认目录并为其他环境配置项目根目录。', '35-bot-workspace-mapping-dark', 'scene=done&theme=dark&project=shop-api&dialog=mapping', [1024, 720]],
+    ['36', '主助手决策暂停 · 浅色', '执行结果仍可查看，核对上一次决策后可以继续。', '36-bot-decision-paused-light', 'scene=done&theme=light&review=decision', [960, 720]],
     ['31', '中断汇总 · 深色', '突出 SSH 中断原因和可执行的下一步。长候选完整换行，点击可追加到草稿。', '31-bot-interrupted-summary-dark', 'scene=done&review=interrupted&theme=dark&right=closed', [1200, 820]],
     ['32', '窄窗审批 · 浅色', '进度显示等待你，长工作目录和推荐选项完整换行，CLI 日志仍可从卡片打开。', '32-bot-approval-narrow-light', 'scene=group&review=approval&theme=light&strip=open', [520, 760]],
     ['33', '中断任务详情 · 深色', '详情优先显示中断原因，长负责人姓名可换行，悬停可读取任务标题。', '33-bot-interrupted-task-dark', 'scene=done&review=interrupted&theme=dark&tab=detail&right=docked', [1200, 800]],
@@ -331,12 +333,12 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['14', '私聊 · 浅色', '私聊直接派活给 ops-dev，不经过主助手、没有进度条；技能加载失败以「等待你处理」卡片给出重试或不用技能继续。右栏是助手资料和跨会话的历史任务。', '14-bot-dm-light', 'scene=dm&theme=light'],
     ['19', '新建协作会话 · 深色', '项目卡片显示主助手运行位置和工作目录。默认勾选全部助手，可取消勾选后再创建会话。', '19-bot-new-dark', 'scene=new&theme=dark&project=shop-api'],
     ['20', '会话设置 · 浅色', '从协作会话的齿轮打开，编辑或清空该会话的工作目录和默认提示词。', '20-bot-conversation-settings-light', 'scene=group&theme=light&dialog=settings'],
-    ['21', '新建助手 · 浅色', '填表时可以直接选择头像图片，右侧同步预览。', '21-bot-new-assistant-light', 'scene=group&theme=light&dialog=new-assistant', [1200, 800]],
-    ['22', '编辑助手 · 深色', '窄窗口也能直接更换图片或恢复默认助手头像。', '22-bot-edit-assistant-dark', 'scene=dm&theme=dark&dialog=edit-assistant', [560, 720]],
+    ['21', '新建助手 · 浅色', '目录模式默认跟随项目。宽窗可在填写资料时查看头像和简介预览。', '21-bot-new-assistant-light', 'scene=group&theme=light&dialog=new-assistant', [1200, 800]],
+    ['22', '编辑助手 · 深色', '旧助手保留固定目录，窄窗也能浏览目录和更换头像。', '22-bot-edit-assistant-dark', 'scene=dm&theme=dark&dialog=edit-assistant', [560, 720]],
     ['23', '回看消息 · 浅色', '消息区右侧有滚动条，输入栏上方的箭头可回到最新消息。主助手统一使用线图标。', '23-bot-history-light', 'scene=group&theme=light&position=history', [1024, 720]],
     ['25', '添加项目 · 深色', '选择本机、WSL 发行版或已保存的 SSH 连接，并指定项目文件夹。', '25-bot-project-dark', 'scene=group&theme=dark&dialog=project&environment=ssh', [1024, 720]],
     ['26', '已归档会话 · 浅色', '归档列表在所属文件夹内展开，其他文件夹继续列出各自的会话。', '26-bot-archive-light', 'scene=done&theme=light&archive=1&projects=expanded', [1024, 720]],
-    ['27', '项目文件夹 · 浅色', '每个文件夹下有独立的会话列表，行尾可新建会话或查看归档。多个项目可同时展开。', '27-bot-project-folders-light', 'scene=done&theme=light&projects=expanded', [1280, 820]],
+    ['27', '项目文件夹 · 浅色', '文件夹行提供工作目录映射、新建会话和归档入口。多个项目可同时展开。', '27-bot-project-folders-light', 'scene=done&theme=light&projects=expanded', [1280, 820]],
     ['28', 'Bot 图片附件 · 浅色', '粘贴的图片预览位于输入文字上方，可以移除或放大。发送后在消息里查看。', '28-bot-image-attachments-light', 'scene=done&theme=light&project=capterm&attachment=1', [1280, 820]],
     ['29', '命令预览', '按执行顺序查看最近三条命令。点击整行标题可查看详情。', '29-bot-command-preview', 'scene=group&commands=preview&strip=closed', [1024, 720]],
     ['30', '命令详情', '查看完整命令和执行时间，读到最后一条可以就地收起。', '30-bot-command-details', 'scene=group&commands=open&strip=closed', [1024, 720]]

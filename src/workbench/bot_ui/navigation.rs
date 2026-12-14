@@ -1044,7 +1044,10 @@ impl Workbench {
                         "在终端中打开目录",
                         &weak,
                         move |v, w, c| {
-                            if let Err(e) = v.open_bot_directory(&dir, w, c) {
+                            let room = v.active_bot_conversation().map(|room| room.id.clone());
+                            if let Err(e) =
+                                v.open_bot_directory_in_room(&dir, room.as_deref(), w, c)
+                            {
                                 v.show_bot_ui_error(e, c);
                             }
                         },

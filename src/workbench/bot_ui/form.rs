@@ -1,4 +1,7 @@
-use crate::bot::LOCAL_PROFILE;
+use crate::bot::{
+    BotProject, LOCAL_PROFILE,
+    workspace::{self, WorkspaceMode},
+};
 
 use super::super::bot_discovery::{Catalog, FolderListing};
 use super::*;
@@ -17,6 +20,7 @@ struct BotForm {
     host: Cell<usize>,
     cli: Cell<BotCli>,
     bypass_permissions: Cell<bool>,
+    workspace_read_only: Cell<bool>,
     name: Entity<InputState>,
     role: Entity<InputState>,
     color: RefCell<String>,
@@ -24,6 +28,8 @@ struct BotForm {
     description: Entity<TextareaState>,
     default_model: Entity<InputState>,
     directory: RefCell<Option<String>>,
+    workspace_mode: Cell<WorkspaceMode>,
+    project_subdirectory: Entity<InputState>,
     executable: Entity<InputState>,
     error: RefCell<Option<String>>,
 }
@@ -31,6 +37,30 @@ struct BotForm {
 impl BotForm {
     fn host(&self) -> BotHostOption {
         self.hosts.borrow()[self.host.get()].clone()
+    }
+
+    fn configured_directory(&self) -> String {
+        self.directory
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.host().suggested_directory)
+    }
+
+    fn model_directory(&self, project: Option<&BotProject>, cx: &App) -> Option<String> {
+        let host = self.host();
+        let mode = self.workspace_mode.get();
+        let root = match (mode, project) {
+            (WorkspaceMode::Fixed, _) | (_, None) => None,
+            (_, Some(project)) => Some(workspace::project_root(project, &host.id).ok()?),
+        };
+        workspace::working_directory(
+            &host.id,
+            mode,
+            root,
+            &self.configured_directory(),
+            self.project_subdirectory.read(cx).value().trim(),
+        )
+        .ok()
     }
 
     fn include_distributions(&self, names: &[String]) {
@@ -192,8 +222,13 @@ impl Workbench {
                     .position(|host| host.id == profile.id && host.online)
             })
             .unwrap_or(0);
+        let project = self.active_bot_project().cloned();
         let host = definition
             .and_then(|bot| hosts.iter().position(|host| host.id == bot.profile_id))
+            .or_else(|| {
+                let project = project.as_ref()?;
+                hosts.iter().position(|host| host.id == project.profile_id)
+            })
             .unwrap_or(default_host);
         let form = Rc::new(BotForm {
             editing: definition.cloned(),
@@ -201,6 +236,7 @@ impl Workbench {
             host: Cell::new(host),
             cli: Cell::new(definition.map_or(BotCli::Codex, |bot| bot.cli)),
             bypass_permissions: Cell::new(definition.is_some_and(|bot| bot.bypass_permissions)),
+            workspace_read_only: Cell::new(definition.is_some_and(|bot| bot.workspace_read_only)),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("例如 部署助手")
@@ -228,6 +264,16 @@ impl Workbench {
                     .default_value(definition.map_or("", |bot| &bot.default_model).to_owned())
             }),
             directory: RefCell::new(definition.map(|bot| bot.working_dir.clone())),
+            workspace_mode: Cell::new(
+                definition.map_or(WorkspaceMode::Project, |bot| bot.workspace_mode),
+            ),
+            project_subdirectory: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("operators/cummin")
+                    .default_value(
+                        definition.map_or_else(String::new, |bot| bot.project_subdirectory.clone()),
+                    )
+            }),
             executable: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("程序或脚本路径")
@@ -242,6 +288,7 @@ impl Workbench {
             &form.role,
             &form.default_model,
             &form.executable,
+            &form.project_subdirectory,
         ]
         .map(|field| {
             let form = form.clone();
@@ -270,11 +317,14 @@ impl Workbench {
             let cli_menu = form.clone();
             let permission_form = form.clone();
             let bypass = form.bypass_permissions.get();
-            let browse_form = form.clone();
-            let browse_view = view.clone();
+            let read_only = form.workspace_read_only.get();
+            let read_only_unsupported = read_only && !cli.supports_workspace_read_only();
             let model_form = form.clone();
             let model_view = view.clone();
-            let cwd = form.directory.borrow().clone();
+            let mode = form.workspace_mode.get();
+            let model_cwd = form.model_directory(project.as_ref(), cx);
+            let fixed_directory_missing =
+                mode == WorkspaceMode::Fixed && form.directory.borrow().is_none();
             let wide = window.viewport_size().width >= px(760.);
             let fields = col()
                 .flex_1()
@@ -353,66 +403,7 @@ impl Workbench {
                     )),
                 )
                 .child(
-                    assistant_form_section("工作目录", p).child(form_field(
-                        "目录路径",
-                        p,
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                row()
-                                    .id("bot-form-directory")
-                                    .h(px(28.))
-                                    .flex_1()
-                                    .gap(px(5.))
-                                    .px(px(7.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .bg(p.input)
-                                    .child(icon(IconName::Folder, 13., p.dim))
-                                    .child(
-                                        muted(cwd.clone().unwrap_or_else(|| "选择并确认目录".into()), p)
-                                            .truncate()
-                                            .font_family(mono.clone()),
-                                    )
-                                    .tooltip({
-                                        let path =
-                                            cwd.clone().unwrap_or_else(|| "尚未选择目录".into());
-                                        move |window, cx| {
-                                            Tooltip::new(path.clone()).build(window, cx)
-                                        }
-                                    }),
-                            )
-                            .child(
-                                button("bot-form-browse-directory", "浏览…", p)
-                                    .h(px(28.))
-                                    .on_click(move |_, window, cx| {
-                                        let form = browse_form.clone();
-                                        let host = form.host();
-                                        let initial =
-                                            form.directory.borrow().clone().unwrap_or_else(|| {
-                                                host.suggested_directory.clone()
-                                            });
-                                        let profile = host.id;
-                                        let expected_profile = profile.clone();
-                                        let _ = browse_view.update(cx, |view, cx| {
-                                            view.open_bot_folder_picker(
-                                                profile,
-                                                initial,
-                                                move |path, window, _| {
-                                                    if form.host().id == expected_profile {
-                                                        form.directory.replace(Some(path));
-                                                        form.error.replace(None);
-                                                        window.refresh();
-                                                    }
-                                                },
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            ),
-                    )),
+                    bot_workspace_fields(&form, &view, project.as_ref(), p, cx),
                 )
                 .child(
                     assistant_form_section("CLI 与模型", p)
@@ -453,18 +444,34 @@ impl Workbench {
                                 p,
                                 button(
                                     "bot-form-permissions",
-                                    if bypass { "Bypass" } else { "CLI 默认" },
+                                    if read_only_unsupported {
+                                        "Codex 文件只读沙箱 · 不可用"
+                                    } else if read_only {
+                                        "Codex 文件只读沙箱"
+                                    } else if bypass {
+                                        "Bypass"
+                                    } else {
+                                        "CLI 默认"
+                                    },
                                     p,
                                 )
                                 .w_full()
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu, _, _| {
-                                    for (value, label) in [(false, "CLI 默认"), (true, "Bypass")] {
+                                    for (allow_bypass, force_read_only, label) in [
+                                        (false, false, "CLI 默认"),
+                                        (false, true, "Codex 文件只读沙箱"),
+                                        (true, false, "Bypass"),
+                                    ] {
                                         let form = permission_form.clone();
                                         menu = menu.item(
-                                            PopupMenuItem::new(label).checked(value == bypass).on_click(
+                                            PopupMenuItem::new(label)
+                                                .checked(allow_bypass == bypass && force_read_only == read_only)
+                                                .disabled(force_read_only && !cli.supports_workspace_read_only())
+                                                .on_click(
                                                 move |_, window, _| {
-                                                    form.bypass_permissions.set(value);
+                                                    form.bypass_permissions.set(allow_bypass);
+                                                    form.workspace_read_only.set(force_read_only);
                                                     form.error.replace(None);
                                                     window.refresh();
                                                 },
@@ -474,6 +481,15 @@ impl Workbench {
                                     menu
                                 }),
                         ))
+                        .when(read_only && !read_only_unsupported, |el| {
+                            el.child(muted(
+                                "Codex 文件只读沙箱禁止模型写入项目文件或提升权限。第三方工具与远端服务各自执行权限设置。此模式通过工作台继续任务。",
+                                p,
+                            ))
+                        })
+                        .when(!cli.supports_workspace_read_only(), |el| {
+                            el.child(muted("当前 CLI 不支持文件只读沙箱。", p))
+                        })
                         .when(bypass, |el| {
                                 el.child(muted(match cli {
                                     BotCli::OpenCode => "自动批准可批准的操作，保留 CLI 的拒绝规则。",
@@ -507,10 +523,9 @@ impl Workbench {
                                 .child(
                                     button("bot-form-discover-models", "选择模型…", p)
                                         .h(px(28.))
-                                        .disabled(cwd.is_none())
+                                        .disabled(fixed_directory_missing || model_cwd.is_none())
                                         .on_click(move |_, window, cx| {
-                                            let Some(cwd) = model_form.directory.borrow().clone()
-                                            else {
+                                            let Some(cwd) = model_cwd.clone() else {
                                                 return;
                                             };
                                             let target = ModelTarget {
@@ -587,8 +602,10 @@ impl Workbench {
             let message = form.error.borrow().clone().or_else(|| {
                 if form.avatar.pending.get() {
                     Some("正在读取头像图片…".to_owned())
-                } else if cwd.is_none() {
+                } else if fixed_directory_missing {
                     Some("请先浏览并确认工作目录。".to_owned())
+                } else if read_only_unsupported {
+                    Some("请选择支持只读沙箱的 CLI，或调整执行权限。".to_owned())
                 } else {
                     None
                 }
@@ -601,11 +618,9 @@ impl Workbench {
                 if editing { "保存" } else { "创建助手" },
                 p,
             )
-            .disabled(cwd.is_none() || form.avatar.pending.get())
+            .disabled(fixed_directory_missing || read_only_unsupported || form.avatar.pending.get())
             .on_click(move |_, window, cx| {
-                let Some(working_dir) = submit_form.directory.borrow().clone() else {
-                    return;
-                };
+                let working_dir = submit_form.configured_directory();
                 let name = submit_form.name.read(cx).value().trim().to_owned();
                 if name.is_empty() {
                     submit_form.error.replace(Some("请输入助手名称。".into()));
@@ -623,6 +638,9 @@ impl Workbench {
                     hidden: original.is_some_and(|bot| bot.hidden),
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
+                    workspace_mode: submit_form.workspace_mode.get(),
+                    project_subdirectory: submit_form.project_subdirectory.read(cx).value().to_string(),
+                    workspace_read_only: submit_form.workspace_read_only.get(),
                     cli: submit_form.cli.get(),
                     bypass_permissions: submit_form.bypass_permissions.get(),
                     description: submit_form.description.read(cx).value().trim().to_owned(),
@@ -895,11 +913,18 @@ impl Workbench {
             let Some(bot) = self.bot_store.bots.iter().find(|item| item.id == id) else {
                 return;
             };
+            let cwd = match self.bot_workspace_directory(bot, self.active_bot_conversation()) {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    self.show_bot_ui_error(error, cx);
+                    return;
+                }
+            };
             ModelTarget {
                 profile: bot.profile_id.clone(),
                 cli: Some(bot.cli),
                 executable: bot.executable.clone(),
-                cwd: bot.working_dir.clone(),
+                cwd,
             }
         } else {
             let choice = self.selected_coordinator();
@@ -1285,6 +1310,149 @@ fn model_page_controls(picker: &Rc<ModelPicker>, page: usize, pages: usize, p: P
                 window.refresh();
             }),
         )
+}
+
+fn bot_workspace_fields(
+    form: &Rc<BotForm>,
+    view: &WeakEntity<Workbench>,
+    project: Option<&BotProject>,
+    p: Palette,
+    cx: &App,
+) -> Div {
+    let mode = form.workspace_mode.get();
+    let mode_form = form.clone();
+    let path = form.directory.borrow().clone();
+    let preview = form.model_directory(project, cx);
+    assistant_form_section("工作目录", p)
+        .child(form_field(
+            "目录模式",
+            p,
+            button("bot-form-workspace-mode", workspace_mode_label(mode), p)
+                .w_full()
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for choice in [
+                        WorkspaceMode::Project,
+                        WorkspaceMode::ProjectSubdirectory,
+                        WorkspaceMode::Fixed,
+                    ] {
+                        let form = mode_form.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(workspace_mode_label(choice))
+                                .checked(choice == form.workspace_mode.get())
+                                .on_click(move |_, window, _| {
+                                    form.workspace_mode.set(choice);
+                                    form.error.replace(None);
+                                    window.refresh();
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        ))
+        .when(mode == WorkspaceMode::ProjectSubdirectory, |el| {
+            el.child(form_field(
+                "项目内相对路径",
+                p,
+                input(&form.project_subdirectory, "项目内相对路径", p),
+            ))
+        })
+        .when(mode == WorkspaceMode::Fixed, |el| {
+            let browse_form = form.clone();
+            let browse_view = view.clone();
+            let displayed_path = path.unwrap_or_else(|| "选择并确认目录".into());
+            el.child(form_field(
+                "目录路径",
+                p,
+                row()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .id("bot-form-directory")
+                            .h(px(28.))
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.input)
+                            .child(icon(IconName::Folder, 13., p.dim))
+                            .child(muted(displayed_path.clone(), p).truncate())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(displayed_path.clone()).build(window, cx)
+                            }),
+                    )
+                    .child(
+                        button("bot-form-browse-directory", "浏览…", p)
+                            .h(px(28.))
+                            .on_click(move |_, window, cx| {
+                                let form = browse_form.clone();
+                                let profile = form.host().id;
+                                let expected = profile.clone();
+                                let initial = form.configured_directory();
+                                let _ = browse_view.update(cx, |view, cx| {
+                                    view.open_bot_folder_picker(
+                                        profile,
+                                        initial,
+                                        move |path, window, _| {
+                                            if form.host().id == expected {
+                                                form.directory.replace(Some(path));
+                                                form.error.replace(None);
+                                                window.refresh();
+                                            }
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    ),
+            ))
+        })
+        .when_some(project, |el, project| {
+            let host = form.host();
+            match workspace::project_root(project, &host.id) {
+                Ok(root) if mode == WorkspaceMode::Fixed => {
+                    if form.directory.borrow().as_deref() == Some(root) {
+                        el
+                    } else {
+                        el.child(muted(
+                            format!(
+                                "固定目录与项目根目录 {} 分开使用",
+                                crate::config::display_path(root)
+                            ),
+                            p,
+                        ))
+                    }
+                }
+                Ok(_) => el.children(preview.map(|path| {
+                    muted(
+                        format!("当前项目 · {}", crate::config::display_path(&path)),
+                        p,
+                    )
+                    .line_clamp(2)
+                })),
+                Err(_) => el.child(
+                    muted("当前项目尚未为此执行环境配置工作目录映射。", p).text_color(p.warn),
+                ),
+            }
+        })
+        .when(project.is_none() && mode != WorkspaceMode::Fixed, |el| {
+            el.child(muted(
+                "文件夹项目使用项目绑定。默认项目未设置工作目录时沿用助手目录。",
+                p,
+            ))
+        })
+}
+
+fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Project => "跟随项目",
+        WorkspaceMode::ProjectSubdirectory => "项目子目录",
+        WorkspaceMode::Fixed => "固定目录",
+    }
 }
 
 fn avatar_form_field(

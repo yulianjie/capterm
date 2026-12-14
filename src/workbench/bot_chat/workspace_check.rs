@@ -1,0 +1,323 @@
+//! Async preparation uses the same revocable tickets as SSH connection waits.
+//! No CLI is started until the UI thread has rechecked the queue entry.
+use super::*;
+use crate::bot::launch::{CheckedLaunch, LaunchSpec, RuleSource, queue_stamp};
+use crate::ssh::Connection;
+use std::sync::Arc;
+
+pub(in crate::workbench) struct PreparedWorker {
+    checked: CheckedLaunch,
+    connection: Option<Arc<Connection>>,
+}
+
+impl Workbench {
+    pub(super) fn assignment_binding(&self, room: &str, bot: &BotDefinition) -> Result<String> {
+        queue_stamp(&self.bot_store, room, bot, self.assistant_binding(bot)?)
+    }
+
+    fn workspace_connection(&self, profile: &str) -> Result<Option<Arc<Connection>>> {
+        if crate::bot::on_device(profile) {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.bot_tab(profile)
+                .and_then(|tab| tab.connection.clone())
+                .context("请先连接项目或助手所在的 SSH 主机。")?,
+        ))
+    }
+
+    fn workspace_sources(
+        &self,
+        key: &TurnKey,
+        task: &BoundTask,
+        profile: &str,
+    ) -> Result<(LaunchSpec, Option<Arc<Connection>>, Option<RuleSource>)> {
+        let room = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room)
+            .context("会话已不存在")?;
+        let row = room.task(&task.id).context("任务已不存在")?;
+        let spec = LaunchSpec::new(&self.bot_store, room, row)?;
+        let connection = self.workspace_connection(profile)?;
+        let source = if room.project_id == DEFAULT_PROJECT_ID {
+            None
+        } else {
+            let project = self
+                .bot_store
+                .project(&room.project_id)
+                .context("找不到所属项目")?;
+            Some(RuleSource {
+                choice: project.coordinator.clone(),
+                root: project.working_dir.clone(),
+                connection: self.workspace_connection(&project.profile_id)?,
+            })
+        };
+        Ok((spec, connection, source))
+    }
+
+    pub(super) fn check_assignment_workspace(
+        &mut self,
+        key: &TurnKey,
+        task: &BoundTask,
+        profile: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let check = self.workspace_sources(key, task, profile);
+        let ticket = self.new_id();
+        let live = self.main_turns.get_mut(key).unwrap();
+        live.connecting.insert(
+            ticket,
+            WaitingAssignment {
+                task: task.clone(),
+                wait: AssignmentWait::Checking,
+            },
+        );
+        let events = self.events.clone();
+        let key = key.clone();
+        self.set_chat_progress(&key, "正在核验执行目录与交接证据…".into(), cx);
+        self.runtime.spawn(async move {
+            let result = async {
+                let (spec, connection, source) = check?;
+                let rules = match source {
+                    Some(r) => r.read().await?,
+                    None => None,
+                };
+                let checked = spec.check(connection.as_deref(), rules).await?;
+                Ok(Box::new(PreparedWorker {
+                    checked,
+                    connection,
+                }))
+            }
+            .await;
+            let _ = events
+                .send(Event::MainChat(ChatEvent::WorkspaceChecked {
+                    key,
+                    ticket,
+                    result,
+                }))
+                .await;
+        });
+    }
+
+    pub(super) fn after_workspace_check(
+        &mut self,
+        key: &TurnKey,
+        ticket: u64,
+        result: Result<Box<PreparedWorker>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.main_turns.get_mut(key).filter(|live| !live.stopping) else {
+            return;
+        };
+        let Some(waiting) = live.connecting.remove(&ticket) else {
+            return;
+        };
+        let task = waiting.task;
+        let ready = matches!(live.phase, Phase::Ready)
+            && self
+                .bot_store
+                .conversations
+                .iter()
+                .find(|r| r.id == key.room)
+                .is_some_and(|room| !room.dispatch_paused(&key.turn) && is_runnable(room, &task));
+        if !ready {
+            live.pending.push_back(task);
+        } else if let Err(error) =
+            result.and_then(|prepared| self.launch_checked_worker(key, &task, *prepared, cx))
+        {
+            let reason = format!("任务未启动，请核对执行环境、项目目录和交接材料后重试。{error:#}");
+            let message = crate::bot::launch::short_problem(&reason);
+            let saved = self.change_bot_store(
+                |store| store.system_question(&key.room, &task.id, &message, vec!["重试".into()]),
+                cx,
+            );
+            if let Err(error) = saved {
+                self.record_dispatch_problem(key, &task.id, None, &format!("{error:#}"), cx);
+            } else {
+                self.set_chat_progress(key, message, cx);
+            }
+        }
+        self.settle_bot_round(key, window, cx);
+    }
+
+    fn launch_checked_worker(
+        &mut self,
+        key: &TurnKey,
+        task: &BoundTask,
+        prepared: PreparedWorker,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let checked = prepared.checked;
+        let room = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room)
+            .context("会话已不存在")?;
+        let row = room.task(&task.id).context("任务已不存在")?;
+        let turn = room
+            .turns
+            .iter()
+            .find(|t| t.id == key.turn)
+            .context("轮次已结束")?;
+        let bot = self
+            .bot_store
+            .bots
+            .iter()
+            .find(|b| b.id == row.bot_id)
+            .context("助手已不存在")?;
+        ensure!(
+            self.assignment_binding(&key.room, bot)? == task.binding,
+            "等待期间助手或项目配置已更改"
+        );
+        if let Some(connection) = prepared.connection {
+            ensure!(
+                self.workspace_connection(&bot.profile_id)?
+                    .is_some_and(|c| Arc::ptr_eq(&connection, &c)),
+                "核验后 SSH 连接发生变化"
+            );
+        }
+        if turn.project_rules_digest().is_some_and(|hash| {
+            hash != crate::bot::local_agent::project_rules_digest(checked.rules.as_deref())
+        }) {
+            self.change_bot_store(
+                |store| {
+                    let turn = store
+                        .conversations
+                        .iter_mut()
+                        .find(|r| r.id == key.room)
+                        .and_then(|r| r.turn_mut(&key.turn))
+                        .context("轮次已结束")?;
+                    turn.events.push(TurnEvent {
+                        proposal_id: None,
+                        kind: TurnEventKind::RulesChanged,
+                        at: crate::config::sync_time(),
+                        message: "项目 BOTS.md 已变化，正在重新核对派工与剩余任务。".into(),
+                        task_id: Some(task.id.clone()),
+                    });
+                    Ok(())
+                },
+                cx,
+            )?;
+            let live = self.main_turns.get_mut(key).unwrap();
+            live.pending.push_front(task.clone());
+            live.recall_connections();
+            return Ok(());
+        }
+        // Recalled wait tickets and delayed checks can outlive a writer.
+        // Consult the durable task state as well as the local active map.
+        for other in &self.bot_store.conversations {
+            for interrupted in other.tasks.iter().filter(|other_task| {
+                other_task.id != task.id
+                    && other_task.status == TaskStatus::Interrupted
+                    && !other_task.restorable()
+            }) {
+                if let Some(run) = other
+                    .runs
+                    .iter()
+                    .rev()
+                    .find(|run| Some(&run.id) == interrupted.run_id.as_ref())
+                    && run.status == BotRunStatus::Interrupted
+                    && run
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|work| checked.workspace.conflicts_with(work))
+                {
+                    anyhow::bail!(
+                        "会话「{}」中任务 #{} 的进程退出状态未知。请先核实并处理该任务。",
+                        other.title,
+                        interrupted.seq
+                    );
+                }
+            }
+        }
+        if let Some(owner) = self
+            .bot_store
+            .conversations
+            .iter()
+            .flat_map(|r| &r.runs)
+            .find(|run| {
+                run.status.is_running()
+                    && self.bot_runs.contains_key(&run.id)
+                    && run
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|workspace| checked.workspace.conflicts_with(workspace))
+            })
+        {
+            let owner = owner.id.clone();
+            let ticket = self.new_id();
+            let live = self.main_turns.get_mut(key).unwrap();
+            live.connecting.insert(
+                ticket,
+                WaitingAssignment {
+                    task: task.clone(),
+                    wait: AssignmentWait::Writer(owner),
+                },
+            );
+            self.set_chat_progress(key, "正在等待同一工作目录中的写入结束…".into(), cx);
+            return Ok(());
+        }
+        let detail = format!("@{} 正在执行任务…", bot.name);
+        let id = self.start_addressed_task(&key.room, &task.id, &task.binding, &checked, cx)?;
+        self.main_turns.get_mut(key).unwrap().active.insert(id);
+        self.set_chat_progress(key, detail, cx);
+        Ok(())
+    }
+}
+
+impl Workbench {
+    pub(in crate::workbench) fn release_workspace_waiters(
+        &mut self,
+        id: &str,
+        status: BotRunStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut affected = Vec::new();
+        for (key, live) in &mut self.main_turns {
+            let mut tickets = live
+                .connecting
+                .iter()
+                .filter_map(|(ticket, entry)| {
+                    matches!(&entry.wait,AssignmentWait::Writer(run) if run==id).then_some(*ticket)
+                })
+                .collect::<Vec<_>>();
+            tickets.sort_unstable();
+            if tickets.is_empty() {
+                continue;
+            }
+            let mut unknown = vec![];
+            for ticket in tickets {
+                let entry = live.connecting.remove(&ticket).unwrap();
+                if status == BotRunStatus::Interrupted {
+                    unknown.push(entry.task.id);
+                } else {
+                    live.pending.push_back(entry.task);
+                }
+            }
+            affected.push((key.clone(), unknown));
+        }
+        for (key, unknown) in affected {
+            for task in unknown {
+                if let Err(error) = self.change_bot_store(
+                    |store| {
+                        store.system_question(
+                            &key.room,
+                            &task,
+                            "同一工作目录中的其他执行退出状态未知，请核实后重试。",
+                            vec!["重试".into()],
+                        )
+                    },
+                    cx,
+                ) {
+                    self.record_dispatch_problem(&key, &task, None, &format!("{error:#}"), cx);
+                }
+            }
+            self.settle_bot_round(&key, window, cx);
+        }
+    }
+}

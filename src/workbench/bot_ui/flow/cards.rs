@@ -305,10 +305,12 @@ impl Workbench {
         let Some(handoff) = &task.handoff else {
             return div();
         };
+        let paths = handoff.evidence_files.join("\n");
         let fields = [
             ("产出", handoff.outputs.as_deref()),
             ("已完成", handoff.completed.as_deref()),
             ("证据", handoff.evidence.as_deref()),
+            ("核验文件", (!paths.is_empty()).then_some(paths.as_str())),
             ("待办", handoff.open_items.as_deref()),
         ]
         .into_iter()
@@ -757,13 +759,20 @@ impl Workbench {
                 .map(flow_activity_text)
         });
         let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
-        let (location, directory) = bot.map_or_else(
+        let (location, directory) = run.map_or_else(
             || {
-                run.map_or((String::new(), ""), |run| {
-                    (run.target.clone(), run.working_dir.as_str())
-                })
+                bot.map_or_else(
+                    || (String::new(), String::new()),
+                    |bot| {
+                        (
+                            self.flow_bot_location(bot),
+                            self.bot_workspace_directory(bot, Some(room))
+                                .unwrap_or_default(),
+                        )
+                    },
+                )
             },
-            |bot| (self.flow_bot_location(bot), bot.working_dir.as_str()),
+            |run| (run.target.clone(), run.working_dir.clone()),
         );
         let route = bot.map_or_else(
             || {

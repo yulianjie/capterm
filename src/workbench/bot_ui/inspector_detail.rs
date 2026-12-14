@@ -54,7 +54,7 @@ impl Workbench {
         let path = run
             .filter(|run| !run.target.is_empty() || !run.working_dir.is_empty())
             .map(|run| panel_location(&run.target, &run.working_dir))
-            .or_else(|| bot.map(|bot| panel_location(&self.bot_host_label(bot), &bot.working_dir)));
+            .or_else(|| bot.and_then(|bot| self.bot_workspace_directory(bot,Some(room)).ok().map(|path|panel_location(&self.bot_host_label(bot),&path))));
         let model = run
             .and_then(|run| run.model.as_deref())
             .or(task.model.as_deref())
@@ -810,6 +810,10 @@ fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntr
         }
     }
     for run in runs {
+        for (path,digest) in &run.produced_files {
+            let file=run.workspace.as_ref().map_or_else(||path.clone(), |work|work.file_name(path));
+            entries.push(TimelineEntry::new(run.finished_at,IconName::Info,format!("交接文件已核验 · {file}\nSHA-256 {digest}")));
+        }
         if !run.target.is_empty()
             && !visible_run_activity(run, streaming)
                 .any(|event| event.text.starts_with("启动") || event.text.starts_with("连接"))
