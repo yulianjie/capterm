@@ -16,6 +16,7 @@ use crate::config::{self, ConnectionProfile, Protocol};
 pub(crate) mod attachments;
 pub(crate) mod avatar_image;
 pub(crate) mod board;
+mod builtin;
 mod cli;
 pub(crate) mod context_usage;
 pub(crate) mod conversation;
@@ -764,6 +765,9 @@ pub(crate) struct BotStore {
     )]
     pub(crate) coordinator_avatar: Option<Arc<gpui_kit::Image>>,
     pub(crate) bots: Vec<BotDefinition>,
+    // Installing the starter assistant is a one-time migration, even if later deleted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    capterm_bot_initialized: bool,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -780,6 +784,7 @@ impl Default for BotStore {
             default_coordinator: CoordinatorChoice::default(),
             coordinator_avatar: None,
             bots: Vec::new(),
+            capterm_bot_initialized: false,
             conversations: Vec::new(),
             quick_hosts: Vec::new(),
             runtime_owners: HashMap::new(),

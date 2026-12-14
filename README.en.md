@@ -18,6 +18,10 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 ## Bot quick start
 
+**Ask the built-in CapTerm assistant (`CapTerm助手`).** The first time you open the Bot workspace, CapTerm adds a local assistant with the [`capterm-bots` skill](.agents/skills/capterm-bots/SKILL.md) and a three-person example. It uses your local Codex CLI and its configured model by default. Sign in to Codex, then select `CapTerm助手` in the sidebar and ask it to draft a project `BOTS.md` and a `BOT.md` for each team member. For SSH handoffs, add both assistants to the same project conversation. See the [local and SSH walkthrough (Chinese)](docs/bots-md.md#本机与-ssh-助手试跑).
+
+### Draft release notes with two assistants
+
 1. **Set up a CLI.** Install and sign in to Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, or DeepSeek Harness on your computer. Confirm it works in your terminal. The lead assistant and both members can share the same CLI for this walkthrough.
 2. **Register two assistants.** Switch to **Bot** at the top of the window. Open the **New (新建…)** dropdown on the left and choose **New Assistant (新建助手…)**. Create `ChangeReview` and `TestCheck` with the local environment, **Project root (项目根目录)** as the task target, and the same CLI. In **Assistant Description (助手介绍)**, give `ChangeReview` the description “Review Git changes and summarize user-visible changes” and `TestCheck` the description “Find the repository's test commands and list the checks to run before release.” The lead assistant uses these descriptions to assign work. Leave the model blank to use the CLI's configuration.
 3. **Add a project and send the request.** Add the local Git repository folder as a project from the Bot sidebar. Create a collaboration conversation in the project, select both members, and choose the authenticated lead assistant CLI. Then send the following message.

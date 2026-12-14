@@ -46,10 +46,14 @@ impl Workbench {
             self.refresh_wsl_distributions(false, window, cx);
             if self.bot_store_lock.is_none() {
                 match BotStore::open() {
-                    Ok((store, lock)) => {
+                    Ok((mut store, lock)) => {
+                        // A broken starter directory must not lock users out of their other bots.
+                        self.bot_problem = store
+                            .ensure_capterm_bot()
+                            .err()
+                            .map(|error| format!("无法添加内置 CapTerm 助手：{error:#}"));
                         self.bot_store = store;
                         self.bot_store_lock = Some(lock);
-                        self.bot_problem = None;
                         self.start_bot_refresh(window, cx);
                     }
                     Err(error) => {
