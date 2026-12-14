@@ -29,6 +29,7 @@ pub(crate) enum TurnEventKind {
     System,
     Plan,
     Steering,
+    HandoffConflict,
     Revision,
     Stop,
 }
@@ -44,17 +45,27 @@ pub(crate) struct TurnEvent {
 }
 
 impl MainTurn {
-    pub(crate) fn revision_pending(&self) -> bool {
+    fn pending_changes(&self) -> impl Iterator<Item = &TurnEvent> {
         self.events
             .iter()
             .rev()
-            .find(|e| {
-                matches!(
-                    e.kind,
-                    TurnEventKind::Steering | TurnEventKind::Revision | TurnEventKind::Stop
-                )
-            })
-            .is_some_and(|e| e.kind == TurnEventKind::Steering)
+            .take_while(|e| !matches!(e.kind, TurnEventKind::Revision | TurnEventKind::Stop))
+    }
+
+    // Only a coordinator revision or an explicit stop consumes a conflict.
+    // An interjection changes user scope but must not erase a pending dispute.
+    pub(crate) fn pending_handoff_conflicts(&self) -> impl Iterator<Item = &TurnEvent> {
+        self.pending_changes()
+            .filter(|e| e.kind == TurnEventKind::HandoffConflict)
+    }
+
+    pub(crate) fn user_revision_pending(&self) -> bool {
+        self.pending_changes()
+            .any(|e| e.kind == TurnEventKind::Steering)
+    }
+
+    pub(crate) fn revision_pending(&self) -> bool {
+        self.user_revision_pending() || self.pending_handoff_conflicts().next().is_some()
     }
 
     pub(crate) fn request_version(&self) -> usize {
@@ -443,6 +454,24 @@ impl BotConversation {
         // when escaped into the request. Let the snapshot count its omitted rows.
         let mut context = self.coordinator_board(current, budget / 4, history_start);
         let mut remaining = budget.saturating_sub(context.lines().map(history_line_cost).sum());
+        // A delegate control line is removed from the worker's visible reply.
+        // Preserve the actual transfer for the final summary, tied to the run
+        // that made it. A retry, withdrawal or parallel assignment cannot
+        // stand in for another run's result.
+        let mut handoffs = HashMap::new();
+        for next in self.tasks.iter().filter(|task| task.withdrawn.is_none()) {
+            for (id, report) in &next.dependency_handoffs {
+                handoffs.insert(id.as_str(), (next, report));
+            }
+            if !next.parallel
+                && !next.board_refresh
+                && let super::board::TaskCaller::Assistant { run_id, .. } = &next.caller
+                && let Some(report) = &next.handoff
+                && report != &super::board::Handoff::default()
+            {
+                handoffs.insert(run_id.as_str(), (next, report));
+            }
+        }
         let mut by_turn = HashMap::<&str, Vec<&BotRun>>::new();
         let mut unassigned = Vec::new();
         for run in self.runs.iter().rev() {
@@ -470,6 +499,14 @@ impl BotConversation {
         'history: for turn in self.turns[start..end].iter().rev() {
             let is_current = Some(turn.id.as_str()) == current;
             for run in by_turn.get(turn.id.as_str()).into_iter().flatten() {
+                let handoff = handoffs.get(run.id.as_str()).filter(|(next, _)| {
+                    run.status == BotRunStatus::Succeeded
+                        && next.turn_id == turn.id
+                        && run.task_id.as_ref().is_some_and(|source| {
+                            next.parent_task_id() == Some(source.as_str())
+                                || next.depends_on.contains(source)
+                        })
+                });
                 let retry = run
                     .task_id
                     .as_deref()
@@ -487,7 +524,10 @@ impl BotConversation {
                 let Some((line, cost)) = fit_history_record(share, |limit| {
                     let task = excerpt_limit(1600).min(limit / 4);
                     let result = excerpt_limit(4600).min(limit - limit / 4);
-                    serde_json::json!({
+                    let summary = handoff
+                        .and_then(|(_, report)| report.completed.as_deref())
+                        .filter(|text| !text.trim().is_empty());
+                    let mut record = serde_json::json!({
                         "kind": "assistant_task",
                         "turn_id": turn.id,
                         "task_id": run.task_id,
@@ -495,15 +535,31 @@ impl BotConversation {
                         "assistant": excerpt_head(&run.bot_name, 96),
                         "task": excerpt_head(&run.prompt, task),
                         "status": run.status.label(),
-                        "result": excerpt_tail(&run.output, result),
+                        "result": summary.map_or_else(|| excerpt_tail(&run.output, result), |text| excerpt_head(text, result)),
                         "current_turn": is_current,
                         "coordinator_retry": retry.map(|r| serde_json::json!({
                             "previous_run_id": r.previous_run_id,
                             "cause": r.cause.as_deref().map(|c| excerpt_head(c, task / 4)),
                             "instructions": excerpt_head(&r.instructions, task / 2),
                         })),
-                    })
-                    .to_string()
+                    });
+                    if let Some((next, report)) = handoff
+                        && limit >= 768
+                    {
+                        let field = |value: &Option<String>| {
+                            value
+                                .as_deref()
+                                .map(|text| excerpt_head(text, (limit / 8).min(2048)).into_owned())
+                        };
+                        record["handoff"] = serde_json::json!({
+                            "task_id": next.id,
+                            "to": excerpt_head(&next.bot_name, 96),
+                            "evidence": field(&report.evidence),
+                            "outputs": field(&report.outputs),
+                            "open_items": field(&report.open_items),
+                        });
+                    }
+                    record.to_string()
                 }) else {
                     break 'history;
                 };

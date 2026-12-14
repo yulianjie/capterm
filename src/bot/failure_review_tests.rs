@@ -1263,8 +1263,16 @@ async fn offline_cli_revision_sees_all_work_and_only_latest_user_scope_can_dispa
     }
     let thread = &mut store.conversations[0];
     let main = thread.turn_mut(&turn).unwrap();
+    main.events.push(conversation::TurnEvent {
+        kind: conversation::TurnEventKind::HandoffConflict,
+        task_id: Some(task.clone()),
+        at: 1,
+        message: "Two reviewers claimed this handoff".into(),
+    });
+    assert!(main.revision_pending() && !main.user_revision_pending());
     main.steer("pause build")?;
     let request = main.steer("keep independent checks")?;
+    assert_eq!(main.request_version(), 2);
     let choice = CoordinatorChoice {
         cli: Some(BotCli::Codex),
         executable: executable.to_string_lossy().into_owned(),
@@ -1307,6 +1315,10 @@ async fn offline_cli_revision_sees_all_work_and_only_latest_user_scope_can_dispa
     assert!(assignments.is_empty());
     let prompt = fs::read_to_string(dir.join("prompt-1"))?;
     assert!(prompt.contains("pause build") && prompt.contains("keep independent checks"));
+    let data: serde_json::Value = serde_json::from_str(prompt.lines().last().unwrap())?;
+    assert_eq!(data["handoff_conflicts"][0]["task_id"], task);
+    assert_eq!(data["current_user_request"], request);
+    assert!(!request.contains("Two reviewers"));
     assert!(prompt.contains(&running.run_id) && prompt.contains(&dependent));
     assert!(thread.tasks.iter().all(|t| prompt.contains(&t.id)));
     thread.withdraw_tasks(&turn, &stop_task_ids, "replaced")?;

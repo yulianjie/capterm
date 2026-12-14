@@ -192,6 +192,7 @@ impl Workbench {
                 use crate::bot::conversation::TurnEventKind;
                 let label = match event.kind {
                     TurnEventKind::Steering => "你 · 插话",
+                    TurnEventKind::HandoffConflict => "系统 · 交接冲突",
                     TurnEventKind::Revision => "主助手 · 调整计划",
                     TurnEventKind::Plan => "主助手 · 派工",
                     TurnEventKind::System | TurnEventKind::Stop => "系统",

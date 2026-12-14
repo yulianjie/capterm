@@ -20,6 +20,8 @@ use crate::bot::{
     native_coordinator::NativeCoordinatorStart,
 };
 
+#[cfg(test)]
+mod handoff_flow_tests;
 mod revision;
 
 const MAX_IN_FLIGHT_ASSIGNMENTS: usize = 16;
@@ -375,10 +377,13 @@ impl Workbench {
                 .map(str::to_owned)
             });
         let remaining_task_slots = thread.remaining_task_slots(&key.turn);
-        let revising = thread
+        let revision = thread
             .turns
             .iter()
-            .any(|t| t.id == key.turn && t.revision_pending());
+            .find(|t| t.id == key.turn && t.revision_pending());
+        let revising = revision.is_some();
+        let resolving_handoff =
+            revision.is_some_and(|t| t.pending_handoff_conflicts().next().is_some());
         let failure_review = if revising {
             None
         } else {
@@ -418,6 +423,8 @@ impl Workbench {
             key,
             if waiting {
                 "正在连接项目的 SSH 主机…"
+            } else if resolving_handoff {
+                "主助手正在核对交接冲突…"
             } else if revising {
                 "主助手正在根据插话调整计划…"
             } else if failure_review.is_some() {
@@ -882,7 +889,7 @@ impl Workbench {
                 let mut message =
                     text.unwrap_or_else(|| format!("本次派工分为 {} 项任务。", ids.len()));
                 if let Some(stop) = stop {
-                    room.withdraw_tasks(&key.turn, stop, "主助手根据插话调整计划")?;
+                    room.withdraw_tasks(&key.turn, stop, "主助手调整计划")?;
                     if !ids.is_empty() {
                         let numbers = ids
                             .iter()
@@ -1362,7 +1369,9 @@ impl Workbench {
                 .and_then(|effect| {
                     match effect {
                         WorkerActionEffect::Ignored => return Ok(false),
-                        WorkerActionEffect::Updated | WorkerActionEffect::NeedsApproval => {}
+                        WorkerActionEffect::Updated
+                        | WorkerActionEffect::NeedsApproval
+                        | WorkerActionEffect::Conflict => {}
                         WorkerActionEffect::Withdrawn => withdrawn = true,
                         WorkerActionEffect::Delegated(id) | WorkerActionEffect::Refresh(id) => {
                             let row = next
@@ -1496,23 +1505,29 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let room = key.room.as_str();
-        if !self.main_turns.contains_key(key) {
+        let Some(live) = self.main_turns.get_mut(key) else {
             return;
-        }
-        let live = &self.main_turns[key];
+        };
         if !live.stopping
             && matches!(live.phase, Phase::Ready)
-            && self
+            && let Some(turn) = self
                 .bot_store
                 .conversations
                 .iter()
                 .find(|r| r.id == room)
-                .is_some_and(|r| {
+                .and_then(|r| {
                     r.turns
                         .iter()
-                        .any(|t| t.id == key.turn && t.revision_pending())
+                        .find(|t| t.id == key.turn && t.revision_pending())
                 })
         {
+            // A conflict can also be recorded while a failed caller finishes
+            // its retry. Hold pending SSH launches and collect the final worker
+            // outcomes before reviewing ownership. User steering stays immediate.
+            live.recall_connections();
+            if !turn.user_revision_pending() && !live.active.is_empty() {
+                return;
+            }
             self.ask_coordinator(key, None, window, cx);
             return;
         }

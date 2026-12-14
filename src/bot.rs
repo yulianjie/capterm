@@ -1983,61 +1983,49 @@ impl BotStore {
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
         );
         let run_id = Uuid::new_v4().to_string();
-        let mut input = conversation.input(
-            &prompt,
-            &bot.description,
-            turn_id,
-            resume.as_ref().map(|(index, _)| *index),
-        );
-        let board_snapshot_size = if let Some(task_id) = task_id {
-            let snapshot = conversation.launch_snapshot(turn_id, task_id, &run_id);
-            let user_scope = conversation
+        let task = task_id.and_then(|id| conversation.task(id));
+        let mut input = if task.is_none_or(|task| matches!(task.caller, board::TaskCaller::User)) {
+            conversation.input(
+                &prompt,
+                if task.is_some() { "" } else { &bot.description },
+                turn_id,
+                resume.as_ref().map(|(index, _)| *index),
+            )
+        } else {
+            prompt.as_bytes().to_vec()
+        };
+        let board_snapshot_size = if let Some(task) = task {
+            let turn = conversation
                 .turns
                 .iter()
-                .find(|turn| Some(turn.id.as_str()) == turn_id)
+                .find(|turn| turn.id == task.turn_id);
+            let user_scope = turn
                 .filter(|turn| turn.has_steering() || turn.prompt != prompt.as_ref())
-                .map(|turn| {
-                    if turn.has_steering() {
-                        turn.effective_request()
-                    } else {
-                        excerpt_head(&turn.prompt, 4096).into_owned()
-                    }
-                });
-            let index = conversation
-                .tasks
-                .iter()
-                .filter(|t| Some(t.turn_id.as_str()) == turn_id && t.id != task_id)
-                .map(|t| {
-                    (
-                        &t.id,
-                        &t.run_id,
-                        excerpt_head(&t.bot_name, 96),
-                        t.status,
-                        t.reported_status,
-                        t.withdrawn.is_some(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let peer_index = if index.is_empty() {
-                String::new()
-            } else {
-                serde_json::to_string(&index)?
-            };
+                .map(|turn| turn.effective_request());
+            let context = conversation.worker_task_context(
+                task,
+                &run_id,
+                turn.map_or(0, |turn| turn.request_version()),
+            );
+            let full_board = (task.board_refresh && task.inspect_target.is_none())
+                .then(|| conversation.launch_snapshot(Some(&task.turn_id), &task.id, &run_id));
+            let peer_index = full_board
+                .as_ref()
+                .map(|_| conversation.worker_peer_index(task));
             let peers: Vec<_> = self
                 .bots
                 .iter()
                 .filter(|peer| conversation.members.contains(&peer.id))
-                .cloned()
                 .collect();
             input = board::worker_input(
-                &snapshot,
+                &context,
                 &peers,
                 bot,
                 user_scope.as_deref(),
-                &peer_index,
+                full_board.as_deref().zip(peer_index.as_deref()),
                 input,
             );
-            Some(BoardSnapshotSize {
+            full_board.map(|snapshot| BoardSnapshotSize {
                 tasks: snapshot.lines().count().saturating_sub(1),
                 bytes: snapshot.len(),
             })
@@ -2269,9 +2257,10 @@ impl BotStore {
                     if let Some((turn_id, message)) = event
                         && let Some(turn) = conversation.turn_mut(&turn_id)
                     {
-                        turn.record_event(message, Some(id));
+                        turn.record_event(message, Some(id.clone()));
                     }
                 }
+                conversation.finish_unconfirmed_handoffs(&id);
             }
         }
         true

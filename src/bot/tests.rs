@@ -1411,7 +1411,7 @@ fn main_turn(store: &mut BotStore, room: &str) -> Result<String> {
     Ok(id)
 }
 
-fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
+pub(super) fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
     let mut bot = definition(BotCli::Codex);
     bot.profile_id = LOCAL_PROFILE.to_owned();
     bot.name = name.to_owned();
@@ -1422,7 +1422,7 @@ fn local_bot(store: &mut BotStore, name: &str) -> Result<String> {
     Ok(id)
 }
 
-fn start_local_task(
+pub(super) fn start_local_task(
     store: &mut BotStore,
     room: &str,
     bot: &str,
@@ -1434,7 +1434,7 @@ fn start_local_task(
     Ok((task, run))
 }
 
-fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
+pub(super) fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
     WorkerAction::Delegate {
         task_id: task_id.to_owned(),
         assistant: assistant.to_owned(),
@@ -1447,7 +1447,7 @@ fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerActio
     }
 }
 
-fn delegated_id(effect: WorkerActionEffect) -> String {
+pub(super) fn delegated_id(effect: WorkerActionEffect) -> String {
     let WorkerActionEffect::Delegated(id) = effect else {
         panic!("expected delegation, got {effect:?}")
     };
@@ -2557,14 +2557,9 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
     assert!(snapshot.contains(&root) && snapshot.contains(&alpha_invocation.run_id));
     assert!(snapshot.contains("@Beta Bot"));
     assert!(!snapshot.contains(&other_task));
-    let snapshot_lines = snapshot
-        .lines()
-        .skip_while(|line| !line.contains("\"kind\":\"task_board\""))
-        .take_while(|line| line.starts_with('{'))
-        .collect::<Vec<_>>();
-    let size = store.conversations[0].runs[0].board_snapshot_size.unwrap();
-    assert_eq!(size.tasks, 1);
-    assert_eq!(size.bytes, snapshot_lines.join("\n").len());
+    assert!(snapshot.contains("\"kind\":\"task_context\""));
+    assert!(!snapshot.contains("\"kind\":\"task_board\""));
+    assert!(store.conversations[0].runs[0].board_snapshot_size.is_none());
 
     let action = delegate_action(&root, "@Beta Bot", "Check edge cases");
     assert!(
@@ -2610,7 +2605,12 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
             store.apply_worker_action(
                 &room,
                 &alpha_invocation.run_id,
-                &delegate_action(&root, "@Beta Bot", request)
+                &WorkerAction::Assign {
+                    task_id: root.clone(),
+                    assistant: "@Beta Bot".into(),
+                    request: request.into(),
+                    model: None,
+                }
             )?,
             WorkerActionEffect::Delegated(_)
         ));
@@ -2620,7 +2620,12 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
             .apply_worker_action(
                 &room,
                 &alpha_invocation.run_id,
-                &delegate_action(&root, "@Beta Bot", "Fourth follow-up")
+                &WorkerAction::Assign {
+                    task_id: root.clone(),
+                    assistant: "@Beta Bot".into(),
+                    request: "Fourth follow-up".into(),
+                    model: None,
+                }
             )
             .is_err()
     );
@@ -2724,6 +2729,16 @@ fn task_board_refresh_is_queued_limited_and_durable_after_restart() -> Result<()
     let next_input = String::from_utf8(next.native.input)?;
     assert!(next_input.contains(&root) && next_input.contains(&child));
     assert!(next_input.contains("Continue after reading"));
+    assert!(next_input.contains("\"kind\":\"task_board\""));
+    assert!(next_input.contains("Current turn peers"));
+    let snapshot_lines = next_input
+        .lines()
+        .skip_while(|line| !line.contains("\"kind\":\"task_board\""))
+        .take_while(|line| line.starts_with('{'))
+        .collect::<Vec<_>>();
+    let size = store.conversations[0].runs[1].board_snapshot_size.unwrap();
+    assert_eq!(size.tasks, 2);
+    assert_eq!(size.bytes, snapshot_lines.join("\n").len());
     let WorkerActionEffect::Refresh(second_refresh) = store.apply_worker_action(
         &room,
         &next.run_id,
@@ -2844,6 +2859,99 @@ fn task_snapshot_caps_history_and_keeps_focus_and_parent() -> Result<()> {
 }
 
 #[test]
+fn assigned_worker_gets_direct_dependencies_and_scheduled_follow_ups() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Task context")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let (old, invocation) = start_local_task(&mut store, &room, &alpha, "Old task request")?;
+    store.run_mut(&room, &invocation.run_id).unwrap().output = "Old task result".into();
+    assert!(store.finish_run(&room, &invocation.run_id, BotRunStatus::Succeeded, None));
+
+    let turn = main_turn(&mut store, &room)?;
+    let main = store.conversations[0].turn_mut(&turn).unwrap();
+    main.steer("Only read and verify artifacts")?;
+    main.events.push(conversation::TurnEvent {
+        kind: conversation::TurnEventKind::Revision,
+        at: config::sync_time(),
+        message: "Plan updated".into(),
+        task_id: None,
+    });
+    let mut dependencies = Vec::new();
+    for index in 0..24 {
+        let id = store.enqueue_task(
+            &room,
+            &turn,
+            &alpha,
+            &format!("Prepare artifact {index}"),
+            None,
+            TaskCaller::Coordinator,
+        )?;
+        let run = store.begin_task(&room, &id, None)?;
+        store.run_mut(&room, &run.run_id).unwrap().output = format!(
+            "Conclusion {index}: {} evidence-{index}.md",
+            "细节".repeat(3000)
+        );
+        assert!(store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None));
+        dependencies.push(id);
+    }
+    let unrelated = store.enqueue_task(
+        &room,
+        &turn,
+        &alpha,
+        "Unrelated current task",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let run = store.begin_task(&room, &unrelated, None)?;
+    store.run_mut(&room, &run.run_id).unwrap().output = "Unrelated current result".into();
+    assert!(store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None));
+
+    let review = store.enqueue_task(
+        &room,
+        &turn,
+        &beta,
+        "Review artifacts",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    store.set_task_dependencies(&room, &review, dependencies.clone())?;
+    let follow_up = store.enqueue_task(
+        &room,
+        &turn,
+        &alpha,
+        "Check the review\nPrivate details of that assignment",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    store.set_task_dependencies(&room, &follow_up, vec![review.clone()])?;
+
+    let run = store.begin_task(&room, &review, None)?;
+    let input = String::from_utf8(run.native.input)?;
+    assert!(input.contains("User's task") && input.contains("Only read and verify artifacts"));
+    assert!(input.contains("\"request_version\":1") && input.contains(&review));
+    assert!(input.contains("\"kind\":\"scheduled_follow_up\"") && input.contains(&follow_up));
+    assert!(input.contains("@Alpha") && input.ends_with("Review artifacts"));
+    assert!(input.len() < 24 * 1024);
+    assert!(!input.contains("\"kind\":\"task_board\"") && !input.contains("Current turn peers"));
+    for excluded in [
+        old.as_str(),
+        unrelated.as_str(),
+        "Old task result",
+        "Unrelated current result",
+        "Private details of that assignment",
+    ] {
+        assert!(!input.contains(excluded), "Unexpected context: {excluded}");
+    }
+    for (index, id) in dependencies.iter().enumerate() {
+        assert!(input.contains(id));
+        assert!(input.contains(&format!("Conclusion {index}:")));
+        assert!(input.contains(&format!("evidence-{index}.md")));
+    }
+    Ok(())
+}
+
+#[test]
 fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("Model authorization")?;
@@ -2943,15 +3051,11 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
             .is_err()
     );
 
-    let explicit = WorkerAction::Delegate {
+    let explicit = WorkerAction::Assign {
         task_id: task.clone(),
         assistant: "@Beta".into(),
         request: "Separate second check".into(),
         model: Some("alternate-model".into()),
-        completed: None,
-        outputs: None,
-        evidence: None,
-        open_items: None,
     };
     let child = delegated_id(store.apply_worker_action(&room, &invocation.run_id, &explicit)?);
     assert_eq!(
@@ -3173,7 +3277,102 @@ fn peer_assignment_runs_now_but_delegate_and_inspect_wait_for_success() -> Resul
     assert!(
         text.contains("fresh evidence") && text.contains(&format!("Inspect task {child} first"))
     );
+    assert!(text.contains("\"kind\":\"inspected_task\""));
+    assert!(!text.contains("\"kind\":\"task_board\"") && !text.contains("Current turn peers"));
     assert!(store.begin_task(&room, &handoff, None).is_ok());
+    Ok(())
+}
+
+#[test]
+fn worker_inspection_preserves_the_original_handoff_and_assignment() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Review")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let (source, first) = start_local_task(&mut store, &room, &alpha, "Prepare inputs")?;
+    let turn = store.conversations[0]
+        .task(&source)
+        .unwrap()
+        .turn_id
+        .clone();
+    let unrelated = store.enqueue_task(
+        &room,
+        &turn,
+        &alpha,
+        "Unrelated assignment",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let run = store.begin_task(&room, &unrelated, None)?;
+    store.run_mut(&room, &run.run_id).unwrap().output = "Unrelated report".into();
+    assert!(store.finish_run(&room, &run.run_id, BotRunStatus::Succeeded, None));
+
+    let assignment = format!(
+        "Review the results. {} No performance claims.",
+        "x".repeat(2500)
+    );
+    let mut action = delegate_action(&source, "@Beta", &assignment);
+    if let WorkerAction::Delegate {
+        completed,
+        evidence,
+        ..
+    } = &mut action
+    {
+        *completed = Some("CPU checks passed".into());
+        *evidence = Some("cummin/G2/card.md".into());
+    }
+    let reviewer = delegated_id(store.apply_worker_action(&room, &first.run_id, &action)?);
+    assert_eq!(store.conversations[0].task(&reviewer).unwrap().bot_id, beta);
+    store.run_mut(&room, &first.run_id).unwrap().output = "Source verification results".into();
+    assert!(store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None));
+    let worker = store.begin_task(&room, &reviewer, None)?;
+    let WorkerActionEffect::Refresh(refresh) = store.apply_worker_action(
+        &room,
+        &worker.run_id,
+        &WorkerAction::Inspect {
+            task_id: reviewer.clone(),
+            target_task_id: source.clone(),
+        },
+    )?
+    else {
+        panic!("missing inspection");
+    };
+    assert!(store.finish_run(&room, &worker.run_id, BotRunStatus::Succeeded, None));
+    let resumed = store.begin_task(&room, &refresh, None)?;
+    let input = String::from_utf8(resumed.native.input)?;
+    let records: Vec<serde_json::Value> = input
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('{'))
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?;
+    let record = |kind: &str| {
+        records
+            .iter()
+            .find(|record| record["kind"] == kind)
+            .unwrap()
+    };
+    assert_eq!(record("task_context")["your_task_id"], refresh);
+    assert_eq!(record("refreshed_assignment")["task_id"], reviewer);
+    assert_eq!(record("refreshed_assignment")["request"], assignment);
+    assert_eq!(
+        record("direct_handoff")["handoff"]["completed"],
+        "CPU checks passed"
+    );
+    assert_eq!(
+        record("direct_handoff")["handoff"]["evidence"],
+        "cummin/G2/card.md"
+    );
+    assert_eq!(record("inspected_task")["run_id"], first.run_id);
+    assert_eq!(
+        record("inspected_task")["result_excerpt"],
+        "Source verification results"
+    );
+    assert_eq!(
+        record("inspected_task")["outgoing_evidence"][0],
+        "cummin/G2/card.md"
+    );
+    assert!(!input.contains(&unrelated) && !input.contains("Unrelated report"));
     Ok(())
 }
 
