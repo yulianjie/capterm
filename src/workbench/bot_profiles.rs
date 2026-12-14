@@ -31,19 +31,19 @@ enum SummaryStage {
 }
 
 impl Workbench {
-    pub(super) fn bot_workspace_directory(
+    pub(super) fn bot_task_directory(
         &self,
         bot: &BotDefinition,
         room: Option<&BotConversation>,
     ) -> Result<String> {
         if let Some(room) = room {
-            return Ok(workspace::plan_for_bot(&self.bot_store, room, bot)?.working_dir);
+            return Ok(workspace::plan_for_bot(&self.bot_store, room, bot)?.task_dir);
         }
         let root = self
             .active_bot_project()
             .map(|project| workspace::project_root(project, &bot.profile_id))
             .transpose()?;
-        workspace::working_directory(
+        workspace::task_directory(
             &bot.profile_id,
             bot.workspace_mode,
             root,
@@ -60,8 +60,8 @@ impl Workbench {
 
     pub(super) fn bot_summary_status(&self, id: &str) -> Option<&str> {
         self.bot_summaries.get(id).map(|job| match &job.stage {
-            SummaryStage::Waiting => "正在连接 SSH 以读取 agent.md…",
-            SummaryStage::Generating { .. } => "正在根据 agent.md 生成简介…",
+            SummaryStage::Waiting => "正在连接 SSH 以读取助手配置…",
+            SummaryStage::Generating { .. } => "正在根据助手配置生成简介…",
             SummaryStage::Failed(reason) => reason.as_str(),
         })
     }
@@ -81,24 +81,10 @@ impl Workbench {
             return;
         };
         let profile = bot.profile_id.clone();
-        let directory = self.bot_workspace_directory(bot, self.active_bot_conversation());
+        // The role belongs to the registered bot, independently of which
+        // project happens to be open when its profile is generated.
+        let directory = bot.working_dir.clone();
         let ticket = self.new_id();
-        let directory = match directory {
-            Ok(directory) => directory,
-            Err(error) => {
-                self.bot_summaries.insert(
-                    id.to_owned(),
-                    SummaryJob {
-                        ticket,
-                        profile,
-                        directory: String::new(),
-                        stage: SummaryStage::Failed(format!("{error:#}")),
-                    },
-                );
-                cx.notify();
-                return;
-            }
-        };
         self.bot_summaries.insert(
             id.to_owned(),
             SummaryJob {
@@ -146,11 +132,11 @@ impl Workbench {
                     job.ticket,
                     job.directory.clone(),
                     connection,
-                    wsl::distribution(&job.profile).map(str::to_owned),
+                    job.profile.clone(),
                 ))
             })
             .collect();
-        for (id, ticket, directory, connection, distro) in ready {
+        for (id, ticket, directory, connection, profile) in ready {
             let choice = if self
                 .active_bot_project()
                 .is_some_and(|project| !on_device(&project.profile_id))
@@ -167,18 +153,22 @@ impl Workbench {
                 let document = tokio::select! {
                     _ = &mut cancelled => return,
                     result = tokio::time::timeout(Duration::from_secs(35), async {
+                        if let Some(rules)=crate::bot::local_agent::read_bot_instructions(&profile,&directory,connection.as_deref()).await? {
+                            return Ok(rules);
+                        }
+                        let distro=wsl::distribution(&profile);
                         match connection {
                             Some(connection) => read_instructions(connection, &directory).await,
                             None if distro.is_some() => {
                                 let script = instructions_command(&directory);
-                                let data = wsl::query(distro.as_deref().unwrap(), &script, 32768).await
-                                    .context("无法读取 WSL 工作目录中的 agent.md 或 AGENTS.md")?;
+                                let data = wsl::query(distro.unwrap(), &script, 32768).await
+                                    .context("无法读取 WSL 助手目录中的 BOT.md 或兼容的说明文件")?;
                                 Ok(String::from_utf8_lossy(&data).into_owned())
                             }
                             None => read_local_instructions(&directory).await,
                         }
                     }) => {
-                        result.context("读取 agent.md 超时").and_then(|r| r)
+                        result.context("读取助手配置超时").and_then(|r| r)
                     }
                 };
                 let result = match document {
@@ -292,7 +282,7 @@ async fn read_local_instructions(directory: &str) -> Result<String> {
         ensure!(!text.trim().is_empty(), "本地助手说明为空，请填写简介。");
         return Ok(text.into_owned());
     }
-    bail!("工作目录缺少 agent.md 或 AGENTS.md，请添加说明或手动填写简介。")
+    bail!("助手目录缺少 BOT.md 或兼容的说明文件，请添加说明或手动填写简介。")
 }
 
 fn instructions_command(directory: &str) -> String {
@@ -323,7 +313,7 @@ async fn read_instructions(connection: Arc<Connection>, directory: &str) -> Resu
             Ok(text.into_owned())
         }
         TaskExit::Exited(4) => {
-            bail!("该工作目录缺少 agent.md 或 AGENTS.md，请添加说明或手动填写简介。")
+            bail!("该助手目录缺少 BOT.md 或兼容的说明文件，请添加说明或手动填写简介。")
         }
         TaskExit::Exited(3) => bail!("无法进入助手的远端工作目录。"),
         other => bail!("读取远端助手说明失败（{other:?}）。"),

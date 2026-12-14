@@ -586,10 +586,12 @@ impl Workbench {
                                         Some(bot) => format!(
                                             "{}:{}",
                                             self.bot_host_label(bot),
-                                            run.working_dir
+                                            run.task_directory()
                                         ),
-                                        None if run.target.is_empty() => run.working_dir.clone(),
-                                        None => format!("{}:{}", run.target, run.working_dir),
+                                        None if run.target.is_empty() => {
+                                            run.task_directory().to_owned()
+                                        }
+                                        None => format!("{}:{}", run.target, run.task_directory()),
                                     };
                                     muted(target.clone(), p)
                                         .id(format!("{card_id}-target"))
@@ -766,13 +768,12 @@ impl Workbench {
                     |bot| {
                         (
                             self.flow_bot_location(bot),
-                            self.bot_workspace_directory(bot, Some(room))
-                                .unwrap_or_default(),
+                            self.bot_task_directory(bot, Some(room)).unwrap_or_default(),
                         )
                     },
                 )
             },
-            |run| (run.target.clone(), run.working_dir.clone()),
+            |run| (run.target.clone(), run.task_directory().to_owned()),
         );
         let route = bot.map_or_else(
             || {

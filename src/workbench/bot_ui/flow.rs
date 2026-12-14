@@ -610,7 +610,7 @@ impl Workbench {
         let terminal_room = room_id.clone();
         let presence = self.bot_presence(bot, room);
         let workspace = self
-            .bot_workspace_directory(bot, room)
+            .bot_task_directory(bot, room)
             .map(|path| crate::config::display_path(&path))
             .unwrap_or_else(|error| error.to_string());
         let color = presence.color(p);

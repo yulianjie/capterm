@@ -11,7 +11,7 @@ use super::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WorkspaceMode {
-    // Configurations saved before project workspaces keep their previous CLI directory.
+    // Legacy setting. All modes now keep the CLI in the assistant directory.
     #[default]
     Fixed,
     Project,
@@ -23,7 +23,9 @@ pub(crate) struct WorkspacePlan {
     pub(crate) project_id: String,
     pub(crate) profile_id: String,
     pub(crate) project_root: Option<String>,
-    pub(crate) working_dir: String,
+    // Keep the persisted key and queue fingerprint of existing project records.
+    #[serde(rename = "working_dir")]
+    pub(crate) task_dir: String,
     pub(crate) within_project: bool,
 }
 
@@ -61,8 +63,8 @@ pub(crate) fn plan_for_bot(
     } else {
         None
     };
-    let within_project = root.is_some() && bot.workspace_mode != WorkspaceMode::Fixed;
-    let working_dir = working_directory(
+    let within_project = root.is_some();
+    let task_dir = task_directory(
         &bot.profile_id,
         bot.workspace_mode,
         root,
@@ -73,20 +75,20 @@ pub(crate) fn plan_for_bot(
         project_id: room.project_id.clone(),
         profile_id: bot.profile_id.clone(),
         project_root: root.map(str::to_owned),
-        working_dir,
+        task_dir,
         within_project,
     })
 }
 
-pub(crate) fn working_directory(
+pub(crate) fn task_directory(
     profile: &str,
     mode: WorkspaceMode,
     root: Option<&str>,
-    fixed_directory: &str,
+    assistant_directory: &str,
     project_subdirectory: &str,
 ) -> Result<String> {
-    let working_dir = match (root, mode) {
-        (Some(root), WorkspaceMode::Project) => root.to_owned(),
+    let task_dir = match (root, mode) {
+        (Some(root), WorkspaceMode::Project | WorkspaceMode::Fixed) => root.to_owned(),
         (Some(root), WorkspaceMode::ProjectSubdirectory) => {
             let subdirectory = relative_subdirectory(project_subdirectory)?;
             if profile == LOCAL_PROFILE {
@@ -99,10 +101,10 @@ pub(crate) fn working_directory(
                 format!("{}/{subdirectory}", root.trim_end_matches('/'))
             }
         }
-        _ => fixed_directory.to_owned(),
+        (None, _) => assistant_directory.to_owned(),
     };
-    validate_line(&working_dir, "工作目录", 4096)?;
-    Ok(working_dir)
+    validate_line(&task_dir, "任务目标目录", 4096)?;
+    Ok(task_dir)
 }
 
 pub(crate) fn project_root<'a>(project: &'a BotProject, profile: &str) -> Result<&'a str> {
@@ -216,14 +218,14 @@ mod tests {
         store.set_project_workspace_root(&project, "host-b", Some("/opt/bench/"))?;
         let plan = plan_for_bot(&store, &store.conversations[0], &receiver)?;
         assert_eq!(plan.project_root.as_deref(), Some("/opt/bench"));
-        assert_eq!(plan.working_dir, "/opt/bench/operators/cummin");
+        assert_eq!(plan.task_dir, "/opt/bench/operators/cummin");
         assert!(plan.within_project);
         let same = plan_for_bot(
             &store,
             &store.conversations[0],
             &bot("host-a", WorkspaceMode::Project),
         )?;
-        assert_eq!(same.working_dir, "/srv/bench");
+        assert_eq!(same.task_dir, "/srv/bench");
         assert_eq!(store.conversations[0].id, room);
 
         let loaded: BotStore = serde_json::from_value(serde_json::to_value(&store)?)?;
@@ -246,12 +248,13 @@ mod tests {
         store.set_project_workspace_root(&project, "host-b", Some("/opt/bench"))?;
         let plan = plan_for_bot(&store, &store.conversations[0], &legacy)?;
         assert_eq!(plan.project_root.as_deref(), Some("/opt/bench"));
-        assert_eq!(plan.working_dir, "/legacy");
-        assert!(!plan.within_project);
+        assert_eq!(plan.task_dir, "/opt/bench");
+        assert_eq!(legacy.working_dir, "/legacy");
+        assert!(plan.within_project);
         let room = store.create_conversation("")?;
         let room = store.conversations.iter().find(|r| r.id == room).unwrap();
         assert_eq!(
-            plan_for_bot(&store, room, &bot("host-b", WorkspaceMode::Project))?.working_dir,
+            plan_for_bot(&store, room, &bot("host-b", WorkspaceMode::Project))?.task_dir,
             "/fixed"
         );
         Ok(())
@@ -274,7 +277,7 @@ mod tests {
                 .unwrap();
             let plan = plan_for_bot(&store, room, &receiver)?;
             assert_eq!(plan.project_root.as_deref(), Some(root));
-            assert_eq!(plan.working_dir, format!("{root}/operators/cummin"));
+            assert_eq!(plan.task_dir, format!("{root}/operators/cummin"));
         }
         Ok(())
     }
@@ -291,7 +294,7 @@ mod tests {
             &store.conversations[0],
             &bot(LOCAL_PROFILE, WorkspaceMode::Project),
         )?;
-        assert_eq!(Path::new(&plan.working_dir), mapped.canonicalize()?);
+        assert_eq!(Path::new(&plan.task_dir), mapped.canonicalize()?);
         assert_eq!(store.conversations[0].id, room);
 
         let id = store.create_conversation("")?;
@@ -302,9 +305,9 @@ mod tests {
             .find(|room| room.id == id)
             .unwrap();
         let local = plan_for_bot(&store, room, &bot(LOCAL_PROFILE, WorkspaceMode::Project))?;
-        assert_eq!(Path::new(&local.working_dir), mapped);
+        assert_eq!(Path::new(&local.task_dir), mapped);
         let remote = plan_for_bot(&store, room, &bot("host-b", WorkspaceMode::Project))?;
-        assert_eq!(remote.working_dir, "/fixed");
+        assert_eq!(remote.task_dir, "/fixed");
         assert!(remote.project_root.is_none());
         Ok(())
     }

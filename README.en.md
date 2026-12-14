@@ -12,14 +12,14 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 ## Bot collaboration
 
-- **Split work across assistants.** Each assistant has its own execution environment, directory mode, CLI, and default model. The lead assistant plans and summarizes. Assistants can hand off a defined next step directly. CapTerm checks working directories and dependencies before launching tasks. Independent tasks can run in parallel.
+- **Split work across assistants.** Each assistant has its own execution environment, launch directory, task target, CLI, and default model. The lead assistant plans and summarizes. Assistants can hand off a defined next step directly. CapTerm checks working directories and dependencies before launching tasks. Independent tasks can run in parallel.
 - **Follow assignments and handoffs.** Each task has a short ID within the conversation. Assistants can pass outputs, evidence, and open items to the next assignee. The call graph on the right uses solid lines for assignments and dashed lines for dependencies. Select a task to see its request, reply, and CLI logs.
 - **Step in when an assistant needs you.** **Waiting for you (等待你)** gathers open questions across conversations. Choose an answer or add details as prompted so the assistant can continue in the original CLI session. To work in the terminal yourself, open the working directory from the task details or choose **Take over in terminal (在终端中接管)** when the task has a resumable native CLI session.
 
 ## Bot quick start
 
 1. **Set up a CLI.** Install and sign in to Codex CLI, Claude Code, OpenCode 1.x or 2.x, Pi, or DeepSeek Harness on your computer. Confirm it works in your terminal. The lead assistant and both members can share the same CLI for this walkthrough.
-2. **Register two assistants.** Switch to **Bot** at the top of the window. Open the **New (新建…)** dropdown on the left and choose **New Assistant (新建助手…)**. Create `ChangeReview` and `TestCheck` with the local environment, **Follow project (跟随项目)**, and the same CLI. In **Assistant Description (助手介绍)**, give `ChangeReview` the description “Review Git changes and summarize user-visible changes” and `TestCheck` the description “Find the repository's test commands and list the checks to run before release.” The lead assistant uses these descriptions to assign work. Leave the model blank to use the CLI's configuration.
+2. **Register two assistants.** Switch to **Bot** at the top of the window. Open the **New (新建…)** dropdown on the left and choose **New Assistant (新建助手…)**. Create `ChangeReview` and `TestCheck` with the local environment, **Project root (项目根目录)** as the task target, and the same CLI. In **Assistant Description (助手介绍)**, give `ChangeReview` the description “Review Git changes and summarize user-visible changes” and `TestCheck` the description “Find the repository's test commands and list the checks to run before release.” The lead assistant uses these descriptions to assign work. Leave the model blank to use the CLI's configuration.
 3. **Add a project and send the request.** Add the local Git repository folder as a project from the Bot sidebar. Create a collaboration conversation in the project, select both members, and choose the authenticated lead assistant CLI. Then send the following message.
 
    > Have ChangeReview ask me who the release notes are for (Users or Maintainers), then summarize the last five commits for that audience. In parallel, have TestCheck read the docs and test configuration and list the checks to run before release. Combine their findings into a release notes draft. Keep the review read-only.
@@ -28,9 +28,23 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 To assign a task directly, send `@TestCheck List the test commands to run before release` in the collaboration conversation. Use `@全体` to send the same request to every member assistant. Select an assistant in the left sidebar to open a direct conversation, assign it work, or see its tasks from other conversations.
 
+### Project rules, assistant skills, and task directories
+
+**Set up each assistant.** Select the assistant’s own folder (助手目录) and place its [BOT.md](docs/examples/BOT.md) there. The CLI always starts in the assistant’s folder so it can load its skills. Each assignment specifies the target project or subdirectory separately.
+
 **Save project rules.** Create `BOTS.md` in the folder selected under **Add Project (添加项目…)**. Describe who handles each task, which tasks can run in parallel, and how to combine the results. The lead assistant reads the file before each scheduling decision. Its delegation rules take precedence over conflicting conversation defaults. See the [writing guide (Chinese)](docs/bots-md.md) and [sample BOTS.md](docs/examples/BOTS.md). Replace the sample names with your conversation’s member names.
 
+For example, a reviewer can start Codex in `/home/dev/bots/reviewer` and work on `/srv/shop/api`. CapTerm reads `/srv/shop/BOTS.md` for the project and `/home/dev/bots/reviewer/BOT.md` for the reviewer. The CLI keeps its startup directory for skill discovery. **Open directory** opens the task files. **Take over in terminal** resumes a compatible native session in its original startup directory.
+
+On the same host, the task specifies the target path. Across environments, CapTerm includes the target machine and mapped path. The CLI's existing file permissions still apply.
+
 To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant. When the assistant follows a project from a different environment, add that environment's root directory under **Working directory mappings (工作目录映射)** in the project row. Each member uses its own environment's CLI credentials, permissions, and model settings. The SSH login shell must support POSIX syntax.
+
+### Handoffs and recovery
+
+The lead assistant plans, resolves exceptions, and summarizes. Workers can hand off the next step with `delegate` or request independent work with `assign`. A board lookup continues the same task. The next worker waits for completion. CapTerm verifies the SHA-256 of required files listed in `evidence_files` on both ends. Directory mappings do not copy files.
+
+If the lead assistant pauses, completed tasks and evidence stay on the board. Choose **继续主助手决策** to resume the decision. If the previous outcome is unknown, verify it first, then choose **核对后继续决策**. See the [handoff and recovery guide (Chinese)](docs/design/bot-mode.md#任务记录与转派).
 
 **You can usually leave CLI Executable (CLI 可执行文件) blank.** If CapTerm cannot find the command or the project needs a launcher, enter its full path on the machine that runs the assistant. Clear or replace that path when switching CLIs. See the [Pi, OpenCode, and DeepSeek Harness (DSH) setup guide (Chinese)](docs/bot-cli-setup.md) for project skills, subagents, and startup errors. The [Bot workspace guide](docs/design/bot-mode.md) covers model selection and history storage.
 

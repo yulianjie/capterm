@@ -1092,7 +1092,7 @@ impl Workbench {
                         v.open_bot_form(Some(&edit), w, c)
                     }))
                     .item(menu_action(
-                        "从 agent.md 生成简介",
+                        "从助手目录生成简介",
                         &weak,
                         move |v, w, c| v.retry_bot_summary(&summarize, w, c),
                     ))

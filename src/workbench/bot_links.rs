@@ -46,7 +46,7 @@ impl Workbench {
         }
         Some(LinkOrigin {
             profile: bot.profile_id.clone(),
-            directory: run.working_dir.clone(),
+            directory: run.task_directory().to_owned(),
         })
     }
 

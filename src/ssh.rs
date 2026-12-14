@@ -2756,6 +2756,10 @@ mod tests {
         // Exercise the coordinator over the same authenticated connection and
         // configured jump route, without starting a real provider account.
         use crate::bot::{BotCli, CoordinatorChoice, local_agent};
+        let personal =
+            local_agent::read_bot_instructions("ssh", "/fixture/Reviewer Folder", Some(connection))
+                .await?;
+        assert_eq!(personal.as_deref(), Some("Verify the SSH report"));
         let choice = CoordinatorChoice {
             cli: Some(BotCli::Pi),
             executable: "/fixture/capterm-coordinator-pi".into(),
@@ -3149,6 +3153,13 @@ mod tests {
                 return Ok(());
             }
             let script = std::str::from_utf8(command)?;
+            if script.contains("/fixture/Reviewer Folder/BOT.md") && script.contains("head -c") {
+                session.data(channel, b"Verify the SSH report".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             if script.contains("/fixture/Selected Folder/BOTS.md") && script.contains("head -c") {
                 session.data(channel, b"Delegate SSH checks to the reviewer".to_vec())?;
                 session.exit_status_request(channel, 0)?;

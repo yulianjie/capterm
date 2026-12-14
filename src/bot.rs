@@ -483,6 +483,14 @@ impl BotRun {
         }
     }
 
+    /// File links and directory shortcuts refer to the assignment, while
+    /// native continuation uses the recorded CLI launch directory.
+    pub(crate) fn task_directory(&self) -> &str {
+        self.workspace
+            .as_ref()
+            .map_or(self.working_dir.as_str(), |work| work.task_dir.as_str())
+    }
+
     pub(crate) fn native_session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -953,6 +961,7 @@ fn is_default_project(id: &str) -> bool {
 }
 
 pub(crate) struct BotInvocation {
+    pub(crate) cli_dir: String,
     pub(crate) run_id: String,
     pub(crate) cli: BotCli,
     pub(crate) native: NativeInvocation,
@@ -2043,6 +2052,17 @@ impl BotStore {
                     .as_ref()
                     .is_some_and(|question| question.system && question.answer.is_some())
         }) && continuation_run.is_none();
+        let fresh_context = continuation_run
+            .and_then(|id| conversation.runs.iter().rev().find(|run| run.id == id))
+            .filter(|run| {
+                run.execution_scope == execution_scope
+                    && run.model.as_deref() == model
+                    && run
+                        .workspace
+                        .as_ref()
+                        .zip(workspace)
+                        .is_some_and(|(old, new)| old.needs_fresh_context(new))
+            });
         let resume = bot_runs
             .find(|(_, run)| {
                 !fresh_retry
@@ -2066,6 +2086,7 @@ impl BotStore {
                 || resume.is_some()
                 || manual_retry
                 || board_read
+                || fresh_context.is_some()
                 || coordinator_retry.is_some(),
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
         );
@@ -2098,6 +2119,16 @@ impl BotStore {
                 turn.map_or(0, |turn| turn.request_version()),
             );
             if let Some(checked) = checked {
+                if let Some(previous) = fresh_context {
+                    let record = serde_json::json!({
+                        "kind":"refreshed_bot_context",
+                        "original_assignment":task.request,
+                        "previous_result_excerpt":excerpt_tail(&previous.output,2048),
+                        "note":"Continue under the current role. Check prior work before repeating any operation."
+                    });
+                    context.push_str(&record.to_string());
+                    context.push('\n');
+                }
                 context.push_str(&checked.record(&target));
                 context.push('\n');
             }
@@ -2194,6 +2225,7 @@ impl BotStore {
         } else {
             Vec::new()
         };
+        let cli_dir = workspace.map_or_else(|| bot.working_dir.clone(), |w| w.cli_dir.clone());
         conversation.runs.push(Arc::new(BotRun {
             id: run_id.clone(),
             bot_id: bot_id.to_owned(),
@@ -2202,8 +2234,7 @@ impl BotStore {
             task_id: task_id.map(str::to_owned),
             model: model.map(str::to_owned),
             target,
-            working_dir: workspace
-                .map_or_else(|| bot.working_dir.clone(), |w| w.working_dir.clone()),
+            working_dir: cli_dir.clone(),
             workspace: workspace.cloned(),
             produced_files: launch::FileDigests::new(),
             prompt,
@@ -2220,6 +2251,7 @@ impl BotStore {
             context_usage: None,
         }));
         Ok(BotInvocation {
+            cli_dir,
             run_id,
             cli: bot.cli,
             native: invocation,

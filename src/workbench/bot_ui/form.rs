@@ -46,14 +46,14 @@ impl BotForm {
             .unwrap_or_else(|| self.host().suggested_directory)
     }
 
-    fn model_directory(&self, project: Option<&BotProject>, cx: &App) -> Option<String> {
+    fn task_directory(&self, project: Option<&BotProject>, cx: &App) -> Option<String> {
         let host = self.host();
         let mode = self.workspace_mode.get();
         let root = match (mode, project) {
-            (WorkspaceMode::Fixed, _) | (_, None) => None,
+            (_, None) => None,
             (_, Some(project)) => Some(workspace::project_root(project, &host.id).ok()?),
         };
-        workspace::working_directory(
+        workspace::task_directory(
             &host.id,
             mode,
             root,
@@ -264,9 +264,10 @@ impl Workbench {
                     .default_value(definition.map_or("", |bot| &bot.default_model).to_owned())
             }),
             directory: RefCell::new(definition.map(|bot| bot.working_dir.clone())),
-            workspace_mode: Cell::new(
-                definition.map_or(WorkspaceMode::Project, |bot| bot.workspace_mode),
-            ),
+            workspace_mode: Cell::new(match definition.map(|bot| bot.workspace_mode) {
+                Some(WorkspaceMode::ProjectSubdirectory) => WorkspaceMode::ProjectSubdirectory,
+                _ => WorkspaceMode::Project,
+            }),
             project_subdirectory: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("operators/cummin")
@@ -321,10 +322,8 @@ impl Workbench {
             let read_only_unsupported = read_only && !cli.supports_workspace_read_only();
             let model_form = form.clone();
             let model_view = view.clone();
-            let mode = form.workspace_mode.get();
-            let model_cwd = form.model_directory(project.as_ref(), cx);
-            let fixed_directory_missing =
-                mode == WorkspaceMode::Fixed && form.directory.borrow().is_none();
+            let model_cwd = form.configured_directory();
+            let directory_missing = model_cwd.trim().is_empty();
             let wide = window.viewport_size().width >= px(760.);
             let fields = col()
                 .flex_1()
@@ -523,11 +522,9 @@ impl Workbench {
                                 .child(
                                     button("bot-form-discover-models", "选择模型…", p)
                                         .h(px(28.))
-                                        .disabled(fixed_directory_missing || model_cwd.is_none())
+                                        .disabled(directory_missing)
                                         .on_click(move |_, window, cx| {
-                                            let Some(cwd) = model_cwd.clone() else {
-                                                return;
-                                            };
+                                            let cwd = model_cwd.clone();
                                             let target = ModelTarget {
                                                 profile: model_form.host().id.clone(),
                                                 cli: Some(model_form.cli.get()),
@@ -596,14 +593,14 @@ impl Workbench {
                                 .rounded(px(6.)),
                         ))
                         .when(!editing, |el| {
-                            el.child(muted("留空后会尝试根据工作目录里的 agent.md 生成介绍。", p))
+                            el.child(muted("留空时优先用助手目录中的 BOT.md 生成介绍，兼容 agent.md。", p))
                         }),
                 );
             let message = form.error.borrow().clone().or_else(|| {
                 if form.avatar.pending.get() {
                     Some("正在读取头像图片…".to_owned())
-                } else if fixed_directory_missing {
-                    Some("请先浏览并确认工作目录。".to_owned())
+                } else if directory_missing {
+                    Some("请选择助手的 CLI 启动目录。".to_owned())
                 } else if read_only_unsupported {
                     Some("请选择支持只读沙箱的 CLI，或调整执行权限。".to_owned())
                 } else {
@@ -618,7 +615,7 @@ impl Workbench {
                 if editing { "保存" } else { "创建助手" },
                 p,
             )
-            .disabled(fixed_directory_missing || read_only_unsupported || form.avatar.pending.get())
+            .disabled(directory_missing || read_only_unsupported || form.avatar.pending.get())
             .on_click(move |_, window, cx| {
                 let working_dir = submit_form.configured_directory();
                 let name = submit_form.name.read(cx).value().trim().to_owned();
@@ -913,13 +910,7 @@ impl Workbench {
             let Some(bot) = self.bot_store.bots.iter().find(|item| item.id == id) else {
                 return;
             };
-            let cwd = match self.bot_workspace_directory(bot, self.active_bot_conversation()) {
-                Ok(cwd) => cwd,
-                Err(error) => {
-                    self.show_bot_ui_error(error, cx);
-                    return;
-                }
-            };
+            let cwd = bot.working_dir.clone();
             ModelTarget {
                 profile: bot.profile_id.clone(),
                 cli: Some(bot.cli),
@@ -1322,20 +1313,16 @@ fn bot_workspace_fields(
     let mode = form.workspace_mode.get();
     let mode_form = form.clone();
     let path = form.directory.borrow().clone();
-    let preview = form.model_directory(project, cx);
-    assistant_form_section("工作目录", p)
+    let preview = form.task_directory(project, cx);
+    assistant_form_section("目录设置", p)
         .child(form_field(
-            "目录模式",
+            "任务目标",
             p,
             button("bot-form-workspace-mode", workspace_mode_label(mode), p)
                 .w_full()
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
-                    for choice in [
-                        WorkspaceMode::Project,
-                        WorkspaceMode::ProjectSubdirectory,
-                        WorkspaceMode::Fixed,
-                    ] {
+                    for choice in [WorkspaceMode::Project, WorkspaceMode::ProjectSubdirectory] {
                         let form = mode_form.clone();
                         menu = menu.item(
                             PopupMenuItem::new(workspace_mode_label(choice))
@@ -1357,12 +1344,12 @@ fn bot_workspace_fields(
                 input(&form.project_subdirectory, "项目内相对路径", p),
             ))
         })
-        .when(mode == WorkspaceMode::Fixed, |el| {
+        .child({
             let browse_form = form.clone();
             let browse_view = view.clone();
-            let displayed_path = path.unwrap_or_else(|| "选择并确认目录".into());
-            el.child(form_field(
-                "目录路径",
+            let displayed_path = path.unwrap_or_else(|| form.configured_directory());
+            form_field(
+                "助手目录（CLI 启动目录）",
                 p,
                 row()
                     .gap(px(6.))
@@ -1409,27 +1396,18 @@ fn bot_workspace_fields(
                                 });
                             }),
                     ),
-            ))
+            )
         })
+        .child(muted(
+            "CLI 始终从助手目录启动，读取 BOT.md 和技能。任务目标通过提示词告知助手。",
+            p,
+        ))
         .when_some(project, |el, project| {
             let host = form.host();
             match workspace::project_root(project, &host.id) {
-                Ok(root) if mode == WorkspaceMode::Fixed => {
-                    if form.directory.borrow().as_deref() == Some(root) {
-                        el
-                    } else {
-                        el.child(muted(
-                            format!(
-                                "固定目录与项目根目录 {} 分开使用",
-                                crate::config::display_path(root)
-                            ),
-                            p,
-                        ))
-                    }
-                }
                 Ok(_) => el.children(preview.map(|path| {
                     muted(
-                        format!("当前项目 · {}", crate::config::display_path(&path)),
+                        format!("任务目录 · {}", crate::config::display_path(&path)),
                         p,
                     )
                     .line_clamp(2)
@@ -1439,7 +1417,7 @@ fn bot_workspace_fields(
                 ),
             }
         })
-        .when(project.is_none() && mode != WorkspaceMode::Fixed, |el| {
+        .when(project.is_none(), |el| {
             el.child(muted(
                 "文件夹项目使用项目绑定。默认项目未设置工作目录时沿用助手目录。",
                 p,
@@ -1449,9 +1427,8 @@ fn bot_workspace_fields(
 
 fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
     match mode {
-        WorkspaceMode::Project => "跟随项目",
+        WorkspaceMode::Project | WorkspaceMode::Fixed => "项目根目录",
         WorkspaceMode::ProjectSubdirectory => "项目子目录",
-        WorkspaceMode::Fixed => "固定目录",
     }
 }
 

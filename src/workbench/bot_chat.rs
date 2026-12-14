@@ -383,7 +383,8 @@ impl Workbench {
             return;
         };
         let mut bindings = HashMap::new();
-        let bots: Vec<_> = self
+        let mut assistant_sources = Vec::new();
+        let mut bots: Vec<_> = self
             .bot_store
             .bots
             .iter()
@@ -399,15 +400,26 @@ impl Workbench {
                     format!("{} ({})", profile.name, super::ui::target(profile))
                 };
                 bindings.insert(b.id.clone(), self.assignment_binding(room, b).ok()?);
+                assistant_sources.push(crate::bot::local_agent::AssistantSource {
+                    bot_id: b.id.clone(),
+                    profile: b.profile_id.clone(),
+                    directory: b.working_dir.clone(),
+                    connection: if crate::bot::on_device(&b.profile_id) {
+                        None
+                    } else {
+                        self.bot_tab(&b.profile_id).and_then(|tab| tab.connection.clone())
+                    },
+                });
                 Some(CoordinatorBot {
                     needs_project_rule: live.mentions.is_empty() && b.description.trim().is_empty(),
                     id: b.id.clone(),
                     name: b.name.clone(),
                     profile: format!(
-                        "{}\nHost: {}\nWorking directory: {}\nRead-only file sandbox: {}\nCLI: {}\nDefault model: {}",
+                        "{}\nHost: {}\nTask directory (absolute file target, independent of CLI startup): {}\nRead-only file sandbox: {}\nCLI: {}\nDefault model: {}",
                         b.description,
                         host,
-                        self.bot_workspace_directory(b,Some(thread)).unwrap_or_else(|_|"Unresolved project mapping".into()),
+                        self.bot_task_directory(b, Some(thread))
+                            .unwrap_or_else(|_| "Unresolved project mapping".into()),
                         b.workspace_read_only,
                         b.cli.label(),
                         b.default_model
@@ -522,6 +534,13 @@ impl Workbench {
                 } else {
                     None
                 };
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => anyhow::bail!("已停止本轮对话"),
+                    loaded = crate::bot::local_agent::load_assistant_profiles(
+                        &mut bots,assistant_sources,&profile,connection.as_ref()
+                    ) => loaded?,
+                }
                 coordinate(
                     &choice,
                     connection.as_deref(),
@@ -3213,6 +3232,13 @@ mod scheduling_tests {
             return Ok(());
         }
         let dir = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let task_dir = project.path().join("任务 target");
+        std::fs::create_dir(&task_dir)?;
+        std::fs::write(task_dir.join("input.txt"), "project marker")?;
+        let skill = dir.path().join(".agents/skills/example");
+        std::fs::create_dir_all(&skill)?;
+        std::fs::write(skill.join("SKILL.md"), "assistant marker")?;
         let modules = dir.path().join("node_modules/@openai/codex/bin");
         std::fs::create_dir_all(&modules)?;
         std::fs::write(dir.path().join("codex.cmd"), "@rem fixture shim")?;
@@ -3228,6 +3254,9 @@ process.stdin.on('end', async () => {
   const records = input.split('\n').filter(line=>line.startsWith('{')).map(JSON.parse);
   const work = records.find(r=>r.kind==='execution_workspace');
   if (!work || fs.realpathSync(work.working_directory)!==fs.realpathSync(process.cwd())) process.exit(6);
+  if (work.target_machine || work.task_directory===work.working_directory) process.exit(7);
+  if (fs.readFileSync('.agents/skills/example/SKILL.md','utf8')!=='assistant marker') process.exit(8);
+  if (fs.readFileSync(require('path').join(work.task_directory,'input.txt'),'utf8')!=='project marker') process.exit(9);
   const id = index >= 0 ? args[index + 1] : records.find(r=>r.kind==='task_context').your_task_id;
   if (index >= 0) {
     if (!input.includes('yes')) process.exit(3);
@@ -3248,7 +3277,13 @@ process.stdin.on('end', async () => {
 "#,
         )?;
         let mut store = BotStore::default();
-        let room = store.create_conversation("fixture")?;
+        let project_id = store.create_project(
+            "test",
+            LOCAL_PROFILE,
+            project.path().to_str().unwrap(),
+            Default::default(),
+        )?;
+        let room = store.create_conversation_in_project(&project_id, "fixture")?;
         let turn = uuid::Uuid::new_v4().to_string();
         let thread = store
             .conversations
@@ -3270,9 +3305,10 @@ process.stdin.on('end', async () => {
         let cwd = dir.path().to_string_lossy().into_owned();
         let mut bots = Vec::new();
         for name in ["first", "second"] {
-            let bot: BotDefinition =
-                serde_json::from_value(json!({"id":"","name":name,"profile_id":LOCAL_PROFILE,
-                "working_dir":cwd,"cli":"codex","executable":executable}))?;
+            let bot: BotDefinition = serde_json::from_value(
+                json!({"id":"","name":name,"profile_id":LOCAL_PROFILE,
+                "working_dir":cwd,"workspace_mode":"project_subdirectory","project_subdirectory":"任务 target","cli":"codex","executable":executable}),
+            )?;
             bots.push(store.save_definition(bot)?);
         }
         store
@@ -3296,14 +3332,13 @@ process.stdin.on('end', async () => {
         }
         async fn execute(
             invocation: crate::bot::BotInvocation,
-            cwd: &str,
         ) -> anyhow::Result<(String, Vec<u8>)> {
             let output = Arc::new(Mutex::new(Vec::new()));
             let capture = output.clone();
             let (_cancel, cancelled) = tokio::sync::oneshot::channel();
             let result = crate::bot::worker::run_local(
                 BotCli::Codex,
-                cwd,
+                &invocation.cli_dir,
                 invocation.native,
                 cancelled,
                 move |event| {
@@ -3322,7 +3357,7 @@ process.stdin.on('end', async () => {
         }
         let a = invocations.remove(0);
         let b = invocations.remove(0);
-        let (a, b) = tokio::join!(execute(a, &cwd), execute(b, &cwd));
+        let (a, b) = tokio::join!(execute(a), execute(b));
         for result in [a?, b?] {
             let (run_id, bytes) = result;
             let mut parser = BotOutputParser::new(BotCli::Codex);
@@ -3357,7 +3392,7 @@ process.stdin.on('end', async () => {
                 .windows(2)
                 .any(|pair| pair == ["resume", &task_ids[0]])
         );
-        let (run_id, output) = execute(resumed, &cwd).await?;
+        let (run_id, output) = execute(resumed).await?;
         let mut parser = BotOutputParser::new(BotCli::Codex);
         let run = store.run_mut(&room, &run_id).unwrap();
         parser.stdout(run, &output);

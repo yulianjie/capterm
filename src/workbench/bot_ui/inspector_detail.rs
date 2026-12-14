@@ -53,8 +53,17 @@ impl Workbench {
             .or_else(|| task.detail.clone());
         let path = run
             .filter(|run| !run.target.is_empty() || !run.working_dir.is_empty())
-            .map(|run| panel_location(&run.target, &run.working_dir))
-            .or_else(|| bot.and_then(|bot| self.bot_workspace_directory(bot,Some(room)).ok().map(|path|panel_location(&self.bot_host_label(bot),&path))));
+            .map(|run| panel_location(&run.target, run.task_directory()))
+            .or_else(|| {
+                let bot = bot?;
+                let path = self.bot_task_directory(bot, Some(room)).ok()?;
+                Some(panel_location(&self.bot_host_label(bot), &path))
+            });
+        let cli_path = run
+            .map(|r| r.working_dir.as_str())
+            .or_else(|| bot.map(|b| b.working_dir.as_str()))
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned);
         let model = run
             .and_then(|run| run.model.as_deref())
             .or(task.model.as_deref())
@@ -240,8 +249,16 @@ impl Workbench {
                     ))
                     .when_some(path, |el, path| {
                         el.child(panel_metadata(
-                            "位置",
-                            copyable_text("bot-detail-location", "复制执行位置", path, |text| panel_mono(text, 11.5, p.ink)),
+                            "任务目录",
+                            copyable_text("bot-detail-location", "复制任务位置", path, |text| panel_mono(text, 11.5, p.ink)),
+                            52.,
+                            p,
+                        ))
+                    })
+                    .when_some(cli_path, |el, directory| {
+                        el.child(panel_metadata(
+                            "启动目录",
+                            copyable_text("bot-detail-cli-directory", "复制 CLI 启动目录", directory, |text| panel_mono(text, 11.5, p.ink)),
                             52.,
                             p,
                         ))
@@ -821,7 +838,7 @@ fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntr
             entries.push(TimelineEntry::new(
                 Some(run.started_at),
                 IconName::Info,
-                format!("启动 CLI · {}", run.target),
+                format!("启动 CLI · {} · {}", run.target,run.working_dir),
             ));
         }
         for event in visible_run_activity(run, streaming) {

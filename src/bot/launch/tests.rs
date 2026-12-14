@@ -12,7 +12,7 @@ fn example(root: &str) -> WorkspacePlan {
         project_id: "p".into(),
         profile_id: LOCAL_PROFILE.into(),
         project_root: Some(root.to_owned()),
-        working_dir: root.to_owned(),
+        task_dir: root.to_owned(),
         within_project: true,
     }
 }
@@ -22,14 +22,14 @@ async fn canonical_folder_prevents_escaping_and_compares_actual_writer_directori
     let root = tempfile::tempdir()?;
     let path = root.path().to_str().unwrap();
     let mut plan = example(path);
-    let base = ResolvedWorkspace::resolve(&plan, None).await?;
+    let base = ResolvedWorkspace::resolve(&plan, path, None).await?;
     for name in ["G2", "G20", "G2/review"] {
         std::fs::create_dir(root.path().join(name))?;
     }
     let mut work = Vec::new();
     for name in ["G2", "G20", "G2/review"] {
-        plan.working_dir = root.path().join(name).to_str().unwrap().into();
-        work.push(ResolvedWorkspace::resolve(&plan, None).await?);
+        plan.task_dir = root.path().join(name).to_str().unwrap().into();
+        work.push(ResolvedWorkspace::resolve(&plan, path, None).await?);
     }
     assert!(base.conflicts_with(&work[0]));
     assert!(work[2].conflicts_with(&work[0]));
@@ -38,8 +38,8 @@ async fn canonical_folder_prevents_escaping_and_compares_actual_writer_directori
     assert!(work[2].conflicts_with(&work[0]));
     work[0].read_only = true;
     assert!(!work[2].conflicts_with(&work[0]));
-    plan.working_dir = root.path().parent().unwrap().to_str().unwrap().into();
-    assert!(ResolvedWorkspace::resolve(&plan, None).await.is_err());
+    plan.task_dir = root.path().parent().unwrap().to_str().unwrap().into();
+    assert!(ResolvedWorkspace::resolve(&plan, path, None).await.is_err());
     Ok(())
 }
 
@@ -61,6 +61,7 @@ async fn verified_inputs_bind_to_successful_producer_and_recheck_on_consumption(
     let k = local_bot(&mut store, "K")?;
     let r = local_bot(&mut store, "R")?;
     for bot in &mut store.bots {
+        bot.working_dir = root.path().to_string_lossy().into_owned();
         bot.workspace_mode = WorkspaceMode::ProjectSubdirectory;
         bot.project_subdirectory = "资料 K's".into();
     }
@@ -187,7 +188,7 @@ async fn verified_inputs_bind_to_successful_producer_and_recheck_on_consumption(
         .find(|v| v["kind"] == "execution_workspace")
         .unwrap();
     assert_eq!(
-        workspace["working_directory"],
+        workspace["task_directory"],
         local_text(&dir.canonicalize()?)?
     );
     assert_eq!(
@@ -200,7 +201,7 @@ async fn verified_inputs_bind_to_successful_producer_and_recheck_on_consumption(
     );
     assert_eq!(
         store.conversations[0].runs.last().unwrap().working_dir,
-        checked.workspace.working_dir
+        checked.workspace.cli_dir
     );
     Ok(())
 }
@@ -219,20 +220,230 @@ async fn guest_workspace_paths_and_cross_environment_digests() -> Result<()> {
     let file = format!("{dir}/card.md");
     let mut plan = example(&scratch.linux);
     plan.profile_id = format!("wsl:{distro}");
-    plan.working_dir = format!("{}/{dir}", scratch.linux);
+    plan.task_dir = format!("{}/{dir}", scratch.linux);
     tokio::fs::create_dir(scratch.host.join(dir)).await?;
     tokio::fs::write(scratch.host.join(&file), "revision 2").await?;
-    let guest = ResolvedWorkspace::resolve(&plan, None).await?;
-    assert_eq!(guest.working_dir, plan.working_dir);
+    let assistant = scratch.host.join("助手 K's");
+    tokio::fs::create_dir(&assistant).await?;
+    let skill = assistant.join(".agents/skills/example");
+    tokio::fs::create_dir_all(&skill).await?;
+    tokio::fs::write(skill.join("SKILL.md"), "skill marker").await?;
+    let assistant_dir = scratch.guest_path(&assistant)?;
+    let guest = ResolvedWorkspace::resolve(&plan, &assistant_dir, None).await?;
+    assert_eq!(guest.cli_dir, assistant_dir);
+    let mut cli =
+        crate::bot::BotCli::Custom.invocation("/bin/sh", None, None, false, Vec::new())?;
+    cli.args = vec![
+        "-c".into(),
+        "pwd -P && cat .agents/skills/example/SKILL.md".into(),
+    ];
+    let cwd = wsl::query(&distro, &cli.remote_command(&guest.cli_dir), 4096).await?;
+    assert_eq!(
+        String::from_utf8(cwd)?,
+        format!("{assistant_dir}\nskill marker")
+    );
+    assert_eq!(guest.task_dir, plan.task_dir);
     let digests = guest.digests(std::slice::from_ref(&file), None).await?;
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join(dir))?;
     std::fs::write(root.path().join(&file), "revision 2")?;
-    let local = ResolvedWorkspace::resolve(&example(root.path().to_str().unwrap()), None).await?;
+    let local = ResolvedWorkspace::resolve(
+        &example(root.path().to_str().unwrap()),
+        root.path().to_str().unwrap(),
+        None,
+    )
+    .await?;
     local.verify(&digests, None).await?;
     tokio::fs::write(scratch.host.join(&file), "revision 3").await?;
     assert!(guest.verify(&digests, None).await.is_err());
-    plan.working_dir = format!("{}/..", scratch.linux);
-    assert!(ResolvedWorkspace::resolve(&plan, None).await.is_err());
+    plan.task_dir = format!("{}/..", scratch.linux);
+    assert!(
+        ResolvedWorkspace::resolve(&plan, &assistant_dir, None)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_files_follow_each_worker_across_projects_and_reload_on_continuation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = BotStore::default();
+    let mut projects = Vec::new();
+    for project in ["project-1", "project-2"] {
+        let path = root.path().join(project);
+        std::fs::create_dir_all(path.join("src"))?;
+        std::fs::write(path.join("BOTS.md"), format!("plan-{project}"))?;
+        std::fs::write(path.join("BOT.md"), "wrong personal file")?;
+        std::fs::write(path.join("src/BOT.md"), "wrong subdirectory")?;
+        let id = store.create_project(
+            project,
+            LOCAL_PROFILE,
+            path.to_str().unwrap(),
+            Default::default(),
+        )?;
+        let room = store.create_conversation_in_project(&id, project)?;
+        let main = store.conversations.last_mut().unwrap();
+        main.turns.push(Arc::new(serde_json::from_value(json!({
+            "id":project,"prompt":"build and review","status":"running","started_at":1
+        }))?));
+        projects.push((room, path));
+    }
+    let mut ids = Vec::new();
+    for name in ["implementer", "reviewer"] {
+        let dir = root.path().join(format!("助手 {name}"));
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("BOT.md"), format!("role-{name}"))?;
+        std::fs::write(dir.join("BOTS.md"), "wrong project")?;
+        let id = local_bot(&mut store, name)?;
+        let bot = store.bots.iter_mut().find(|bot| bot.id == id).unwrap();
+        bot.working_dir = dir.to_str().unwrap().into();
+        bot.workspace_mode = WorkspaceMode::ProjectSubdirectory;
+        bot.project_subdirectory = "src".into();
+        ids.push((id, dir));
+    }
+    let mut final_task = String::new();
+    for (index, (room_id, project)) in projects.iter().enumerate() {
+        let turn_id = store.conversations[index].turns[0].id.clone();
+        for (i, (bot, bot_dir)) in ids.iter().enumerate() {
+            let caller = if i == 0 {
+                TaskCaller::Coordinator
+            } else {
+                TaskCaller::User
+            };
+            let task = store.enqueue_task(room_id, &turn_id, bot, "work on src", None, caller)?;
+            let room = &store.conversations[index];
+            let rules =
+                local_agent::read_project_instructions(&room.coordinator, None, &room.working_dir)
+                    .await?;
+            let spec = LaunchSpec::new(&store, room, room.task(&task).unwrap())?;
+            let checked = spec.check(None, rules).await?;
+            let invocation = store.begin_bound_task(room_id, &task, None, &checked)?;
+            let prompt = std::str::from_utf8(&invocation.native.input)?;
+            let record = prompt
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|v| v["kind"] == "execution_workspace")
+                .unwrap();
+            assert_eq!(
+                record["task_directory"],
+                local_text(&project.join("src").canonicalize()?)?
+            );
+            assert_eq!(record["assistant_directory"], bot_dir.to_str().unwrap());
+            assert_eq!(record["working_directory"], bot_dir.to_str().unwrap());
+            assert_eq!(invocation.cli_dir, bot_dir.to_str().unwrap());
+            assert!(
+                record.get("target_machine").is_none()
+                    && record.get("target").is_none()
+                    && record.get("account").is_none()
+            );
+            let run = store.conversations[index].runs.last().unwrap();
+            assert_eq!(run.working_dir, invocation.cli_dir);
+            assert_eq!(
+                run.task_directory(),
+                record["task_directory"].as_str().unwrap()
+            );
+            assert_eq!(record["project_rules"], format!("plan-{turn_id}"));
+            assert_eq!(
+                record["bot_rules"],
+                if i == 0 {
+                    "role-implementer"
+                } else {
+                    "role-reviewer"
+                }
+            );
+            assert!(
+                !prompt.contains("wrong ")
+                    && !prompt.contains(if i == 0 {
+                        "role-reviewer"
+                    } else {
+                        "role-implementer"
+                    })
+            );
+            store
+                .run_mut(room_id, &invocation.run_id)
+                .unwrap()
+                .session_id = Some(uuid::Uuid::new_v4().to_string());
+            store.finish_run(room_id, &invocation.run_id, BotRunStatus::Succeeded, None);
+            final_task = task;
+        }
+    }
+    assert!(!serde_json::to_string(&store)?.contains("role-reviewer"));
+    std::fs::write(ids[1].1.join("BOT.md"), "new-review-role")?;
+    let (room_id, _) = &projects[1];
+    store.continue_task(room_id, &final_task, "check again")?;
+    let room = &store.conversations[1];
+    let spec = LaunchSpec::new(&store, room, room.task(&final_task).unwrap())?;
+    let checked = spec.check(None, Some("plan-project-2".into())).await?;
+    let invocation = store.begin_bound_task(room_id, &final_task, None, &checked)?;
+    let prompt = std::str::from_utf8(&invocation.native.input)?;
+    assert!(
+        prompt.contains("new-review-role")
+            && prompt.contains("work on src")
+            && prompt.contains("check again")
+    );
+    assert!(!prompt.contains("role-reviewer"));
+    assert!(!invocation.native.args.iter().any(|arg| arg == "resume"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_target_is_named_and_legacy_launch_cannot_resume_in_a_different_directory()
+-> Result<()> {
+    let dirs = tempfile::tempdir()?;
+    let assistant = dirs.path().join("assistant");
+    let mapped = dirs.path().join("local copy");
+    std::fs::create_dir(&assistant)?;
+    std::fs::create_dir(&mapped)?;
+    let mut store = BotStore::default();
+    let project = store.create_project(
+        "mapped",
+        "remote-project",
+        "/remote/source",
+        Default::default(),
+    )?;
+    store.set_project_workspace_root(&project, LOCAL_PROFILE, mapped.to_str())?;
+    let room_id = store.create_conversation_in_project(&project, "mapped")?;
+    let bot = local_bot(&mut store, "Bot")?;
+    store.bots[0].working_dir = assistant.to_str().unwrap().to_owned();
+    store.bots[0].workspace_mode = WorkspaceMode::Fixed;
+    store.conversations[0]
+        .turns
+        .push(Arc::new(serde_json::from_value(json!({
+            "id":"turn","prompt":"check the mapped project","status":"running","started_at":1
+        }))?));
+    let task = store.enqueue_task(
+        &room_id,
+        "turn",
+        &bot,
+        "inspect",
+        None,
+        TaskCaller::Coordinator,
+    )?;
+    let room = &store.conversations[0];
+    let checked = LaunchSpec::new(&store, room, room.task(&task).unwrap())?
+        .check(None, None)
+        .await?;
+    let record: Value = serde_json::from_str(&checked.record("local machine"))?;
+    assert_eq!(record["target_machine"], "local machine");
+    assert_eq!(
+        record["task_directory"],
+        local_text(&mapped.canonicalize()?)?
+    );
+    let first = store.begin_bound_task(&room_id, &task, None, &checked)?;
+    assert_eq!(first.cli_dir, assistant.to_str().unwrap());
+    let run = store.run_mut(&room_id, &first.run_id).unwrap();
+    run.session_id = Some(uuid::Uuid::new_v4().to_string());
+    // Simulate a stored release that used the mapped project as the process cwd.
+    run.working_dir = checked.workspace.task_dir.clone();
+    run.workspace.as_mut().unwrap().cli_dir.clear();
+    assert!(store.finish_run(&room_id, &first.run_id, BotRunStatus::Succeeded, None));
+    let mut store: BotStore = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+    store.continue_task(&room_id, &task, "check again")?;
+    let next = store.begin_bound_task(&room_id, &task, None, &checked)?;
+    assert_eq!(next.cli_dir, first.cli_dir);
+    assert!(!next.native.args.iter().any(|arg| arg == "resume"));
+    let prompt = std::str::from_utf8(&next.native.input)?;
+    assert!(prompt.contains("inspect") && prompt.contains("check again"));
     Ok(())
 }

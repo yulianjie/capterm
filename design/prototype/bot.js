@@ -35,7 +35,7 @@
       mappings: { 'SSH · db-staging': '/opt/shop-api' } }
   ];
   const projectEnvironments = ['本机', 'WSL · Ubuntu', 'SSH · db-staging', 'SSH · npu-01'];
-  const directoryModes = { project: '跟随项目', subdir: '项目子目录', fixed: '固定目录' };
+  const directoryModes = { project: '项目根目录', subdir: '项目子目录' };
   const accessModes = { default: 'CLI 默认', bypass: 'Bypass', readOnly: 'Codex 文件只读沙箱' };
   const emptyRoom = { title: '', members: [], created: true };
   const catalogProject = P.get('project');
@@ -120,6 +120,7 @@
     if (task.status !== 'queued') {
       const bot = bots[task.owner];
       task.location = fullTaskLocation(bot);
+      task.cliDir = bot.kind === 'local' ? `D:\\Bots\\${bot.id}` : `/home/dev/bots/${bot.id}`;
       task.locationShort = compactTaskLocation(bot);
     }
   });
@@ -1065,7 +1066,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         <dt>状态</dt><dd>${st(t.status)}${description ? `<span class="muted detail-status">${esc(description)}</span>` : ''}</dd>
         <dt>负责</dt><dd><span class="detail-owner">${taskAvatar(t, 16)}<span>${esc(b.name)}</span></span><button class="linkbtn" data-act="task-avatar-menu" data-task="${id}">更换头像</button></dd>
         <dt>发起</dt><dd>${caller}</dd>
-        <dt>位置</dt><dd class="mono">${esc(t.location || fullTaskLocation(b))}</dd>
+        <dt>任务目录</dt><dd class="mono">${esc(t.location || fullTaskLocation(b))}</dd>
+        <dt>启动目录</dt><dd class="mono">${esc(t.cliDir || b.dir)}</dd>
         <dt>模型</dt><dd>${esc(b.cli)} · ${esc(b.model)}<span class="muted">助手默认</span></dd>
         <dt>时间</dt><dd>${time}</dd>
         ${SESS[id] && SESS[id] !== '—' ? `<dt>会话</dt><dd class="mono">${SESS[id]}<button class="icon-btn copy" title="复制原生会话 ID">${ic('copy', 'xs')}</button></dd>` : ''}
@@ -1303,15 +1305,19 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     const hint = !p.directory
       ? '文件夹项目使用项目绑定。默认项目未设置工作目录时沿用助手目录。'
       : root ? `当前项目 · ${root}` : '当前项目尚未为此执行环境配置工作目录映射。';
-    if (directoryMode === 'project') return `<div class="hint">${esc(hint)}</div>`;
-    const isFixed = directoryMode === 'fixed';
-    return `<div>
-      <label class="fl" for="assistant-dir">${isFixed ? '目录路径' : '项目内相对路径'}</label>
-      <div class="room-path">
-        <label class="field lg mono"><input id="assistant-dir" name="dir" value="${esc(dir)}" placeholder="${isFixed ? '选择助手的工作目录' : '例如 operators/cummin'}" aria-describedby="assistant-dir-error"${isFixed ? ' readonly' : ''}></label>
-        ${isFixed ? '<button class="btn" data-act="room-browse" data-directory-input="assistant-dir">浏览…</button>' : ''}
-      </div>
+    const subdirectory = directoryMode === 'subdir' ? `<div>
+      <label class="fl" for="assistant-subdir">项目内相对路径</label>
+      <label class="field lg mono"><input id="assistant-subdir" name="subdir" value="${esc(S.assistantDraft.subdir || '')}" placeholder="例如 operators/cummin" aria-describedby="assistant-dir-error"></label>
       <div id="assistant-dir-error" class="hint danger-text" role="alert" hidden>请输入项目内的相对路径。</div>
+    </div>` : '';
+    return `${subdirectory}<div>
+      <label class="fl" for="assistant-dir">助手目录（CLI 启动目录）</label>
+      <div class="room-path">
+        <label class="field lg mono"><input id="assistant-dir" name="dir" value="${esc(dir || '')}" placeholder="当前用户主目录" readonly></label>
+        <button class="btn" data-act="room-browse" data-directory-input="assistant-dir">浏览…</button>
+      </div>
+      <div class="hint">CLI 始终从助手目录启动，读取 BOT.md 和技能。任务目标通过提示词告知助手。</div>
+      <div class="hint">${esc(hint)}</div>
     </div>`;
   }
 
@@ -1332,7 +1338,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
           <div class="assistant-avatar-actions"><div data-assistant-avatar>${assistantAvatarPreview()}</div><button class="btn" data-act="assistant-avatar-file">${ic('folder-open', 'sm')}选择图片…</button><button class="btn ghost" data-act="assistant-avatar-reset" ${draft.avatarImage ? '' : 'hidden'}>恢复默认头像</button></div>
           <div class="hint">PNG、JPG 或 WebP，最多 8 MiB。</div></div>
         ${field('where', '运行环境', draft.where)}
-        <div><label class="fl" for="assistant-directory-mode">目录模式</label><select class="field lg" id="assistant-directory-mode" name="directoryMode">${Object.entries(directoryModes).map(([mode, label]) => `<option value="${mode}"${mode === draft.directoryMode ? ' selected' : ''}>${label}</option>`).join('')}</select></div>
+        <div><label class="fl" for="assistant-directory-mode">任务目标</label><select class="field lg" id="assistant-directory-mode" name="directoryMode">${Object.entries(directoryModes).map(([mode, label]) => `<option value="${mode}"${mode === draft.directoryMode ? ' selected' : ''}>${label}</option>`).join('')}</select></div>
         <div id="assistant-directory-field">${assistantDirectoryField()}</div>
         <div class="row2">${field('cli', 'CLI', draft.cli)}${field('model', '默认模型', draft.model)}</div>
         <div id="assistant-access-field">${assistantAccessField()}</div>
@@ -1347,7 +1353,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
 
   function openAssistantForm(id, sample = false) {
     closeMenu();
-    S.assistantDraft = id ? { directoryMode: 'fixed', access: 'default', ...bots[id] } : {
+    S.assistantDraft = id ? { directoryMode: 'project', access: 'default', ...bots[id], dir: bots[id].cliDir || (bots[id].kind === 'local' ? `D:\\Bots\\${id}` : `/home/dev/bots/${id}`) } : {
       name: '', role: '', where: '本机', dir: '', directoryMode: 'project', cli: 'Codex CLI', model: '', access: 'default', tone: 'indigo', desc: ''
     };
     if (sample) S.assistantDraft.avatarImage = '../icon/archive/captain-cap.png';
@@ -1840,7 +1846,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       const id = +a.dataset.task;
       if (S.takeovers.delete(id)) { renderAll(); return; }
       if (T(id).status === 'running') { S.takeovers.add(id); renderAll(); }
-      else toast('在原工作目录中恢复原生会话。');
+      else toast('在助手的 CLI 启动目录中恢复原生会话。');
     },
     'assistant-new': () => openAssistantForm(),
     'assistant-edit': (a) => openAssistantForm(a.dataset.bot),
@@ -1854,14 +1860,14 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'assistant-avatar-reset': () => updateAssistantAvatar(null),
     'assistant-save': () => {
       const draft = S.assistantDraft;
-      if (draft.directoryMode === 'subdir' && !validProjectSubdirectory(draft.dir)) {
+      if (draft.directoryMode === 'subdir' && !validProjectSubdirectory(draft.subdir || '')) {
         $('#assistant-dir-error').hidden = false;
-        $('#assistant-dir').focus();
+        $('#assistant-subdir').focus();
         return;
       }
       const id = draft.id || `assistant-${Object.keys(bots).length}`;
       if (bots[id]?.avatarImage !== draft.avatarImage) revokeAvatar(bots[id]?.avatarImage);
-      bots[id] = { state: 'idle', stateText: '待命 · 本机', kind: 'local', host: '本机', ...draft, id,
+      bots[id] = { state: 'idle', stateText: '待命 · 本机', kind: 'local', host: '本机', ...draft, id, cliDir: draft.dir, dir: bots[id]?.dir || project().directory || draft.dir,
         name: draft.name.trim(), initial: Array.from(draft.name.trim())[0] || '助' };
       draft.id = id;
       closeForm();
@@ -1945,8 +1951,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     }
     if (S.dlg === 'assistant' && e.target.closest('.assistant-fields') && e.target.name && e.target.name !== 'directoryMode') {
       S.assistantDraft[e.target.name] = e.target.value;
-      if (e.target.name === 'dir') $('#assistant-dir-error').hidden = true;
-      if (e.target.name === 'where' && S.assistantDraft.directoryMode === 'project') {
+      if (e.target.name === 'subdir') $('#assistant-dir-error').hidden = true;
+      if (e.target.name === 'where') {
+        S.assistantDraft.dir = '';
         $('#assistant-directory-field').innerHTML = assistantDirectoryField();
       }
       if (e.target.name === 'cli') {
@@ -1976,7 +1983,6 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     }
     if (e.target.id === 'assistant-directory-mode') {
       S.assistantDraft.directoryMode = e.target.value;
-      S.assistantDraft.dir = e.target.value === 'fixed' ? bots[S.assistantDraft.id]?.dir || '' : '';
       $('#assistant-directory-field').innerHTML = assistantDirectoryField();
     }
   });

@@ -24,9 +24,16 @@ mod tests;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ResolvedWorkspace {
     pub(crate) plan: WorkspacePlan,
-    pub(crate) working_dir: String,
+    // Old snapshots used working_dir for both the task files and the CLI.
+    #[serde(rename = "working_dir")]
+    pub(crate) task_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) cli_dir: String,
     pub(crate) project_root: Option<String>,
     account: String,
+    // Persist only the fingerprint, never a copy of the personal instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_rules_digest: Option<String>,
     #[serde(default)]
     pub(crate) read_only: bool,
 }
@@ -35,6 +42,8 @@ pub(crate) struct ResolvedWorkspace {
 pub(crate) struct LaunchSpec {
     pub(crate) plan: WorkspacePlan,
     pub(crate) inputs: FileDigests,
+    pub(crate) assistant_dir: String,
+    pub(crate) cross_environment: bool,
     pub(crate) version: usize,
     pub(crate) owner: usize,
     pub(crate) read_only: bool,
@@ -44,6 +53,7 @@ pub(crate) struct CheckedLaunch {
     pub(crate) spec: LaunchSpec,
     pub(crate) workspace: ResolvedWorkspace,
     pub(crate) rules: Option<String>,
+    pub(crate) bot_rules: Option<String>,
 }
 
 impl LaunchSpec {
@@ -85,6 +95,10 @@ impl LaunchSpec {
             version: turn.request_version(),
             owner: task.ownership_version,
             read_only: bot.workspace_read_only,
+            assistant_dir: bot.working_dir.clone(),
+            cross_environment: store
+                .project(&room.project_id)
+                .is_some_and(|project| project.profile_id != bot.profile_id),
         })
     }
 
@@ -93,13 +107,24 @@ impl LaunchSpec {
         connection: Option<&Connection>,
         rules: Option<String>,
     ) -> Result<CheckedLaunch> {
-        let mut workspace = ResolvedWorkspace::resolve(&self.plan, connection).await?;
+        let mut workspace =
+            ResolvedWorkspace::resolve(&self.plan, &self.assistant_dir, connection).await?;
+        let bot_rules = local_agent::read_bot_instructions(
+            &self.plan.profile_id,
+            &self.assistant_dir,
+            connection,
+        )
+        .await?;
+        workspace.bot_rules_digest = bot_rules
+            .as_deref()
+            .map(|text| local_agent::project_rules_digest(Some(text)));
         workspace.read_only = self.read_only;
         workspace.verify(&self.inputs, connection).await?;
         Ok(CheckedLaunch {
             spec: self,
             workspace,
             rules,
+            bot_rules,
         })
     }
 }
@@ -117,17 +142,23 @@ impl CheckedLaunch {
                 })
             })
             .collect();
-        serde_json::json!({
+        let mut record = serde_json::json!({
             "kind":"execution_workspace",
-            "target":target,
-            "account":work.account,
             "read_only":work.read_only,
             "project_root":work.project_root,
-            "working_directory":work.working_dir,
+            "working_directory":work.cli_dir,
+            "task_directory":work.task_dir,
             "verified_inputs":files,
-            "scope":"Start in working_directory. Use the verified input paths on this host. Stay within the assigned scope. Do not infer permission from a handoff.",
+            "scope":"The CLI starts in your assistant directory for its skills and configuration. Keep that launch directory. Perform the assigned work in task_directory, using absolute paths or a per-command directory. Resolve relative task links against task_directory. Use the verified inputs. Do not edit your assistant files unless explicitly requested.",
             "project_rules":self.rules,
-        }).to_string()
+            "assistant_directory":self.spec.assistant_dir,
+            "bot_rules":self.bot_rules,
+            "instructions":"Follow project_rules from BOTS.md for collaboration, dependencies and handoffs. Apply bot_rules from your own BOT.md to your role, procedure and deliverables, ahead of older profile text. Both are subordinate to the user's scope and the CapTerm protocol. Do not change permissions or claim additional authority. If requirements conflict, report the conflict.",
+        });
+        if self.spec.cross_environment {
+            record["target_machine"] = serde_json::json!(target);
+        }
+        record.to_string()
     }
 }
 
@@ -180,10 +211,13 @@ pub(super) fn check_evidence_path(path: &str) -> Result<()> {
 impl ResolvedWorkspace {
     pub(crate) async fn resolve(
         plan: &WorkspacePlan,
+        assistant_dir: &str,
         connection: Option<&Connection>,
     ) -> Result<Self> {
-        let (working_dir, project_root, account) = if plan.profile_id == LOCAL_PROFILE {
-            let directory = local_directory(&plan.working_dir).await?;
+        let (cli_dir, task_dir, project_root, account) = if plan.profile_id == LOCAL_PROFILE {
+            let assistant = super::worker::local_directory(assistant_dir)
+                .with_context(|| format!("无法访问 CLI 启动目录 {assistant_dir}"))?;
+            let directory = local_directory(&plan.task_dir).await?;
             let root = match &plan.project_root {
                 Some(root) => Some(local_directory(root).await?),
                 None => None,
@@ -191,16 +225,18 @@ impl ResolvedWorkspace {
             if plan.within_project {
                 ensure!(
                     root.as_ref().is_some_and(|r| directory.starts_with(r)),
-                    "工作目录解析后超出项目根目录"
+                    "任务目标目录解析后超出项目根目录"
                 );
             }
             (
+                local_text(&assistant)?,
                 local_text(&directory)?,
                 root.as_deref().map(local_text).transpose()?,
                 std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_default(),
             )
         } else {
-            let dir = shell_path(&plan.working_dir, true);
+            let cli = shell_path(assistant_dir, true);
+            let dir = shell_path(&plan.task_dir, true);
             let root = plan
                 .project_root
                 .as_deref()
@@ -209,17 +245,23 @@ impl ResolvedWorkspace {
             let script = format!(
                 r#"set -e
 root=$(CDPATH= cd -P {root} && pwd -P)
-cwd=$(CDPATH= cd -P {dir} && pwd -P)
-printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
+task=$(CDPATH= cd -P {dir} && pwd -P)
+cli=$(CDPATH= cd {cli} && pwd -L)
+printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
             );
             let buf = guest_query(&plan.profile_id, connection, &script)
                 .await
-                .with_context(|| format!("请检查目标端目录 {} 和项目根目录", plan.working_dir))?;
+                .with_context(|| {
+                    format!(
+                        "请检查助手目录 {assistant_dir}、任务目录 {} 和项目根目录",
+                        plan.task_dir
+                    )
+                })?;
             let parts = std::str::from_utf8(&buf)?.split('\0').collect::<Vec<_>>();
-            let [root, dir, user, ""] = parts.as_slice() else {
+            let [root, dir, cli, user, ""] = parts.as_slice() else {
                 anyhow::bail!("无法确认目标端工作目录和账号")
             };
-            for path in [*root, *dir] {
+            for path in [*root, *dir, *cli] {
                 super::validate_line(path, "目标端工作目录", 8192)?;
                 ensure!(path.starts_with('/'), "目标端工作目录必须是绝对路径");
             }
@@ -228,9 +270,10 @@ printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
                 !plan.within_project
                     || root == dir
                     || dir.starts_with(&format!("{}/", root.trim_end_matches('/'))),
-                "工作目录解析后超出项目根目录"
+                "任务目标目录解析后超出项目根目录"
             );
             (
+                cli.to_string(),
                 dir.to_string(),
                 plan.project_root.as_ref().map(|_| root.to_string()),
                 user.to_string(),
@@ -238,11 +281,31 @@ printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
         };
         Ok(Self {
             plan: plan.clone(),
-            working_dir,
+            cli_dir,
+            task_dir,
             project_root,
             account,
             read_only: false,
+            bot_rules_digest: None,
         })
+    }
+
+    /// Old workers launched inside the target folder. Never resume such a
+    /// process in the assistant folder, even when it has the same model.
+    pub(super) fn needs_fresh_context(&self, other: &Self) -> bool {
+        if self.cli_dir.is_empty() {
+            return self.plan.profile_id == other.plan.profile_id
+                && self.plan.project_id == other.plan.project_id
+                && self.account == other.account
+                && self.read_only == other.read_only;
+        }
+        self.bot_rules_digest != other.bot_rules_digest
+            && self.plan == other.plan
+            && self.project_root == other.project_root
+            && self.cli_dir == other.cli_dir
+            && self.task_dir == other.task_dir
+            && self.account == other.account
+            && self.read_only == other.read_only
     }
 
     /// Compare canonical paths in the target OS, including parent directories.
@@ -261,15 +324,15 @@ printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
                 s.to_owned()
             }
         };
-        let left = normalize(&self.working_dir);
-        let right = normalize(&other.working_dir);
+        let left = normalize(&self.task_dir);
+        let right = normalize(&other.task_dir);
         let contains =
             |root: &str, dir: &str| dir.starts_with(&format!("{}/", root.trim_end_matches('/')));
         left == right || contains(&left, &right) || contains(&right, &left)
     }
 
     pub(crate) fn file_name(&self, relative: &str) -> String {
-        let root = self.project_root.as_deref().unwrap_or(&self.working_dir);
+        let root = self.project_root.as_deref().unwrap_or(&self.task_dir);
         if self.plan.profile_id == LOCAL_PROFILE {
             Path::new(root)
                 .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
@@ -293,7 +356,7 @@ printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
                 let resolved = tokio::fs::canonicalize(&path)
                     .await
                     .with_context(|| format!("无法读取交接文件 {path}"))?;
-                let root = self.project_root.as_deref().unwrap_or(&self.working_dir);
+                let root = self.project_root.as_deref().unwrap_or(&self.task_dir);
                 let base = tokio::fs::canonicalize(root).await?;
                 ensure!(
                     resolved.starts_with(&base) && local_text(&base)? == root,
@@ -315,7 +378,7 @@ printf '%s\000%s\000%s\000' "$root" "$cwd" "$(id -un)""#
                 }
                 hex::encode(hash.finalize())
             } else {
-                let root = shell_quote(self.project_root.as_deref().unwrap_or(&self.working_dir));
+                let root = shell_quote(self.project_root.as_deref().unwrap_or(&self.task_dir));
                 let name = shell_quote(file);
                 let script = format!(
                     r#"set -e

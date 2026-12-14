@@ -1465,7 +1465,7 @@ impl BotConversation {
             "outgoing_evidence": evidence,
             "result_valid": valid_result.is_some(),
             "target": run.map(|run| snapshot_head(&run.target, 256)),
-            "working_dir": run.map(|run| snapshot_head(&run.working_dir, 512)),
+            "task_directory": run.map(|run| snapshot_head(run.task_directory(), 512)),
             "result_excerpt": run.map(|run| worker_result_excerpt(&run.output, 2048)),
         })
     }

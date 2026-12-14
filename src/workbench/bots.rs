@@ -498,7 +498,6 @@ impl Workbench {
             .iter()
             .find(|item| item.id == bot)
             .context("请选择接收任务的 Bot。")?;
-        let directory = checked.workspace.working_dir.clone();
         let distribution = crate::bot::wsl::distribution(&definition.profile_id).map(str::to_owned);
         let (profile, connection) = if crate::bot::on_device(&definition.profile_id) {
             (None, None)
@@ -537,6 +536,7 @@ impl Workbench {
             },
             cx,
         )?;
+        let directory = invocation.cli_dir;
         let id = invocation.run_id;
         let (cancel, cancelled) = oneshot::channel();
         self.bot_runs.insert(
@@ -719,6 +719,10 @@ impl Workbench {
         );
         if let Some(workspace) = &run.workspace {
             ensure!(
+                !workspace.cli_dir.is_empty() || run.working_dir == bot.working_dir,
+                "旧会话的启动目录与助手目录不一致，请在工作台重新启动任务。"
+            );
+            ensure!(
                 workspace.plan == crate::bot::workspace::plan(&self.bot_store, room, task_id)?,
                 "项目或目录映射已改变，无法安全恢复原会话。"
             );
@@ -779,9 +783,13 @@ impl Workbench {
                 self.bot_run_link_origin(run).is_some(),
                 "执行环境或助手配置已变化，无法定位到原执行目录。"
             );
-            bot.working_dir = run.working_dir.clone();
+            bot.working_dir = if resume.is_some() {
+                run.working_dir.clone()
+            } else {
+                run.task_directory().to_owned()
+            };
         } else {
-            bot.working_dir = self.bot_workspace_directory(&bot, Some(thread))?;
+            bot.working_dir = self.bot_task_directory(&bot, Some(thread))?;
         }
         self.open_bot_terminal(bot, resume, None, window, cx)
     }
@@ -809,7 +817,7 @@ impl Workbench {
                     .context("会话已不存在。")
             })
             .transpose()?;
-        bot.working_dir = self.bot_workspace_directory(&bot, room)?;
+        bot.working_dir = self.bot_task_directory(&bot, room)?;
         self.open_bot_terminal(bot, None, None, window, cx)
     }
 

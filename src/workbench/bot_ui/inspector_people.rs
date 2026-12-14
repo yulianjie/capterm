@@ -216,7 +216,7 @@ impl Workbench {
         let dm = bot.id.clone();
         let mention = bot.name.clone();
         let directory = bot.id.clone();
-        let workspace = self.bot_workspace_directory(bot, Some(room));
+        let workspace = self.bot_task_directory(bot, Some(room));
         let (room_id, member_id) = (room.id.clone(), bot.id.clone());
         let directory_room = room_id.clone();
         col()
@@ -388,7 +388,7 @@ impl Workbench {
         let dm = room.is_some_and(|room| room.direct_bot_id.as_deref() == Some(bot.id.as_str()));
         let presence = self.bot_presence(bot, self.active_bot_conversation());
         let waiting = presence.waiting_task().map(str::to_owned);
-        let workspace = self.bot_workspace_directory(bot, room);
+        let workspace = self.bot_task_directory(bot, room);
         let directory_room = room.map(|room| room.id.clone());
         let (edit_intro, edit, dm_bot, directory) = (
             bot.id.clone(),
