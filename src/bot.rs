@@ -228,6 +228,14 @@ impl BotDefinition {
         );
         self.execution_scope(profile)
     }
+
+    pub(crate) fn queue_binding(&self, profile: Option<&ConnectionProfile>) -> Result<String> {
+        Ok(format!(
+            "{}:{}",
+            self.binding_scope(profile)?,
+            self.default_model
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1943,26 +1951,20 @@ impl BotStore {
             "该任务的原生会话正在运行。"
         );
 
-        let coordinator_retry_pending = task_id
-            .and_then(|id| conversation.task(id))
-            .is_some_and(|task| task.pending_coordinator_retry().is_some());
-        let preserve_task_runs = task_id
-            .and_then(|id| conversation.task(id))
-            .is_some_and(|task| !task.coordinator_retries.is_empty());
-        let continuation_run = task_id
-            .and_then(|id| conversation.task(id))
-            .filter(|task| task.continuation.is_some() && !task.fresh_retry)
+        let task = task_id.and_then(|id| conversation.task(id));
+        let manual_retry = task.is_some_and(|task| task.manual_retry_pending);
+        let coordinator_retry = task.and_then(|task| task.pending_coordinator_retry());
+        let preserve_task_runs = task.is_some_and(|task| !task.coordinator_retries.is_empty());
+        let continuation_run = task
+            .filter(|task| !task.fresh_retry && (manual_retry || task.continuation.is_some()))
             .and_then(|task| task.run_id.as_deref());
-        let fresh_retry = task_id
-            .and_then(|id| conversation.task(id))
-            .is_some_and(|task| {
-                task.fresh_retry
-                    || task
-                        .question
-                        .as_ref()
-                        .is_some_and(|question| question.system && question.answer.is_some())
-            })
-            && continuation_run.is_none();
+        let fresh_retry = task.is_some_and(|task| {
+            task.fresh_retry
+                || task
+                    .question
+                    .as_ref()
+                    .is_some_and(|question| question.system && question.answer.is_some())
+        }) && continuation_run.is_none();
         let resume = bot_runs
             .find(|(_, run)| {
                 !fresh_retry
@@ -1970,6 +1972,8 @@ impl BotStore {
                     && run.execution_scope == execution_scope
                     && run.model.as_deref() == model
                     && continuation_run.is_none_or(|id| run.id == id)
+                    && (!manual_retry
+                        || (run.task_id.as_deref() == task_id && run.turn_id.as_deref() == turn_id))
             })
             .and_then(|(index, run)| {
                 if continuation_run.is_none() && run.status != BotRunStatus::Succeeded {
@@ -1979,20 +1983,26 @@ impl BotStore {
                 Some((index, id))
             });
         ensure!(
-            continuation_run.is_none() || resume.is_some() || coordinator_retry_pending,
+            continuation_run.is_none()
+                || resume.is_some()
+                || manual_retry
+                || coordinator_retry.is_some(),
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
         );
         let run_id = Uuid::new_v4().to_string();
-        let task = task_id.and_then(|id| conversation.task(id));
+        let resume_prompt = (manual_retry && resume.is_some()).then(|| {
+            format!("Continue the interrupted or failed task. Original request:\n{prompt}")
+        });
+        let input_prompt = resume_prompt.as_deref().unwrap_or(&prompt);
         let mut input = if task.is_none_or(|task| matches!(task.caller, board::TaskCaller::User)) {
             conversation.input(
-                &prompt,
+                input_prompt,
                 if task.is_some() { "" } else { &bot.description },
                 turn_id,
                 resume.as_ref().map(|(index, _)| *index),
             )
         } else {
-            prompt.as_bytes().to_vec()
+            input_prompt.as_bytes().to_vec()
         };
         let board_snapshot_size = if let Some(task) = task {
             let turn = conversation
@@ -2032,16 +2042,13 @@ impl BotStore {
         } else {
             None
         };
-        if coordinator_retry_pending
-            && let Some(retry) = task_id
-                .and_then(|id| conversation.task(id))
-                .and_then(|task| task.pending_coordinator_retry())
-        {
+        if let Some(retry) = coordinator_retry {
             input.extend_from_slice(
                 b"\nCoordinator recovery instructions for this retry of the same task:\n",
             );
             input.extend_from_slice(retry.instructions.as_bytes());
         }
+        let coordinator_retry_pending = coordinator_retry.is_some();
         let invocation = bot.cli.invocation(
             bot.effective_executable(),
             resume.as_ref().map(|(_, id)| id.as_str()),
@@ -2079,6 +2086,7 @@ impl BotStore {
             task.status = board::TaskStatus::Running;
             task.continuation = None;
             task.fresh_retry = false;
+            task.manual_retry_pending = false;
             task.model = model.map(str::to_owned);
             task.reported_status = None;
             task.progress = None;

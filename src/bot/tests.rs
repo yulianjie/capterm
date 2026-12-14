@@ -1628,6 +1628,156 @@ fn retry_without_a_native_session_starts_fresh() -> Result<()> {
 }
 
 #[test]
+fn manual_retry_uses_current_settings_and_only_resumes_a_matching_session() -> Result<()> {
+    const SESSION: &str = "019220a0-1111-7222-8333-123456789abc";
+    for (edit, override_model, expected_model) in [
+        ("unchanged", Some("explicit"), Some("explicit")),
+        ("default model", None, Some("new-model")),
+        ("clear default", None, None),
+        ("CLI", Some("explicit"), Some("new-cli-model")),
+        ("executable", None, Some("old-model")),
+        ("directory", None, Some("old-model")),
+        ("permissions", None, Some("old-model")),
+        ("SSH host", None, Some("old-model")),
+        ("SSH route", None, Some("old-model")),
+    ] {
+        let mut store = BotStore::default();
+        let room = store.create_conversation("")?;
+        let turn = main_turn(&mut store, &room)?;
+        let bot = local_bot(&mut store, "Alpha")?;
+        store.bots[0].default_model = "old-model".into();
+        let original_host = profile();
+        if edit == "SSH route" {
+            store.bots[0].profile_id.clone_from(&original_host.id);
+        }
+        let request = "x".repeat(MAX_PROMPT_BYTES);
+        let id = store.enqueue_task(
+            &room,
+            &turn,
+            &bot,
+            &request,
+            override_model,
+            TaskCaller::User,
+        )?;
+        let first =
+            store.begin_task(&room, &id, (edit == "SSH route").then_some(&original_host))?;
+        store.run_mut(&room, &first.run_id).unwrap().session_id = Some(SESSION.into());
+        store.finish_run(
+            &room,
+            &first.run_id,
+            BotRunStatus::Failed,
+            Some("failed".into()),
+        );
+
+        let mut new_host = original_host.clone();
+        let mut updated = store.bots[0].clone();
+        match edit {
+            "default model" => updated.default_model = "new-model".into(),
+            "clear default" => updated.default_model.clear(),
+            "CLI" => {
+                updated.cli = BotCli::Claude;
+                updated.default_model = "new-cli-model".into();
+            }
+            "executable" => updated.executable = "alternate-codex".into(),
+            "directory" => updated.working_dir = "/another-directory".into(),
+            "permissions" => updated.bypass_permissions = true,
+            "SSH host" => updated.profile_id.clone_from(&new_host.id),
+            "SSH route" => new_host.host = "new.example.test".into(),
+            _ => {}
+        }
+        store.save_definition(updated.clone())?;
+        store.retry_task(&room, &id)?;
+        let host = (updated.profile_id == new_host.id).then_some(&new_host);
+        let retry = store.begin_task(&room, &id, host)?;
+        assert_eq!(retry.cli, updated.cli, "{edit}");
+        assert_eq!(
+            retry.native.executable,
+            updated.effective_executable(),
+            "{edit}"
+        );
+        assert_eq!(
+            retry.native.args.iter().any(|arg| arg == SESSION),
+            edit == "unchanged",
+            "{edit}"
+        );
+        assert_eq!(
+            retry
+                .native
+                .args
+                .iter()
+                .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"),
+            updated.bypass_permissions,
+            "{edit}"
+        );
+        let model = retry
+            .native
+            .args
+            .windows(2)
+            .find(|args| args[0] == "--model");
+        assert_eq!(model.map(|args| args[1].as_str()), expected_model, "{edit}");
+        assert!(
+            String::from_utf8(retry.native.input)?.contains(&request),
+            "{edit}"
+        );
+        let thread = &store.conversations[0];
+        let current = thread.runs.last().unwrap();
+        assert!(current.matches_binding(&updated, host)?, "{edit}");
+        assert_eq!(current.working_dir, updated.working_dir, "{edit}");
+        assert_eq!(current.task_id.as_deref(), Some(id.as_str()));
+        assert_eq!(thread.runs[0].id, first.run_id);
+        assert_eq!(thread.runs[0].status, BotRunStatus::Failed);
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_retry_reads_model_saved_in_another_window_for_a_legacy_task() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut seed = BotStore::default();
+    let room = seed.create_conversation("Retry")?;
+    let bot = local_bot(&mut seed, "Runner")?;
+    seed.bots[0].default_model = "old-model".into();
+    let turn = main_turn(&mut seed, &room)?;
+    let task = seed.enqueue_task(&room, &turn, &bot, "Build", None, TaskCaller::User)?;
+    assert!(seed.finish_task(
+        &room,
+        &task,
+        TaskStatus::Failed,
+        Some("Could not start".into())
+    ));
+    seed.conversations[0].turn_mut(&turn).unwrap().status = BotRunStatus::Failed;
+    let mut legacy = serde_json::to_value(seed)?;
+    legacy["conversations"][0]["tasks"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("model_settings");
+    write_store(dir.path(), &legacy)?;
+    let (mut runner, _runner_lease) = BotStore::open_in(dir.path())?;
+    let (mut editor, _editor_lease) = BotStore::open_in(dir.path())?;
+    let original = editor.bots[0].clone();
+    let mut revised = original.clone();
+    revised.default_model = "new-model".into();
+    editor.persist_definition(Some(&original), revised, None)?;
+
+    runner.transaction(|store| {
+        store.retry_task(&room, &task)?;
+        store.conversations[0].turn_mut(&turn).unwrap().status = BotRunStatus::Running;
+        Ok(())
+    })?;
+    let retry = runner.transaction(|store| store.begin_task(&room, &task, None))?;
+    assert!(
+        retry
+            .native
+            .args
+            .windows(2)
+            .any(|args| args == ["--model", "new-model"])
+    );
+    assert!(!retry.native.args.iter().any(|arg| arg == "resume"));
+    assert_eq!(runner.conversations[0].runs.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn coordinator_retry_budgets_persist_and_manual_retry_remains_available() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("")?;

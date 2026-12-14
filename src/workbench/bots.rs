@@ -455,6 +455,7 @@ impl Workbench {
         &mut self,
         thread: &str,
         task_id: &str,
+        binding: &str,
         cx: &mut Context<Self>,
     ) -> Result<String> {
         let room = self
@@ -484,12 +485,12 @@ impl Workbench {
             attachment_source.push_str(continuation);
         }
         let key = TurnKey::new(thread, &task.turn_id);
-        let bot = &task.bot_id;
+        let bot = task.bot_id.clone();
         let definition = self
             .bot_store
             .bots
             .iter()
-            .find(|item| &item.id == bot)
+            .find(|item| item.id == bot)
             .context("请选择接收任务的 Bot。")?;
         let directory = definition.working_dir.clone();
         let distribution = crate::bot::wsl::distribution(&definition.profile_id).map(str::to_owned);
@@ -505,7 +506,24 @@ impl Workbench {
             )
         };
         let invocation = self.change_bot_store(
-            |store| store.begin_task(thread, task_id, profile.as_ref()),
+            |store| {
+                let queued = store
+                    .conversations
+                    .iter()
+                    .find(|room| room.id == thread)
+                    .and_then(|room| room.task(task_id))
+                    .context("任务已不存在。")?;
+                let current = store
+                    .bots
+                    .iter()
+                    .find(|item| item.id == bot && item.id == queued.bot_id)
+                    .context("任务指定的助手已变化。")?;
+                ensure!(
+                    current.queue_binding(profile.as_ref())? == binding,
+                    "等待执行期间助手的执行配置已更改，请重试任务。"
+                );
+                store.begin_task(thread, task_id, profile.as_ref())
+            },
             cx,
         )?;
         let id = invocation.run_id;

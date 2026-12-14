@@ -112,6 +112,21 @@ pub(crate) enum TaskAvatar {
     Image(#[serde(with = "super::avatar_image")] Arc<gpui_kit::Image>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TaskModelSettings {
+    cli: super::BotCli,
+    default_model: String,
+}
+
+impl From<&BotDefinition> for TaskModelSettings {
+    fn from(bot: &BotDefinition) -> Self {
+        Self {
+            cli: bot.cli,
+            default_model: bot.default_model.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BoardTask {
     pub(crate) id: String,
@@ -140,6 +155,8 @@ pub(crate) struct BoardTask {
     pub(crate) continuation: Option<String>,
     #[serde(default)]
     pub(crate) fresh_retry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) manual_retry_pending: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) coordinator_retries: Vec<CoordinatorRetry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -150,6 +167,8 @@ pub(crate) struct BoardTask {
     pub(crate) request: Arc<str>,
     #[serde(default)]
     pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_settings: Option<TaskModelSettings>,
     pub(crate) caller: TaskCaller,
     #[serde(default)]
     pub(crate) run_id: Option<String>,
@@ -673,6 +692,7 @@ impl BotConversation {
         // Pending continuation flags are only cleared after a new run is created.
         let pending = task.continuation.is_some()
             || task.fresh_retry
+            || task.manual_retry_pending
             || task.coordinator_retries.last().is_some_and(|retry| {
                 retry.run_id.is_none()
                     && retry.previous_run_id == task.run_id
@@ -969,6 +989,7 @@ impl BotConversation {
             answered_questions: Vec::new(),
             continuation: None,
             fresh_retry: false,
+            manual_retry_pending: false,
             coordinator_retries: Vec::new(),
             coordinator_retry_pending: false,
             turn_id: turn.to_owned(),
@@ -976,6 +997,7 @@ impl BotConversation {
             bot_name: bot.name.clone(),
             request: Arc::from(request),
             model: model.map(str::to_owned),
+            model_settings: Some(bot.into()),
             caller,
             run_id: None,
             status: TaskStatus::Queued,
@@ -1526,9 +1548,11 @@ impl BotStore {
         task.bot_id = new_bot_id.to_owned();
         task.bot_name = bot_name;
         task.model = model;
+        task.model_settings = Some(bot.into());
         task.run_id = None;
         task.continuation = None;
         task.fresh_retry = true;
+        task.manual_retry_pending = false;
         task.clear_question();
         task.reported_status = None;
         task.progress = None;
@@ -1668,13 +1692,13 @@ impl BotStore {
         conversation.finish_unconfirmed_handoffs(id);
         Ok(ids)
     }
-    pub(crate) fn retry_task(&mut self, room: &str, id: &str) -> Result<()> {
+    pub(crate) fn retry_task(&mut self, room: &str, id: &str) -> Result<String> {
         let conversation = self
             .conversations
-            .iter()
+            .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
-        let task = conversation.task(id).context("任务已不存在")?;
+        let task = conversation.task_mut(id).context("任务已不存在")?;
         ensure!(
             matches!(
                 task.status,
@@ -1687,34 +1711,23 @@ impl BotStore {
             .iter()
             .find(|bot| bot.id == task.bot_id)
             .context("助手已不存在")?;
-        let can_resume = task
-            .run_id
-            .as_deref()
-            .and_then(|id| conversation.runs.iter().find(|run| run.id == id))
-            .and_then(|run| run.native_session_id())
-            .and_then(|id| bot.cli.session_id(id))
-            .is_some();
-        let conversation = self
-            .conversations
-            .iter_mut()
-            .find(|r| r.id == room)
-            .context("会话已不存在")?;
-        let task = conversation.task_mut(id).context("任务已不存在")?;
+        let model_settings = TaskModelSettings::from(bot);
+        // Older tasks only stored the resolved model, so use the saved Bot default.
+        if task.model_settings.as_ref() != Some(&model_settings) {
+            task.model = resolved_model(bot, None).map(str::to_owned);
+            task.model_settings = Some(model_settings);
+        }
         task.supersede_coordinator_retry("superseded_by_manual_retry");
         task.withdrawn = None;
         task.queued_binding = None;
-        task.continuation = can_resume.then(|| {
-            format!(
-                "Continue the interrupted or failed task. Original request:\n{}",
-                task.request
-            )
-        });
-        task.fresh_retry = !can_resume;
+        task.continuation = None;
+        task.fresh_retry = false;
+        task.manual_retry_pending = true;
         task.clear_question();
         task.status = TaskStatus::Queued;
         task.finished_at = None;
         conversation.require_handoff_confirmation(id);
-        Ok(())
+        Ok(bot.id.clone())
     }
 
     pub(crate) fn retry_task_by_coordinator(
@@ -1797,6 +1810,7 @@ impl BotStore {
         );
         task.continuation = Some(continuation);
         task.fresh_retry = !can_resume;
+        task.manual_retry_pending = false;
         task.clear_question();
         task.status = TaskStatus::Queued;
         task.reported_status = None;
@@ -1965,6 +1979,7 @@ impl BotStore {
         );
         ensure!(task.run_id.is_some(), "该任务没有可恢复的原生会话");
         task.supersede_coordinator_retry("superseded_by_manual_continuation");
+        task.manual_retry_pending = false;
         task.withdrawn = None;
         task.continuation = Some(text.trim().to_owned());
         task.status = TaskStatus::Queued;

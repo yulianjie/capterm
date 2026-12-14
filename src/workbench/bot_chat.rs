@@ -936,11 +936,7 @@ impl Workbench {
             self.settings.resolve_jump_references(&mut profile);
             Some(profile)
         };
-        Ok(format!(
-            "{}:{}",
-            bot.binding_scope(profile.as_ref())?,
-            bot.default_model
-        ))
+        bot.queue_binding(profile.as_ref())
     }
 
     fn queue_assignment(
@@ -1220,7 +1216,7 @@ impl Workbench {
             "等待执行期间助手的执行配置已更改，请重新发送。"
         );
         let detail = format!("@{} 正在执行任务…", bot.name);
-        let run = self.start_addressed_task(room, &task.id, cx)?;
+        let run = self.start_addressed_task(room, &task.id, &task.binding, cx)?;
         let live = self.main_turns.get_mut(key).unwrap();
         live.active.insert(run);
         self.set_chat_progress(key, detail, cx);
@@ -1967,29 +1963,28 @@ impl Workbench {
         if system {
             return self.resume_task(room, task_id, "重试", true, window, cx);
         }
-        let mut checked = self.bot_store.clone();
-        checked.retry_task(room, task_id)?;
-        let row = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .and_then(|r| r.task(task_id))
-            .context("任务已不存在。")?;
-        let bot = self
+        let (key, bot_id) =
+            self.activate_task_round(room, task_id, |store| store.retry_task(room, task_id), cx)?;
+        let binding = self
             .bot_store
             .bots
             .iter()
-            .find(|b| b.id == row.bot_id)
-            .context("助手已不存在。")?;
-        let binding = self.assistant_binding(bot)?;
-        let (key, ()) =
-            self.activate_task_round(room, task_id, |store| store.retry_task(room, task_id), cx)?;
-        let live = self.main_turns.get_mut(&key).unwrap();
-        live.pending.push_back(BoundTask {
-            id: task_id.to_owned(),
-            binding,
-        });
+            .find(|bot| bot.id == bot_id)
+            .context("助手已不存在。")
+            .and_then(|bot| self.assistant_binding(bot));
+        match binding {
+            Ok(binding) => {
+                let live = self.main_turns.get_mut(&key).unwrap();
+                live.peers.insert(bot_id, binding.clone());
+                live.pending.push_back(BoundTask {
+                    id: task_id.to_owned(),
+                    binding,
+                });
+            }
+            Err(error) => {
+                self.record_dispatch_problem(&key, task_id, None, &format!("{error:#}"), cx)
+            }
+        }
         self.settle_bot_round(&key, window, cx);
         Ok(())
     }
