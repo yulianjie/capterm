@@ -1,4 +1,5 @@
 /target/
 /dist/
 references/
+!/.agents/skills/capterm-bots/references/
 /.claude/

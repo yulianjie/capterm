@@ -1,0 +1,3 @@
+interface:
+  display_name: "CapTerm Bot 团队配置与派工"
+  short_description: "创建 CapTerm 助手，编写 BOTS.md 和 BOT.md，安排并行任务与交接"

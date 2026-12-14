@@ -2,6 +2,8 @@
 
 在 CapTerm 的文件夹项目中，用 `BOTS.md` 约定分工、执行顺序、范围与交付物。主助手根据这些规则规划工作，执行助手遵循本任务的约束并提交结果。文件使用普通 Markdown。
 
+本仓库提供 [CapTerm Bot 团队配置与派工技能](../.agents/skills/capterm-bots/SKILL.md)。在能发现该技能的 Codex 会话中，可以输入「$capterm-bots 帮我配置开发、测试和评审三位助手，写好两级规则，并给一条只读试跑消息」。也可以直接复制[三人协作示例](../.agents/skills/capterm-bots/references/team-example.md)。
+
 ## 两份配置放在哪里
 
 | 文件 | 放置位置 | 内容 |

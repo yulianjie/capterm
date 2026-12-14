@@ -28,6 +28,20 @@ In this Windows screenshot with demo data, the image build (`#22`) is complete a
 
 To assign a task directly, send `@TestCheck List the test commands to run before release` in the collaboration conversation. Use `@全体` to send the same request to every member assistant. Select an assistant in the left sidebar to open a direct conversation, assign it work, or see its tasks from other conversations.
 
+### Set up a Bot team with the Codex skill
+
+Open a Codex session at the root of the CapTerm source repository to use [`$capterm-bots`](.agents/skills/capterm-bots/SKILL.md). To use it in another project, copy the entire [`capterm-bots` folder](.agents/skills/capterm-bots) into that project's `.agents/skills/` directory, then open Codex in that project. Send this prompt to Codex, adjusting the assistant names as needed.
+
+```text
+$capterm-bots Design a team for this project with three assistants named Dev, QA, and Reviewer.
+Give me the registration settings for each assistant. Draft BOTS.md for the project root
+and a BOT.md for each assistant's own directory.
+Have Dev inspect the implementation and QA check test coverage independently.
+Reviewer should wait for both results. Give me a read-only prompt to try in CapTerm.
+```
+
+In CapTerm, register or reuse the assistants, save the rule files, and add all three members to a project conversation. Send the generated prompt without `@` mentions so the lead assistant can assign work using the project rules. On the **Task Board (任务板)**, check that Reviewer starts only after both earlier tasks succeed. The [three-assistant example (Chinese)](.agents/skills/capterm-bots/references/team-example.md) includes complete rule files and prompts to try.
+
 ### Project rules, assistant skills, and task directories
 
 **Set up each assistant.** Select the assistant’s own folder (助手目录) and place its [BOT.md](docs/examples/BOT.md) there. The CLI always starts in the assistant’s folder so it can load its skills. Each assignment specifies the target project or subdirectory separately.
