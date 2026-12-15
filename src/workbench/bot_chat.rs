@@ -146,6 +146,7 @@ struct WaitingAssignment {
 enum AssignmentWait {
     Connection(String),
     Checking,
+    ReviewingScope { _cancel: oneshot::Sender<()> },
     Writer { run_id: String, detail: String },
 }
 
@@ -1541,6 +1542,9 @@ impl Workbench {
             match effect {
                 Ok(dirty) => changed |= dirty,
                 Err(error) => {
+                    if matches!(action, WorkerAction::UpdateScope { .. }) {
+                        next.reject_scope_update(room, run_id, &format!("{error:#}"));
+                    }
                     if let Some(run) = next.run_mut(room, run_id) {
                         let notice = format!("任务板：{error:#}");
                         if !run.diagnostics.ends_with(&notice) {
@@ -1610,7 +1614,7 @@ impl Workbench {
             live.pending.retain(|item| {
                 room.task(&item.id).is_some_and(|row| {
                     row.status == TaskStatus::Queued
-                        || (row.status == TaskStatus::Running && row.has_queued_board_read())
+                        || (row.status == TaskStatus::Running && row.has_pending_continuation())
                 })
             });
         }
@@ -2102,7 +2106,7 @@ impl Workbench {
                     .context("会话已不存在。")?;
                 if thread
                     .task(task_id)
-                    .is_some_and(|t| t.has_queued_board_read() && t.status == TaskStatus::Queued)
+                    .is_some_and(|t| t.has_pending_continuation() && t.status == TaskStatus::Queued)
                 {
                     ids.push(task_id.to_owned());
                 }
@@ -3270,9 +3274,17 @@ process.stdin.on('end', async () => {
   if (work.work_paths.length!==1 || fs.readFileSync(require('path').join(work.project_root, work.work_paths[0]),'utf8')!=='project marker') process.exit(9);
   const id = index >= 0 ? args[index + 1] : records.find(r=>r.kind==='task_context').your_task_id;
   if (index >= 0) {
-    if (!input.includes('yes')) process.exit(3);
+    if (!work.scope_updates_allowed) process.exit(10);
+    let text = 'continued';
+    if (work.write_paths.length) {
+      if (!input.includes('yes')) process.exit(3);
+      const change = {type:'update_scope',task_id:id,read_paths:work.write_paths,write_paths:[]};
+      text = 'CAPTERM_ACTION ' + JSON.stringify(change);
+    } else if (work.read_paths[0] !== work.work_paths[0]) {
+      process.exit(11);
+    }
     console.log(JSON.stringify({type:'thread.started',thread_id:id}));
-    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'continued'}}));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
     return;
   }
   fs.writeFileSync('fixture-' + id, 'running');
@@ -3416,6 +3428,31 @@ process.stdin.on('end', async () => {
         parser.stdout(run, &output);
         parser.finish(run);
         assert_eq!(run.native_session_id(), Some(task_ids[0].as_str()));
+        let actions = parser.take_actions();
+        assert!(matches!(
+            actions.as_slice(),
+            [WorkerAction::UpdateScope { .. }]
+        ));
+        assert_eq!(
+            store.apply_worker_action(&room, &run_id, &actions[0])?,
+            WorkerActionEffect::Refresh(task_ids[0].clone())
+        );
+        store.finish_run(&room, &run_id, BotRunStatus::Succeeded, None);
+        let thread = &store.conversations[0];
+        let task = thread.task(&task_ids[0]).unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        let checked = crate::bot::launch::LaunchSpec::new(&store, thread, task)?
+            .check(None, None)
+            .await?;
+        assert!(checked.workspace.work_paths.writes().is_empty());
+        let resumed = store.begin_bound_task(&room, &task_ids[0], None, &checked)?;
+        let (run_id, output) = execute(resumed).await?;
+        let mut parser = BotOutputParser::new(BotCli::Codex);
+        let run = store.run_mut(&room, &run_id).unwrap();
+        parser.stdout(run, &output);
+        parser.finish(run);
+        assert_eq!(run.native_session_id(), Some(task_ids[0].as_str()));
+        assert!(run.output.contains("continued") && parser.take_actions().is_empty());
         store.finish_run(&room, &run_id, BotRunStatus::Succeeded, None);
         assert_eq!(
             store

@@ -8,7 +8,7 @@ const NAME: &str = "CapTerm助手";
 const ROLE: &str = r#"# CapTerm 助手
 
 我负责注册 CapTerm Bot、编写 BOTS.md 和 BOT.md、安排分工和排查交接问题。
-使用助手目录下的 .agents/skills/capterm-bots/SKILL.md，三人示例在同目录的 references/team-example.md。
+使用助手目录下的 .agents/skills/capterm-bots/SKILL.md，按当前任务查阅其中指向的 references 文档。
 注册时按技能中的 references/register-bot.md 核对目标环境，在运行 CapTerm 的电脑上登记并回读结果。
 默认仅负责配置与协调。助手目录用来读取技能，不是远端项目的副本。按平台传入的项目规则和成员报告协作。
 有 read_only_shares 授权时，可用 list_directory 和 read_file 查看相应资料。修改或核验项目文件时交给项目成员。
@@ -35,6 +35,26 @@ const FILES: &[(&str, &str)] = &[
     (
         ".agents/skills/capterm-bots/scripts/register_bot.py",
         include_str!("../../.agents/skills/capterm-bots/scripts/register_bot.py"),
+    ),
+    (
+        ".agents/skills/capterm-bots/references/project-session.md",
+        include_str!("../../.agents/skills/capterm-bots/references/project-session.md"),
+    ),
+    (
+        ".agents/skills/capterm-bots/references/shared-reads.md",
+        include_str!("../../.agents/skills/capterm-bots/references/shared-reads.md"),
+    ),
+    (
+        ".agents/skills/capterm-bots/references/bot-rules.md",
+        include_str!("../../.agents/skills/capterm-bots/references/bot-rules.md"),
+    ),
+    (
+        ".agents/skills/capterm-bots/references/task-dispatch.md",
+        include_str!("../../.agents/skills/capterm-bots/references/task-dispatch.md"),
+    ),
+    (
+        ".agents/skills/capterm-bots/references/workspace-locks.md",
+        include_str!("../../.agents/skills/capterm-bots/references/workspace-locks.md"),
     ),
     (
         ".agents/skills/capterm-bots/references/team-example.md",

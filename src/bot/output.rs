@@ -948,6 +948,16 @@ fn assistant_text<'a>(
                         completion.seen_actions.push(action.clone());
                         completion.actions.push(action);
                     }
+                    Err(error)
+                        if serde_json::from_str::<Value>(&line[ACTION_PREFIX.len()..])
+                            .is_ok_and(|v| v["type"] == "update_scope") =>
+                    {
+                        set_failure(
+                            output,
+                            completion,
+                            &format!("读写范围请求格式无效，{error:#}"),
+                        );
+                    }
                     Err(error) => diagnostic(output, &format!("忽略了无效的任务板操作：{error}")),
                     _ => {}
                 }

@@ -26,9 +26,23 @@ async fn fresh_workbench_installs_skill_without_using_a_project_copy() -> Result
     assert_eq!(rules.as_deref(), Some(ROLE));
     let skill = path.join(".agents/skills/capterm-bots");
     assert!(skill.join("SKILL.md").is_file());
-    assert!(skill.join("references/register-bot.md").is_file());
     assert!(skill.join("scripts/register_bot.py").is_file());
-    assert!(skill.join("references/team-example.md").is_file());
+    // Check every guide against a fresh installation, including new guides
+    // that might otherwise be linked in the skill but omitted from the bundle.
+    let references =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".agents/skills/capterm-bots/references");
+    for entry in fs::read_dir(references)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "md") {
+            let installed = skill.join("references").join(entry.file_name());
+            assert_eq!(
+                fs::read(&installed)?,
+                fs::read(entry.path())?,
+                "{}",
+                installed.display()
+            );
+        }
+    }
     let project = store.create_project(
         "Project",
         LOCAL_PROFILE,

@@ -182,7 +182,7 @@ fn main() {
 }
 "##;
 
-fn compile_fixture(directory: &Path) -> Result<PathBuf> {
+pub(super) fn compile_fixture(directory: &Path) -> Result<PathBuf> {
     let source = directory.join("fixture.rs");
     fs::write(&source, FIXTURE)?;
     let executable = directory.join(format!("fixture{}", std::env::consts::EXE_SUFFIX));

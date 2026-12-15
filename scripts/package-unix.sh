@@ -26,6 +26,28 @@ copy_licenses() {
     install -m 644 assets/fonts/*-OFL.txt assets/licenses/*.txt "$1/"
 }
 
+# On macOS runners diskimages-helper can briefly hold the new image open.
+# Retry only contention, never a corrupt image or a failed checksum.
+retry_hdiutil() {
+    local delay output status
+    for delay in 2 5 10; do
+        if output=$(hdiutil "$@" 2>&1); then
+            printf '%s\n' "$output"
+            return 0
+        else
+            status=$?
+        fi
+        printf '%s\n' "$output" >&2
+        case "$output" in
+            *"Resource busy"*|*"Resource temporarily unavailable"*)
+                echo "Retrying hdiutil $1 in ${delay}s" >&2
+                sleep "$delay" ;;
+            *) return "$status" ;;
+        esac
+    done
+    hdiutil "$@"
+}
+
 case "$platform" in
     macos)
         [[ "$(lipo -archs "$binary")" == "$arch" ]]
@@ -67,9 +89,9 @@ EOF
         # Leave room for filesystem metadata beyond hdiutil's source-folder estimate.
         image_kib=$(du -sk "$work/image" | cut -f1)
         image_mib=$(( (image_kib + 1023) / 1024 + 64 ))
-        hdiutil create -size "${image_mib}m" -volname CapTerm \
+        retry_hdiutil create -size "${image_mib}m" -volname CapTerm \
             -srcfolder "$work/image" -format UDZO -ov "$dmg"
-        hdiutil verify "$dmg"
+        retry_hdiutil verify "$dmg"
         mkdir "$mount"
         hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
         mounted=true

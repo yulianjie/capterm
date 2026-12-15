@@ -3236,6 +3236,27 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
 }
 
 #[test]
+fn invalid_scope_request_cannot_finish_as_a_successful_reply() {
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    let mut output = AgentOutput::default();
+    let action = format!(
+        "CAPTERM_ACTION {}",
+        serde_json::json!({
+            "type":"update_scope", "task_id":Uuid::new_v4().to_string(), "write_paths":["reports"]
+        })
+    );
+    let event =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":action}});
+    parser.stdout_to(
+        &mut output,
+        format!("{event}\n{{\"type\":\"turn.completed\"}}\n").as_bytes(),
+    );
+    parser.finish_to(&mut output);
+    assert!(parser.take_actions().is_empty());
+    assert!(parser.failure().is_some_and(|msg| msg.contains("读写范围")));
+}
+
+#[test]
 fn actions_are_only_extracted_from_native_assistant_reply_blocks() -> Result<()> {
     let id = Uuid::new_v4().to_string();
     let action = format!(
@@ -3404,7 +3425,7 @@ fn peer_assignment_runs_now_but_delegate_and_inspect_wait_for_success() -> Resul
             .task(&child)
             .unwrap()
             .work_paths
-            .paths(),
+            .writes(),
         ["out/alpha"]
     );
     let second = store.begin_task(&room, &child, None)?;

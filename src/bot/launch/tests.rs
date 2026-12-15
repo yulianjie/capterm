@@ -1,4 +1,6 @@
 use super::*;
+
+mod scope;
 use crate::bot::{
     BotRunStatus,
     board::{ReportedStatus, TaskCaller, WorkerAction, WorkerActionEffect},
@@ -273,7 +275,7 @@ fn work_paths_require_a_complete_explicit_declaration() -> Result<()> {
     assert!(WorkPaths::direct("edit .rsi/op1, see .rsi/op2").is_empty());
     assert!(WorkPaths::direct("work_paths=[\"only\"]\nmore text").is_empty());
     assert_eq!(
-        WorkPaths::direct("@bot edit\nwork_paths=[\"op/a/\",\"op/a\"]").paths(),
+        WorkPaths::direct("@bot edit\nwork_paths=[\"op/a/\",\"op/a\"]").writes(),
         ["op/a"]
     );
     for invalid in [
@@ -492,7 +494,7 @@ async fn guest_workspace_paths_and_cross_environment_digests() -> Result<()> {
     alias
         .resolve_access(&indirect, &FileDigests::new(), None)
         .await;
-    assert!(alias.lock_project && alias.work_paths.is_empty());
+    assert!(alias.lock_project && alias.work_paths == indirect);
     let paths = serde_json::from_value(json!([file, format!("{dir}/out/new")]))?;
     guest
         .resolve_access(&paths, &FileDigests::new(), None)

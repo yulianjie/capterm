@@ -42,6 +42,33 @@ impl ResolvedWorkspace {
         }
     }
 
+    pub(crate) fn allows_scope_updates(&self) -> bool {
+        self.plan.project_id != DEFAULT_PROJECT_ID
+            && self.plan.within_project
+            && !self.plan.coordination_only
+            && self.project_root.is_some()
+    }
+
+    pub(crate) fn validate_scope(&self, paths: &WorkPaths) -> Result<()> {
+        ensure!(
+            self.allows_scope_updates(),
+            "只有文件夹项目的文件任务可以调整范围"
+        );
+        ensure!(!paths.is_empty(), "请列出下一阶段需要的文件或目录");
+        ensure!(
+            !self.read_only || paths.writes().is_empty(),
+            "只读沙箱不能申请写入"
+        );
+        let task = self.key(&self.task_dir);
+        ensure!(
+            paths
+                .all()
+                .all(|p| covers(&task, &self.key(&self.file_name(p)))),
+            "申请路径超出了任务目录"
+        );
+        Ok(())
+    }
+
     pub(super) async fn resolve_access(
         &mut self,
         paths: &WorkPaths,
@@ -60,10 +87,9 @@ impl ResolvedWorkspace {
         }
         // A declaration cannot redirect a subdirectory assistant. Evidence
         // elsewhere in the project is an additional shared read reservation.
-        let files = paths.paths().iter().chain(inputs.keys());
+        let files = paths.all().chain(inputs.keys());
         if paths
-            .paths()
-            .iter()
+            .all()
             .any(|path| !covers(&task, &self.key(&self.file_name(path))))
             || files.clone().map(String::len).sum::<usize>() > 16384
         {
@@ -85,6 +111,8 @@ impl ResolvedWorkspace {
         // A link, alias or failed check must never split two locks on the
         // same files. Keep the original launch and reserve the entire project.
         if !direct {
+            // A wider scheduler reservation never broadens the worker's declared access.
+            self.work_paths = paths.clone();
             self.lock_project = true;
             return;
         }
@@ -104,7 +132,13 @@ impl ResolvedWorkspace {
         } else {
             paths.extend(
                 self.work_paths
-                    .paths()
+                    .reads()
+                    .iter()
+                    .map(|p| (self.key(&self.file_name(p)), true)),
+            );
+            paths.extend(
+                self.work_paths
+                    .writes()
                     .iter()
                     .map(|p| (self.key(&self.file_name(p)), self.read_only)),
             );

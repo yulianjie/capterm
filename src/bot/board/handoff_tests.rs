@@ -172,7 +172,7 @@ fn accepting_a_conflict_rebinds_the_original_task_and_preserves_its_edges() -> R
     let conversation = &mut store.conversations[0];
     let target = conversation.task(&original).unwrap();
     assert_eq!(target.bot_id, gamma);
-    assert_eq!(target.work_paths.paths(), ["review/Gamma"]);
+    assert_eq!(target.work_paths.writes(), ["review/Gamma"]);
     assert_eq!(target.ownership_version, 1);
     assert_eq!(target.depends_on, std::slice::from_ref(&prerequisite));
     assert_eq!(target.handoff_identity.as_ref().unwrap().id, proposal);

@@ -18,43 +18,117 @@ pub(crate) enum WorkspaceMode {
     ProjectSubdirectory,
 }
 
-/// An empty list always reserves the entire task directory. Never drop just
-/// the invalid parts of a declaration: that could omit a shared output.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Option<Vec<String>>")]
-pub(crate) struct WorkPaths(Vec<String>);
+/// Old arrays reserve every path for writing (or reading in a read-only
+/// sandbox). A split declaration is complete; never accept a partial list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PathDeclaration {
+    Legacy(Vec<String>),
+    Split {
+        read_paths: Vec<String>,
+        write_paths: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<PathDeclaration>")]
+pub(crate) struct WorkPaths(PathDeclaration);
+
+impl Default for WorkPaths {
+    fn default() -> Self {
+        Self(PathDeclaration::Legacy(Vec::new()))
+    }
+}
+
+impl From<Option<PathDeclaration>> for WorkPaths {
+    fn from(value: Option<PathDeclaration>) -> Self {
+        match value {
+            Some(PathDeclaration::Legacy(paths)) => Self::from(Some(paths)),
+            Some(PathDeclaration::Split {
+                read_paths,
+                write_paths,
+            }) => Self::split(read_paths, write_paths).unwrap_or_default(),
+            None => Self::default(),
+        }
+    }
+}
 
 impl From<Option<Vec<String>>> for WorkPaths {
     fn from(paths: Option<Vec<String>>) -> Self {
-        let mut paths = paths.unwrap_or_default();
-        if paths.len() > 16 || paths.iter().map(String::len).sum::<usize>() > 4096 {
-            return Self::default();
-        }
-        for path in &mut paths {
-            if path.ends_with('/') {
-                path.pop();
-            }
-            if path.starts_with('~')
-                || path.contains('\\')
-                || path.len() > 1024
-                || relative_subdirectory(path).is_err()
-            {
-                return Self::default();
-            }
-        }
-        paths.sort_unstable();
-        paths.dedup();
-        Self(paths)
+        Self::split(Vec::new(), paths.unwrap_or_default()).unwrap_or_default()
     }
 }
 
 impl WorkPaths {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub(crate) fn split(mut read_paths: Vec<String>, mut write_paths: Vec<String>) -> Result<Self> {
+        let all = read_paths.iter().chain(&write_paths);
+        ensure!(
+            read_paths.len() + write_paths.len() <= 16
+                && all.map(String::len).sum::<usize>() <= 4096,
+            "读写范围合计最多 16 项、4 KiB"
+        );
+        for paths in [&mut read_paths, &mut write_paths] {
+            for path in paths.iter_mut() {
+                if path.ends_with('/') {
+                    path.pop();
+                }
+                ensure!(
+                    !path.starts_with('~') && !path.contains('\\') && path.len() <= 1024,
+                    "范围需使用项目内相对路径"
+                );
+                relative_subdirectory(path)?;
+            }
+            paths.sort_unstable();
+            paths.dedup();
+        }
+        read_paths.retain(|p| write_paths.binary_search(p).is_err());
+        Ok(Self(if read_paths.is_empty() {
+            PathDeclaration::Legacy(write_paths)
+        } else {
+            PathDeclaration::Split {
+                read_paths,
+                write_paths,
+            }
+        }))
     }
 
-    pub(crate) fn paths(&self) -> &[String] {
-        &self.0
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reads().is_empty() && self.writes().is_empty()
+    }
+
+    pub(crate) fn writes(&self) -> &[String] {
+        match &self.0 {
+            PathDeclaration::Legacy(paths)
+            | PathDeclaration::Split {
+                write_paths: paths, ..
+            } => paths,
+        }
+    }
+
+    pub(crate) fn reads(&self) -> &[String] {
+        match &self.0 {
+            PathDeclaration::Legacy(_) => &[],
+            PathDeclaration::Split { read_paths, .. } => read_paths,
+        }
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = &String> + Clone {
+        self.reads().iter().chain(self.writes())
+    }
+
+    pub(crate) fn label(&self, sandbox: bool) -> String {
+        self.reads()
+            .iter()
+            .map(|p| format!("读 · {p}"))
+            .chain(self.writes().iter().map(|p| {
+                if sandbox {
+                    format!("读 · {p}")
+                } else {
+                    format!("写 · {p}")
+                }
+            }))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     // Direct mentions bypass the planner. Only an explicit last-line

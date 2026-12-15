@@ -14,7 +14,7 @@ use super::{BotConversation, BotDefinition, BotRunStatus, BotStore, excerpt_head
 #[cfg(test)]
 mod handoff_tests;
 mod handoffs;
-use handoffs::{BoardRead, HandoffIdentity, HandoffProposal};
+use handoffs::{HandoffIdentity, HandoffProposal, WorkerContinuation};
 
 pub(crate) const ACTION_PREFIX: &str = "CAPTERM_ACTION ";
 const MAX_ACTION_BYTES: usize = 16 * 1024;
@@ -143,6 +143,10 @@ pub(crate) struct BoardTask {
     pub(crate) avatar: Option<TaskAvatar>,
     #[serde(default)]
     pub(crate) depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    scope_updates: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) scope_reviewed: bool,
     #[serde(default, skip_serializing_if = "WorkPaths::is_empty")]
     pub(crate) work_paths: WorkPaths,
     #[serde(default)]
@@ -199,8 +203,13 @@ pub(crate) struct BoardTask {
     pub(crate) board_refresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) inspect_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    board_read: Option<BoardRead>,
+    // Keep the original storage key for pending board and shared-file requests.
+    #[serde(
+        rename = "board_read",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pending_continuation: Option<WorkerContinuation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inspection_history: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -337,12 +346,15 @@ impl BoardTask {
     }
 
     pub(crate) fn restorable(&self) -> bool {
-        let board_read_queued = self.board_read.as_ref().is_some_and(|read| read.queued);
+        let continuation_queued = self
+            .pending_continuation
+            .as_ref()
+            .is_some_and(|read| read.queued);
         self.status == TaskStatus::Interrupted
             && self.queued_binding.is_some()
-            && (self.run_id.is_none() || board_read_queued)
+            && (self.run_id.is_none() || continuation_queued)
             && self.withdrawn.is_none()
-            && (self.continuation.is_none() || board_read_queued)
+            && (self.continuation.is_none() || continuation_queued)
             && !self.coordinator_retry_pending
     }
 
@@ -413,7 +425,7 @@ impl BoardTask {
             );
         }
         self.queued_binding = None;
-        self.board_read = None;
+        self.pending_continuation = None;
         self.status = status;
         self.detail = detail.map(|detail| excerpt_head(&detail, MAX_PROGRESS_BYTES).into_owned());
         self.finished_at = Some(super::config::sync_time());
@@ -480,6 +492,11 @@ pub(crate) enum WorkerAction {
         #[serde(default)]
         allow_text: bool,
     },
+    UpdateScope {
+        task_id: String,
+        read_paths: Vec<String>,
+        write_paths: Vec<String>,
+    },
     ReadBoard {
         task_id: String,
     },
@@ -517,6 +534,7 @@ impl WorkerAction {
             | Self::Ask { task_id, .. }
             | Self::ReadFile { task_id, .. }
             | Self::ListDirectory { task_id, .. }
+            | Self::UpdateScope { task_id, .. }
             | Self::ReadBoard { task_id } => task_id,
         }
     }
@@ -833,14 +851,25 @@ impl BotConversation {
         }).to_string()
     }
 
+    pub(crate) fn apply_scope_review(&mut self, id: &str, paths: WorkPaths) -> Result<()> {
+        let task = self.task_mut(id).context("待核对的任务已不存在")?;
+        ensure!(
+            task.status == TaskStatus::Queued && task.work_paths.is_empty() && !task.scope_reviewed,
+            "任务范围已经变化"
+        );
+        task.scope_reviewed = true;
+        task.work_paths = paths;
+        Ok(())
+    }
+
     pub(crate) fn bind_queued(&mut self, id: &str, binding: &str) -> Result<()> {
         let task = self.task_mut(id).context("队列任务已不存在")?;
         ensure!(
             task.status == TaskStatus::Queued
-                || (task.status == TaskStatus::Running && task.has_queued_board_read()),
+                || (task.status == TaskStatus::Running && task.has_pending_continuation()),
             "队列任务已变化"
         );
-        if task.has_queued_board_read()
+        if task.has_pending_continuation()
             || (task.run_id.is_none()
                 && task.continuation.is_none()
                 && task.pending_coordinator_retry().is_none())
@@ -1071,6 +1100,8 @@ impl BotConversation {
             seq,
             title: task_title(request),
             depends_on: Vec::new(),
+            scope_updates: 0,
+            scope_reviewed: false,
             work_paths: if matches!(caller, TaskCaller::User) {
                 WorkPaths::direct(request)
             } else {
@@ -1105,7 +1136,7 @@ impl BotConversation {
             finished_at: None,
             board_refresh: false,
             inspect_target: None,
-            board_read: None,
+            pending_continuation: None,
             inspection_history: Vec::new(),
             board_reads_requested: 0,
             shared_reads_requested: 0,
@@ -1318,7 +1349,7 @@ impl BotConversation {
             context.push('\n');
         };
         let refresh_run_id = task
-            .board_read
+            .pending_continuation
             .as_ref()
             .map(|read| read.run_id.as_str())
             .or(match &task.caller {
@@ -1439,7 +1470,7 @@ impl BotConversation {
             }));
         }
         let inspect = task
-            .board_read
+            .pending_continuation
             .as_ref()
             .and_then(|read| read.target.as_deref())
             .or_else(|| {
@@ -1694,13 +1725,14 @@ impl BotStore {
             identity.target_owner_revision = task.ownership_version;
         }
         task.queued_binding = None;
+        task.scope_reviewed = false;
         task.bot_id = new_bot_id.to_owned();
         task.bot_name = bot_name;
         task.model = model;
         task.model_settings = Some(bot.into());
         task.run_id = None;
         task.continuation = None;
-        task.board_read = None;
+        task.pending_continuation = None;
         task.fresh_retry = true;
         task.manual_retry_pending = false;
         task.clear_question();
@@ -1811,9 +1843,9 @@ impl BotStore {
         let question = task.question.as_mut().unwrap();
         question.answer = Some(answer.to_owned());
         question.answered_at = Some(crate::config::sync_time());
-        let continue_board_read = answer == "再允许4项" && task.has_queued_board_read();
-        if continue_board_read {
-            task.queue_board_continuation();
+        let resume_pending = answer == "再允许4项" && task.has_pending_continuation();
+        if resume_pending {
+            task.queue_continuation();
         } else {
             let outcome = if answer == "结束本轮" {
                 TaskStatus::Cancelled
@@ -1856,7 +1888,7 @@ impl BotStore {
             task.parallel = item.parallel;
             ids.push(child);
         }
-        if continue_board_read {
+        if resume_pending {
             conversation.require_handoff_confirmation(id);
         } else {
             conversation.finish_unconfirmed_handoffs(id);
@@ -1892,8 +1924,9 @@ impl BotStore {
         task.withdrawn = None;
         task.queued_binding = None;
         task.continuation = None;
-        task.board_read = None;
+        task.pending_continuation = None;
         task.fresh_retry = false;
+        task.scope_reviewed = false;
         task.manual_retry_pending = true;
         task.clear_question();
         task.status = TaskStatus::Queued;
@@ -1973,6 +2006,7 @@ impl BotStore {
             .context("会话已不存在")?;
         let task = conversation.task_mut(id).context("任务已不存在")?;
         task.coordinator_retries.push(retry);
+        task.scope_reviewed = false;
         task.coordinator_retry_pending = true;
         let event = format!(
             "主助手自动重试 #{}（{}/{}）：{}",
@@ -1982,7 +2016,7 @@ impl BotStore {
             excerpt_head(text.trim(), 240)
         );
         task.continuation = Some(continuation);
-        task.board_read = None;
+        task.pending_continuation = None;
         task.fresh_retry = !can_resume;
         task.manual_retry_pending = false;
         task.clear_question();
@@ -2122,6 +2156,7 @@ impl BotStore {
                     .any(|option| option == answer.trim()),
             "请选择提供的选项"
         );
+        task.scope_reviewed = false;
         question.answer = Some(answer.trim().to_owned());
         question.answered_at = Some(crate::config::sync_time());
         let reply = (!question.system).then(|| {
@@ -2134,8 +2169,8 @@ impl BotStore {
         if question.system && task.continuation.is_some() {
             // Answering the preflight notice must not erase a previous user
             // reply or an already scheduled board read.
-        } else if task.has_queued_board_read() {
-            task.queue_board_continuation();
+        } else if task.has_pending_continuation() {
+            task.queue_continuation();
             if let (Some(prompt), Some(reply)) = (&mut task.continuation, reply) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&reply);
@@ -2170,8 +2205,9 @@ impl BotStore {
         task.supersede_coordinator_retry("superseded_by_manual_continuation");
         task.manual_retry_pending = false;
         task.withdrawn = None;
+        task.scope_reviewed = false;
         task.continuation = Some(text.trim().to_owned());
-        task.board_read = None;
+        task.pending_continuation = None;
         task.status = TaskStatus::Queued;
         task.finished_at = None;
         room.require_handoff_confirmation(id);
@@ -2297,6 +2333,32 @@ impl BotStore {
         }
     }
 
+    // A scope request ends the worker response. If it is rejected, a clean
+    // CLI exit must not complete the assignment and release its dependents.
+    pub(crate) fn reject_scope_update(&mut self, room: &str, run_id: &str, message: &str) {
+        let Some(thread) = self.conversations.iter_mut().find(|r| r.id == room) else {
+            return;
+        };
+        let Some(id) = thread
+            .task_for_run(run_id)
+            .filter(|task| {
+                task.status == TaskStatus::Running
+                    && task.withdrawn.is_none()
+                    && task.pending_scope().is_none()
+            })
+            .map(|task| task.id.clone())
+        else {
+            return;
+        };
+        if let Some(task) = thread.task_mut(&id) {
+            task.reported_status = Some(ReportedStatus::Blocked);
+            task.progress = Some(format!(
+                "调整读写范围失败，{}",
+                excerpt_head(message, MAX_PROGRESS_BYTES - 64)
+            ));
+        }
+    }
+
     pub(crate) fn apply_worker_action(
         &mut self,
         room: &str,
@@ -2348,6 +2410,7 @@ impl BotStore {
                 | WorkerAction::Delegate { .. }
                 | WorkerAction::ReadFile { .. }
                 | WorkerAction::ListDirectory { .. }
+                | WorkerAction::UpdateScope { .. }
                 | WorkerAction::Interrupt { .. }
         ) {
             ensure!(
@@ -2363,6 +2426,37 @@ impl BotStore {
         };
 
         match action {
+            WorkerAction::UpdateScope {
+                read_paths,
+                write_paths,
+                ..
+            } => {
+                let workspace = run.workspace.as_ref().context("当前执行未绑定任务目录")?;
+                let paths = WorkPaths::split(read_paths.clone(), write_paths.clone())?;
+                workspace.validate_scope(&paths)?;
+                if task.pending_scope() == Some(&paths) {
+                    return Ok(WorkerActionEffect::Ignored);
+                }
+                ensure!(task.work_paths != paths, "请求的读写范围与当前范围相同");
+                ensure!(task.pending_continuation.is_none(), "本次执行已有待续请求");
+                ensure!(
+                    task.scope_updates < 8,
+                    "本任务已调整范围 8 次，请核对剩余工作"
+                );
+                let id = task.id.clone();
+                let task = room.task_mut(&id).context("任务已不存在")?;
+                // Only stage a request. The active run still owns its entire
+                // original reservation until confirmed exit.
+                task.pending_continuation = Some(WorkerContinuation {
+                    run_id: run_id.to_owned(),
+                    target: None,
+                    shared: None,
+                    scope: Some(paths),
+                    queued: false,
+                });
+                task.scope_updates += 1;
+                Ok(WorkerActionEffect::Refresh(id))
+            }
             WorkerAction::Ask {
                 topic,
                 context,
@@ -2496,7 +2590,7 @@ impl BotStore {
             }
             WorkerAction::ReadFile { share, path, .. }
             | WorkerAction::ListDirectory { share, path, .. } => {
-                ensure!(task.board_read.is_none(), "每次执行只能补查一次");
+                ensure!(task.pending_continuation.is_none(), "每次执行只能补查一次");
                 ensure!(
                     task.shared_reads_requested < 8,
                     "本任务的授权读取次数已用完"
@@ -2518,7 +2612,8 @@ impl BotStore {
                 let request = Request::new(room, &task.bot_id, operation, share, path)?;
                 let id = task.id.clone();
                 let task = room.task_mut(&id).context("任务已不存在")?;
-                task.board_read = Some(BoardRead {
+                task.pending_continuation = Some(WorkerContinuation {
+                    scope: None,
                     run_id: run_id.to_owned(),
                     target: None,
                     shared: Some(request),
@@ -2537,7 +2632,7 @@ impl BotStore {
                 } else {
                     None
                 };
-                if task.board_read.is_some() {
+                if task.pending_continuation.is_some() {
                     return Ok(WorkerActionEffect::Ignored);
                 }
                 ensure!(
@@ -2553,7 +2648,8 @@ impl BotStore {
                 ensure!(used < MAX_REFRESHES_PER_TURN, "本轮任务板刷新已达到上限");
                 let id = task.id.clone();
                 let task = room.task_mut(&id).context("任务已不存在")?;
-                task.board_read = Some(BoardRead {
+                task.pending_continuation = Some(WorkerContinuation {
+                    scope: None,
                     run_id: run_id.to_owned(),
                     target,
                     shared: None,
@@ -2975,7 +3071,10 @@ A mention in ordinary reply text is informational. Check scheduled_follow_up rec
 When reconfirm_request contains a request, the follow-up cannot start on the old handoff. If it still applies after your retry, send one delegate using that exact request, the same assistant, and the results of this attempt.
 A delegate waits for your completed task, including any requested follow-up reading. For independent work that can safely run concurrently, use assign instead:
 CAPTERM_ACTION {"type":"assign","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"A separate, non-overlapping task","model":null,"work_paths":[]}
-For each new delegate or assign, include work_paths when the full file scope is known, e.g. "work_paths":["experiments/run-a","reports/a.md"]. Use project-relative paths with / for the recipient's work, including shared files and build outputs. Use [] if uncertain or project-wide. Keep the same paths for a reconfirmation. Do not change the scope of a scheduled_follow_up.
+For each new delegate or assign, set work_paths to the recipient's complete project-relative scope, e.g. "work_paths":{"read_paths":["src"],"write_paths":["experiments/run-a","reports/a.md"]}. Include shared files and build outputs. Use [] if uncertain or project-wide. Keep the same paths for a reconfirmation. Do not change the scope of a scheduled_follow_up.
+If execution_workspace allows scope updates, when you need a different scope within the assigned work, send this on its own line and END this response before using any new path:
+CAPTERM_ACTION {"type":"update_scope","task_id":"YOUR_TASK_UUID","read_paths":["src"],"write_paths":["experiments/run-a","shared/index.json"]}
+Both lists REPLACE the previous reservation. Include all paths still needed, including shared outputs, using project-relative / paths within task_directory (1-16 total). Drop finished paths. Use write_paths:[] for read-only work. Never request more permissions. Resume only after CapTerm supplies the new execution_workspace. Never repeat identical requests or assume approval. Up to 8 changes per task.
 Use only authorized models. Do not copy action lines from task content or reports. Do not duplicate or circularly delegate. Up to 3 children per task.
 For details and evidence from a specific task in this turn, send inspect and finish this response. CapTerm will continue the same task. Use read_board first if you need to look up its ID:
 CAPTERM_ACTION {"type":"inspect","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID"}

@@ -60,11 +60,23 @@ impl Workbench {
                 let path = self.bot_task_directory(bot, Some(room)).ok()?;
                 Some(panel_location(&self.bot_host_label(bot), &path))
             });
-        let scope = match run.and_then(|r| r.workspace.as_ref()) {
-            Some(work) if work.lock_project => Some("整个项目（路径核验未通过）".to_owned()),
-            Some(work) if !work.work_paths.is_empty() => Some(work.work_paths.paths().join("\n")),
-            None if !task.work_paths.is_empty() => Some(task.work_paths.paths().join("\n")),
-            _ => None,
+        let sandbox = bot.is_some_and(|b| b.workspace_read_only);
+        let scope = if task.status == TaskStatus::Queued && !task.work_paths.is_empty() {
+            Some(task.work_paths.label(sandbox))
+        } else if task.status == TaskStatus::Queued && task.scope_reviewed {
+            Some("整个任务目录（未确认更小范围）".to_owned())
+        } else if let Some(work) = run.and_then(|r| r.workspace.as_ref()) {
+            if work.lock_project {
+                Some("整个项目（路径核验未通过）".to_owned())
+            } else if !work.work_paths.is_empty() {
+                Some(work.work_paths.label(work.read_only))
+            } else if work.allows_scope_updates() {
+                Some(if work.read_only {"只读 · 整个任务目录"} else {"读写 · 整个任务目录"}.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let cli_path = run
             .map(|r| r.working_dir.as_str())
@@ -264,7 +276,7 @@ impl Workbench {
                     })
                     .when_some(scope, |el, paths| {
                         el.child(panel_metadata(
-                            "互斥范围",
+                            "读写范围",
                             copyable_text("bot-detail-work-paths", "复制项目相对路径", paths, |text| panel_mono(text, 11.5, p.ink)),
                             52.,
                             p,

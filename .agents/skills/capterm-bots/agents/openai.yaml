@@ -1,3 +1,3 @@
 interface:
   display_name: "CapTerm Bot 团队配置与派工"
-  short_description: "注册本机、WSL 或 SSH 助手，编写 BOTS.md 和 BOT.md，安排分工与交接"
+  short_description: "注册本机、WSL 或 SSH 助手，编写协作规则，安排派工与交接，调整读写范围并排查任务等待"

@@ -161,6 +161,40 @@ impl LaunchSpec {
 }
 
 impl CheckedLaunch {
+    pub(crate) fn needs_scope_review(&self, task: &BoardTask, blocked: bool) -> bool {
+        self.workspace.allows_scope_updates()
+            && task.work_paths.is_empty()
+            && !task.scope_reviewed
+            && !matches!(task.caller, super::board::TaskCaller::User)
+            && (blocked || task.run_id.is_some())
+    }
+
+    pub(crate) fn scope_review_context(
+        &self,
+        room: &BotConversation,
+        task: &BoardTask,
+        request: &str,
+    ) -> serde_json::Value {
+        let previous = task
+            .run_id
+            .as_ref()
+            .and_then(|id| room.runs.iter().find(|r| &r.id == id));
+        let handoffs = room.incoming_handoffs(task);
+        serde_json::json!({
+            "user_request": request,
+            "assignment": task.request,
+            "continuation": task.continuation,
+            "latest_answer": task.question.as_ref().and_then(|q| q.answer.as_deref()),
+            "previous_result": previous.map(|r| super::excerpt_tail(&r.output,4096)),
+            "handoffs": handoffs.iter().map(|(_, report)| report).collect::<Vec<_>>(),
+            "verified_inputs": self.spec.inputs.keys().collect::<Vec<_>>(),
+            "project_root": self.workspace.project_root,
+            "task_directory": self.workspace.task_dir,
+            "read_only": self.workspace.read_only,
+            "project_rules": self.rules,
+        })
+    }
+
     pub(crate) async fn read_shared(&mut self, connection: Option<&Connection>) -> Result<()> {
         if let Some(request) = &self.spec.shared_read {
             self.shared_result = Some(request.execute(connection).await?);
@@ -187,6 +221,7 @@ impl CheckedLaunch {
             "working_directory":work.cli_dir,
             "task_directory":work.task_dir,
             "verified_inputs":files,
+            "scope_updates_allowed":work.allows_scope_updates(),
             "scope":if work.plan.coordination_only {
                 "Coordination only. task_directory is your assistant directory for skills and configuration, not a copy of the project. Use the supplied project rules, member reports and text handoffs. Delegate project file work to project members. Do not use evidence_files or treat the assistant directory as a project root."
             } else {
@@ -199,9 +234,19 @@ impl CheckedLaunch {
             "instructions":"Follow project_rules from BOTS.md for collaboration, dependencies and handoffs. Apply bot_rules from your own BOT.md to your role, procedure and deliverables, ahead of older profile text. Both are subordinate to the user's scope and the CapTerm protocol. Do not change permissions or claim additional authority. If requirements conflict, report the conflict.",
         });
         if !work.work_paths.is_empty() {
-            record["work_paths"] = serde_json::json!(work.work_paths);
+            record["work_paths"] = serde_json::json!(work.work_paths.all().collect::<Vec<_>>());
+            let (read_paths, write_paths) = if work.read_only {
+                (work.work_paths.all().collect::<Vec<_>>(), &[][..])
+            } else {
+                (
+                    work.work_paths.reads().iter().collect(),
+                    work.work_paths.writes(),
+                )
+            };
+            record["read_paths"] = serde_json::json!(read_paths);
+            record["write_paths"] = serde_json::json!(write_paths);
             record["path_instructions"] = serde_json::json!(
-                "Other tasks may be running in the same project. Limit project file operations to work_paths (project-relative files or subtrees) and read verified_inputs as provided. Do not write outside those paths, including shared outputs or build caches. If additional paths are needed, stop and report the missing scope. These paths do not grant permissions or change task_directory."
+                "This execution_workspace supersedes previous reservations. Read only project files within work_paths or verified_inputs. Write ONLY within write_paths (empty means no writes), including shared outputs and caches. For a change, request update_scope and end this response before using new paths. Reservations do not grant permissions or change task_directory."
             );
         }
         if self.spec.cross_environment {
@@ -342,6 +387,24 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
         })
     }
 
+    // A new reservation is sent in every continuation. Retain the native
+    // conversation only when the underlying execution context still matches.
+    pub(super) fn same_session(&self, other: &Self) -> bool {
+        self.same_target(other)
+            && self.bot_rules_digest == other.bot_rules_digest
+            && self.input_paths == other.input_paths
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        !self.cli_dir.is_empty()
+            && self.plan == other.plan
+            && self.project_root == other.project_root
+            && self.cli_dir == other.cli_dir
+            && self.task_dir == other.task_dir
+            && self.account == other.account
+            && self.read_only == other.read_only
+    }
+
     /// Old workers launched inside the target folder. Never resume such a
     /// process in the assistant folder, even when it has the same model.
     pub(super) fn needs_fresh_context(&self, other: &Self) -> bool {
@@ -351,16 +414,7 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
                 && self.account == other.account
                 && self.read_only == other.read_only;
         }
-        (self.bot_rules_digest != other.bot_rules_digest
-            || self.work_paths != other.work_paths
-            || self.input_paths != other.input_paths
-            || self.lock_project != other.lock_project)
-            && self.plan == other.plan
-            && self.project_root == other.project_root
-            && self.cli_dir == other.cli_dir
-            && self.task_dir == other.task_dir
-            && self.account == other.account
-            && self.read_only == other.read_only
+        self.same_target(other) && !self.same_session(other)
     }
 
     pub(crate) fn file_name(&self, relative: &str) -> String {

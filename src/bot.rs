@@ -2063,7 +2063,7 @@ impl BotStore {
         );
 
         let task = task_id.and_then(|id| conversation.task(id));
-        let board_read = task.is_some_and(board::BoardTask::has_queued_board_read);
+        let pending_continuation = task.is_some_and(board::BoardTask::has_pending_continuation);
         let manual_retry = task.is_some_and(|task| task.manual_retry_pending);
         let coordinator_retry = task.and_then(|task| task.pending_coordinator_retry());
         let preserve_task_runs = task.is_some_and(|task| !task.coordinator_retries.is_empty());
@@ -2093,7 +2093,13 @@ impl BotStore {
                 !fresh_retry
                     && (task_id.is_none() || continuation_run.is_some())
                     && run.execution_scope == execution_scope
-                    && run.workspace.as_ref() == workspace
+                    && (run.workspace.as_ref() == workspace
+                        || (continuation_run.is_some()
+                            && run
+                                .workspace
+                                .as_ref()
+                                .zip(workspace)
+                                .is_some_and(|(old, new)| old.same_session(new))))
                     && run.model.as_deref() == model
                     && continuation_run.is_none_or(|id| run.id == id)
                     && (!manual_retry
@@ -2110,7 +2116,7 @@ impl BotStore {
             continuation_run.is_none()
                 || resume.is_some()
                 || manual_retry
-                || board_read
+                || pending_continuation
                 || fresh_context.is_some()
                 || coordinator_retry.is_some(),
             "无法恢复该任务的原生会话，请检查 CLI、工作目录和模型是否改变"
@@ -2228,7 +2234,7 @@ impl BotStore {
                 .map_or(0, |turn| turn.request_version());
             let task = conversation.task_mut(task_id).context("任务已不存在")?;
             task.request_version = version;
-            task.clear_board_read();
+            task.clear_pending_continuation();
             task.queued_binding = None;
             task.run_id = Some(run_id.clone());
             task.status = board::TaskStatus::Running;

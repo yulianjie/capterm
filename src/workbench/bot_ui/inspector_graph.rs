@@ -117,7 +117,10 @@ fn graph_task_activity(
 ) -> (String, Option<String>) {
     let summary = match task.status {
         TaskStatus::Running if task.withdrawn.is_some() => "正在停止，等待回执".to_owned(),
-        TaskStatus::Running | TaskStatus::Queued if task.has_queued_board_read() => {
+        TaskStatus::Running | TaskStatus::Queued if task.pending_scope().is_some() => {
+            "调整读写范围".to_owned()
+        }
+        TaskStatus::Running | TaskStatus::Queued if task.has_pending_continuation() => {
             "等待补查".to_owned()
         }
         TaskStatus::Running => {

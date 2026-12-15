@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub(in crate::workbench) struct PreparedWorker {
     checked: CheckedLaunch,
+    reviewed: Option<crate::bot::workspace::WorkPaths>,
     connection: Option<Arc<Connection>>,
     read_connection: Option<Arc<Connection>>,
 }
@@ -103,6 +104,7 @@ impl Workbench {
                 checked.read_shared(read_connection.as_deref()).await?;
                 Ok(Box::new(PreparedWorker {
                     checked,
+                    reviewed: None,
                     connection,
                     read_connection,
                 }))
@@ -184,7 +186,7 @@ impl Workbench {
         prepared: PreparedWorker,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let checked = prepared.checked;
+        let checked = &prepared.checked;
         let current = self.shared_read_connection(&checked.spec)?;
         ensure!(
             match (&prepared.read_connection, &current) {
@@ -216,10 +218,10 @@ impl Workbench {
             self.assignment_binding(&key.room, bot)? == task.binding,
             "等待期间助手或项目配置已更改"
         );
-        if let Some(connection) = prepared.connection {
+        if let Some(connection) = &prepared.connection {
             ensure!(
                 self.workspace_connection(&bot.profile_id)?
-                    .is_some_and(|c| Arc::ptr_eq(&connection, &c)),
+                    .is_some_and(|c| Arc::ptr_eq(connection, &c)),
                 "核验后 SSH 连接发生变化"
             );
         }
@@ -250,6 +252,100 @@ impl Workbench {
             live.recall_connections();
             return Ok(());
         }
+        let blocker = self
+            .bot_store
+            .workspace_blocker(&checked.workspace, |id| self.bot_runs.contains_key(id));
+        // Scope inference cannot launch or authorize a worker. Re-enter the
+        // ordinary preparation path after it returns, even on fallback.
+        if let Some(paths) = prepared.reviewed {
+            ensure!(
+                LaunchSpec::new(&self.bot_store, room, row)? == checked.spec,
+                "核对范围期间任务或交接材料已改变"
+            );
+            let paths = if checked.workspace.validate_scope(&paths).is_ok() {
+                paths
+            } else {
+                Default::default()
+            };
+            self.change_bot_store(
+                |store| {
+                    store
+                        .conversations
+                        .iter_mut()
+                        .find(|r| r.id == key.room)
+                        .context("会话已不存在")?
+                        .apply_scope_review(&task.id, paths)
+                },
+                cx,
+            )?;
+            self.main_turns
+                .get_mut(key)
+                .unwrap()
+                .pending
+                .push_front(task.clone());
+            return Ok(());
+        }
+        if checked.needs_scope_review(row, blocker.is_some()) {
+            let project = self
+                .bot_store
+                .project(&room.project_id)
+                .context("项目已不存在")?;
+            let connection = self.workspace_connection(&project.profile_id)?;
+            let choice = room.coordinator.clone();
+            let root = project.working_dir.clone();
+            let model = coordinator_turn_model(
+                &turn.prompt,
+                turn.model.as_deref(),
+                room.direct_bot_id.is_some(),
+                &self.bot_store.bots,
+            )
+            .map(str::to_owned);
+            let context = checked.scope_review_context(room, row, &turn.effective_request());
+            let ticket = self.new_id();
+            let (cancel, cancelled) = oneshot::channel();
+            self.main_turns.get_mut(key).unwrap().connecting.insert(
+                ticket,
+                WaitingAssignment {
+                    task: task.clone(),
+                    wait: AssignmentWait::ReviewingScope { _cancel: cancel },
+                },
+            );
+            let events = self.events.clone();
+            let key = key.clone();
+            self.set_chat_progress(&key, "主助手正在核对任务的读写范围…".into(), cx);
+            self.runtime.spawn(async move {
+                let mut worker = prepared;
+                let (stop, stopped) = oneshot::channel();
+                let review = crate::bot::local_agent::review_scope(
+                    choice,
+                    connection.as_deref(),
+                    &root,
+                    model.as_deref(),
+                    context,
+                    stopped,
+                );
+                tokio::pin!(review);
+                worker.reviewed = Some(tokio::select! {
+                    result = &mut review => result.unwrap_or_default(),
+                    _ = tokio::time::timeout(Duration::from_secs(60), cancelled) => {
+                        // Let the CLI adapter stop its child and clean up the
+                        // temporary workspace before retiring this ticket.
+                        let _ = stop.send(());
+                        let _ = review.await;
+                        Default::default()
+                    }
+                });
+                let _ = events
+                    .send(Event::MainChat(ChatEvent::WorkspaceChecked {
+                        key,
+                        ticket,
+                        result: Ok(Box::new(worker)),
+                    }))
+                    .await;
+            });
+            return Ok(());
+        }
+
         // Recalled wait tickets and delayed checks can outlive a writer.
         // Consult the durable task state as well as the local active map.
         for other in &self.bot_store.conversations {
@@ -277,10 +373,7 @@ impl Workbench {
                 }
             }
         }
-        if let Some((room, run, path)) = self
-            .bot_store
-            .workspace_blocker(&checked.workspace, |id| self.bot_runs.contains_key(id))
-        {
+        if let Some((room, run, path)) = blocker {
             let owner = run.id.clone();
             let seq = run
                 .task_id
@@ -313,7 +406,7 @@ impl Workbench {
             return Ok(());
         }
         let detail = format!("@{} 正在执行任务…", bot.name);
-        let id = self.start_addressed_task(&key.room, &task.id, &task.binding, &checked, cx)?;
+        let id = self.start_addressed_task(&key.room, &task.id, &task.binding, checked, cx)?;
         self.main_turns.get_mut(key).unwrap().active.insert(id);
         self.set_chat_progress(key, detail, cx);
         Ok(())
@@ -335,6 +428,9 @@ impl Workbench {
         turn.connecting
             .values()
             .find_map(|entry| match &entry.wait {
+                AssignmentWait::ReviewingScope { .. } if entry.task.id == task.id => {
+                    Some("主助手正在核对读写范围…".into())
+                }
                 AssignmentWait::Writer { detail, .. } if entry.task.id == task.id => {
                     Some(detail.clone())
                 }
