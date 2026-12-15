@@ -8,9 +8,19 @@ use std::sync::Arc;
 pub(in crate::workbench) struct PreparedWorker {
     checked: CheckedLaunch,
     connection: Option<Arc<Connection>>,
+    read_connection: Option<Arc<Connection>>,
 }
 
 impl Workbench {
+    fn shared_read_connection(&self, spec: &LaunchSpec) -> Result<Option<Arc<Connection>>> {
+        let Some(request) = &spec.shared_read else {
+            return Ok(None);
+        };
+        let profile = request.verify_route(&self.bot_store, |bot| self.assistant_binding(bot))?;
+        self.workspace_connection(profile)
+            .context("请先连接只读目录所在的 SSH 主机")
+    }
+
     pub(super) fn assignment_binding(&self, room: &str, bot: &BotDefinition) -> Result<String> {
         queue_stamp(&self.bot_store, room, bot, self.assistant_binding(bot)?)
     }
@@ -64,7 +74,12 @@ impl Workbench {
         profile: &str,
         cx: &mut Context<Self>,
     ) {
-        let check = self.workspace_sources(key, task, profile);
+        let check =
+            self.workspace_sources(key, task, profile)
+                .and_then(|(spec, connection, source)| {
+                    let read_connection = self.shared_read_connection(&spec)?;
+                    Ok((spec, connection, source, read_connection))
+                });
         let ticket = self.new_id();
         let live = self.main_turns.get_mut(key).unwrap();
         live.connecting.insert(
@@ -79,15 +94,17 @@ impl Workbench {
         self.set_chat_progress(&key, "正在核验执行目录与交接证据…".into(), cx);
         self.runtime.spawn(async move {
             let result = async {
-                let (spec, connection, source) = check?;
+                let (spec, connection, source, read_connection) = check?;
                 let rules = match source {
                     Some(r) => r.read().await?,
                     None => None,
                 };
-                let checked = spec.check(connection.as_deref(), rules).await?;
+                let mut checked = spec.check(connection.as_deref(), rules).await?;
+                checked.read_shared(read_connection.as_deref()).await?;
                 Ok(Box::new(PreparedWorker {
                     checked,
                     connection,
+                    read_connection,
                 }))
             }
             .await;
@@ -128,7 +145,24 @@ impl Workbench {
         } else if let Err(error) =
             result.and_then(|prepared| self.launch_checked_worker(key, &task, *prepared, cx))
         {
-            let reason = format!("任务未启动，请核对执行环境、项目目录和交接材料后重试。{error:#}");
+            let missing = self
+                .bot_store
+                .conversations
+                .iter()
+                .find(|room| room.id == key.room)
+                .and_then(|room| {
+                    self.bot_store
+                        .missing_workspace_mapping(room, &room.task(&task.id)?.bot_id)
+                });
+            let reason = if let Some((project, bot)) = missing {
+                let target = self.bot_project_location(&bot.profile_id);
+                format!(
+                    "「{}」在「{}」执行，缺少项目「{}」的工作目录映射。请选择该环境中已有的项目根目录，保存后重试。映射不会复制文件。",
+                    bot.name, target, project.name
+                )
+            } else {
+                format!("任务未启动，请核对执行环境、项目目录和交接材料后重试。{error:#}")
+            };
             let message = crate::bot::launch::short_problem(&reason);
             let saved = self.change_bot_store(
                 |store| store.system_question(&key.room, &task.id, &message, vec!["重试".into()]),
@@ -151,6 +185,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let checked = prepared.checked;
+        let current = self.shared_read_connection(&checked.spec)?;
+        ensure!(
+            match (&prepared.read_connection, &current) {
+                (Some(start), Some(now)) => Arc::ptr_eq(start, now),
+                (None, None) => true,
+                _ => false,
+            },
+            "读取期间授权来源的 SSH 连接发生变化"
+        );
         let room = self
             .bot_store
             .conversations

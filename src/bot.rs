@@ -25,6 +25,7 @@ pub(crate) mod local_agent;
 pub(crate) mod models;
 pub(crate) mod native_coordinator;
 mod output;
+pub(crate) mod shared_files;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 pub(crate) mod wsl;
@@ -149,6 +150,10 @@ pub(crate) struct BotDefinition {
     pub(crate) default_model: String,
     pub(crate) profile_id: String,
     pub(crate) working_dir: String,
+    // Keep the old workspace_mode wire format readable by pre-coordination clients.
+    // None distinguishes older installations from an explicit return to project work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) coordination_only: Option<bool>,
     #[serde(default)]
     pub(crate) workspace_mode: workspace::WorkspaceMode,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -164,6 +169,10 @@ pub(crate) struct BotDefinition {
 }
 
 impl BotDefinition {
+    pub(crate) fn coordinates_only(&self) -> bool {
+        self.coordination_only == Some(true)
+    }
+
     fn validate(&self) -> Result<()> {
         validate_line(&self.name, "机器人名称", 256)?;
         validate_line(&self.profile_id, "执行位置", 1024)?;
@@ -527,6 +536,8 @@ pub(crate) struct BotConversation {
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_grants: Vec<shared_files::Grant>,
     #[serde(default)]
     pub(crate) direct_bot_id: Option<String>,
     #[serde(default)]
@@ -570,6 +581,8 @@ struct StoredBotConversation {
     #[serde(default)]
     members: Option<Vec<String>>,
     #[serde(default)]
+    read_grants: Vec<shared_files::Grant>,
+    #[serde(default)]
     direct_bot_id: Option<String>,
     #[serde(default)]
     pinned: bool,
@@ -603,6 +616,7 @@ impl From<StoredBotConversation> for BotConversation {
             id: stored.id,
             title: stored.title,
             members: stored.members.unwrap_or_default(),
+            read_grants: stored.read_grants,
             direct_bot_id: stored.direct_bot_id,
             pinned: stored.pinned,
             archived: stored.archived,
@@ -1658,12 +1672,13 @@ impl BotStore {
         bot.description = bot.description.trim().to_owned();
         bot.default_model = bot.default_model.trim().to_owned();
         bot.working_dir = bot.working_dir.trim().to_owned();
-        bot.project_subdirectory =
-            if bot.workspace_mode == workspace::WorkspaceMode::ProjectSubdirectory {
-                workspace::relative_subdirectory(bot.project_subdirectory.trim())?
-            } else {
-                String::new()
-            };
+        bot.project_subdirectory = if !bot.coordinates_only()
+            && bot.workspace_mode == workspace::WorkspaceMode::ProjectSubdirectory
+        {
+            workspace::relative_subdirectory(bot.project_subdirectory.trim())?
+        } else {
+            String::new()
+        };
         bot.executable = bot.executable.trim().to_owned();
         bot.validate()?;
 
@@ -1732,7 +1747,7 @@ impl BotStore {
         self.bots.remove(index);
         self.prune_quick_hosts();
         for room in &mut self.conversations {
-            room.members.retain(|member| member != bot_id);
+            room.remove_member(bot_id);
             if room.direct_bot_id.as_deref() == Some(bot_id) {
                 room.direct_bot_id = None;
             }
@@ -1853,6 +1868,7 @@ impl BotStore {
             id: id.clone(),
             title: title.to_owned(),
             members: self.new_conversation_members(selected),
+            read_grants: Vec::new(),
             direct_bot_id: None,
             pinned: false,
             archived: false,
@@ -1928,6 +1944,10 @@ impl BotStore {
         ensure!(
             launch::LaunchSpec::new(self, room, task)? == checked.spec,
             "执行目标、输入或任务版本已变化，请重新核验。"
+        );
+        ensure!(
+            checked.spec.shared_read.is_some() == checked.shared_result.is_some(),
+            "授权读取结果尚未就绪"
         );
         self.begin_task_inner(conversation_id, task_id, profile, Some(checked))
     }
@@ -2136,7 +2156,12 @@ impl BotStore {
                 }
                 context.push_str(&checked.record(&target));
                 context.push('\n');
+                if let Some(result) = &checked.shared_result {
+                    context.push_str(&result.to_string());
+                    context.push('\n');
+                }
             }
+            shared_files::append_permissions(&mut context, conversation, bot, &self.bots);
             let full_board = task
                 .requests_full_board()
                 .then(|| conversation.launch_snapshot(Some(&task.turn_id), &task.id, &run_id));
@@ -2219,7 +2244,7 @@ impl BotStore {
                 task.start_coordinator_retry(&run_id);
             }
         }
-        let activity = if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
+        let mut activity = if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
             BotActivity::take_task_history(
                 conversation
                     .runs
@@ -2230,6 +2255,14 @@ impl BotStore {
         } else {
             Vec::new()
         };
+        if let Some(checked) = checked
+            && let (Some(read), Some(result)) = (&checked.spec.shared_read, &checked.shared_result)
+        {
+            BotActivity::append(
+                &mut activity,
+                BotActivity::observed(ActivityKind::Tool, read.activity(result)),
+            );
+        }
         let cli_dir = workspace.map_or_else(|| bot.working_dir.clone(), |w| w.cli_dir.clone());
         conversation.runs.push(Arc::new(BotRun {
             id: run_id.clone(),

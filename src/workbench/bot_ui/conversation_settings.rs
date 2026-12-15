@@ -4,16 +4,24 @@ use super::*;
 pub(super) struct ConversationFields {
     directory: Entity<InputState>,
     instructions: Entity<TextareaState>,
+    pub(super) grants: Entity<TextareaState>,
 }
 
 impl ConversationFields {
     pub(super) fn new(
         directory: &str,
         instructions: &str,
+        grants: &str,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Self {
         Self {
+            grants: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 4)
+                    .placeholder("例：报告 | CapTerm助手 | 远程评审 | /srv/reports")
+                    .default_value(grants.to_owned())
+            }),
             directory: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("留空时使用临时目录")
@@ -100,6 +108,12 @@ impl ConversationFields {
                     .rounded(px(6.)),
             )
             .child(muted("应用于当前会话。留空时使用主助手的内置指令。", p).text_size(ui_text(11.)))
+            .child(optional_field_label("跨助手只读授权", p).mt(px(7.)))
+            .child(
+                Textarea::new(&self.grants).aria_label("跨助手只读授权")
+                    .w_full().bg(p.input).border_color(p.line).rounded(px(6.)),
+            )
+            .child(muted("每行填写「别名 | 读取助手 | 来源助手 | 来源机器上的绝对目录」。读取助手可查看该目录及子目录的文本。删除对应行可撤销。", p).text_size(ui_text(11.)))
     }
 }
 
@@ -133,7 +147,9 @@ impl Workbench {
         let directory = project
             .as_ref()
             .map_or(room.working_dir.as_str(), |p| &p.working_dir);
-        let fields = ConversationFields::new(directory, &room.instructions, window, cx);
+        let original = self.bot_store.describe_grants(room);
+        let original_grants = room.read_grants.clone();
+        let fields = ConversationFields::new(directory, &room.instructions, &original, window, cx);
         let room_id = room_id.to_owned();
         let weak = cx.weak_entity();
         let error = Rc::new(RefCell::new(None::<String>));
@@ -143,6 +159,8 @@ impl Workbench {
             let save_view = weak.clone();
             let save_room = room_id.clone();
             let save_error = error.clone();
+            let original = original.clone();
+            let original_grants = original_grants.clone();
             let project_scope = weak
                 .read_with(cx, |view, _| view.bot_project_scope(project.as_ref(), p))
                 .ok();
@@ -166,14 +184,52 @@ impl Workbench {
                             primary("save-conversation-settings", "保存", p).on_click(
                                 move |_, window, cx| {
                                     let (instructions, directory) = save_fields.values(cx);
+                                    let text = save_fields.grants.read(cx).value().to_string();
                                     let _ = save_view.update(cx, |view, cx| {
+                                        let grants = if text.trim() != original.trim() {
+                                            let Some(room) = view
+                                                .bot_store
+                                                .conversations
+                                                .iter()
+                                                .find(|r| r.id == save_room)
+                                            else {
+                                                return;
+                                            };
+                                            match view.bot_store.parse_grants(
+                                                &text,
+                                                &room.members,
+                                                |bot| view.assistant_binding(bot),
+                                            ) {
+                                                Ok(grants) => Some(grants),
+                                                Err(e) => {
+                                                    save_error.replace(Some(e.to_string()));
+                                                    window.refresh();
+                                                    return;
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        };
                                         match view.change_bot_store(
                                             |store| {
                                                 store.configure_conversation(
                                                     &save_room,
                                                     instructions,
                                                     directory,
-                                                )
+                                                )?;
+                                                if let Some(grants) = grants {
+                                                    let room = store
+                                                        .conversations
+                                                        .iter_mut()
+                                                        .find(|r| r.id == save_room)
+                                                        .context("会话已不存在")?;
+                                                    anyhow::ensure!(
+                                                        room.read_grants == original_grants,
+                                                        "只读授权已变更，请重新打开设置"
+                                                    );
+                                                    room.set_read_grants(grants)?;
+                                                }
+                                                Ok(())
                                             },
                                             cx,
                                         ) {

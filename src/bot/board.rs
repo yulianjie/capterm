@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::shared_files::{Operation, Request};
 use super::{BotConversation, BotDefinition, BotRunStatus, BotStore, excerpt_head, excerpt_tail};
 
 #[cfg(test)]
@@ -201,6 +202,8 @@ pub(crate) struct BoardTask {
     inspection_history: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     board_reads_requested: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    shared_reads_requested: usize,
     // Keep accepted peer requests as task-to-task history across retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) interrupted_by: Vec<String>,
@@ -471,6 +474,16 @@ pub(crate) enum WorkerAction {
     ReadBoard {
         task_id: String,
     },
+    ReadFile {
+        task_id: String,
+        share: String,
+        path: String,
+    },
+    ListDirectory {
+        task_id: String,
+        share: String,
+        path: String,
+    },
 }
 
 impl WorkerAction {
@@ -493,6 +506,8 @@ impl WorkerAction {
             | Self::Interrupt { task_id, .. }
             | Self::Delegate { task_id, .. }
             | Self::Ask { task_id, .. }
+            | Self::ReadFile { task_id, .. }
+            | Self::ListDirectory { task_id, .. }
             | Self::ReadBoard { task_id } => task_id,
         }
     }
@@ -1079,6 +1094,7 @@ impl BotConversation {
             board_read: None,
             inspection_history: Vec::new(),
             board_reads_requested: 0,
+            shared_reads_requested: 0,
             interrupted_by: Vec::new(),
             parallel: false,
             withdrawn: None,
@@ -2289,6 +2305,8 @@ impl BotStore {
             action,
             WorkerAction::Assign { .. }
                 | WorkerAction::Delegate { .. }
+                | WorkerAction::ReadFile { .. }
+                | WorkerAction::ListDirectory { .. }
                 | WorkerAction::Interrupt { .. }
         ) {
             ensure!(
@@ -2435,6 +2453,39 @@ impl BotStore {
                 }
                 Ok(WorkerActionEffect::Withdrawn)
             }
+            WorkerAction::ReadFile { share, path, .. }
+            | WorkerAction::ListDirectory { share, path, .. } => {
+                ensure!(task.board_read.is_none(), "每次执行只能补查一次");
+                ensure!(
+                    task.shared_reads_requested < 8,
+                    "本任务的授权读取次数已用完"
+                );
+                ensure!(
+                    room.tasks
+                        .iter()
+                        .filter(|t| t.turn_id == task.turn_id)
+                        .map(|t| t.shared_reads_requested)
+                        .sum::<usize>()
+                        < 32,
+                    "本轮的授权读取次数已用完"
+                );
+                let operation = if matches!(action, WorkerAction::ReadFile { .. }) {
+                    Operation::ReadFile
+                } else {
+                    Operation::ListDirectory
+                };
+                let request = Request::new(room, &task.bot_id, operation, share, path)?;
+                let id = task.id.clone();
+                let task = room.task_mut(&id).context("任务已不存在")?;
+                task.board_read = Some(BoardRead {
+                    run_id: run_id.to_owned(),
+                    target: None,
+                    shared: Some(request),
+                    queued: false,
+                });
+                task.shared_reads_requested += 1;
+                Ok(WorkerActionEffect::Refresh(id))
+            }
             WorkerAction::ReadBoard { .. } | WorkerAction::Inspect { .. } => {
                 let target = if let WorkerAction::Inspect { target_task_id, .. } = action {
                     let peer = room
@@ -2464,6 +2515,7 @@ impl BotStore {
                 task.board_read = Some(BoardRead {
                     run_id: run_id.to_owned(),
                     target,
+                    shared: None,
                     queued: false,
                 });
                 task.board_reads_requested += 1;
@@ -2531,6 +2583,16 @@ impl BotStore {
                 let bot = targets.next().context("找不到指定的助手")?;
                 ensure!(targets.next().is_none(), "派工对象名称不唯一");
                 ensure!(room.members.contains(&bot.id), "只能转派给当前会话成员");
+                if !handoff.evidence_files.is_empty() {
+                    ensure!(
+                        !bot.coordinates_only()
+                            && !run
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|w| w.plan.coordination_only),
+                        "仅协调的助手只交接文字结果。请将路径与结论放入 evidence，文件核验交给项目成员。"
+                    );
+                }
 
                 let request = request.trim();
                 super::validate_prompt(request)?;
@@ -2874,6 +2936,9 @@ CAPTERM_ACTION {"type":"interrupt","task_id":"YOUR_TASK_UUID","target_task_id":"
 Use null for a never-started queued target. Never interrupt an ancestor, a user decision, another turn, or a peer just for being slow. A stop request does not confirm exit.
 To request a fresh copy of the shared task board, send this once and finish your response. CapTerm can resume you with the new snapshot:
 CAPTERM_ACTION {"type":"read_board","task_id":"YOUR_TASK_UUID"}
+Only for aliases explicitly listed in read_only_shares, request ONE scoped read, then finish this response. No shell or absolute paths. Wait for shared_read_result before continuing. Use "." to list a root. Do not assume a preview is complete if truncated.
+CAPTERM_ACTION {"type":"list_directory","task_id":"YOUR_TASK_UUID","share":"ALIAS","path":"."}
+CAPTERM_ACTION {"type":"read_file","task_id":"YOUR_TASK_UUID","share":"ALIAS","path":"docs/notes.md"}
 When a decision requires the user, ask and then finish your response:
 CAPTERM_ACTION {"type":"ask","task_id":"YOUR_TASK_UUID","question":"Question for the user","options":["Option A","Option B"],"allow_text":true}
 Optional ask fields: topic (a short title), context (brief decision background) and recommended (the exact text of a provided option).
@@ -2904,12 +2969,15 @@ Replace YOUR_TASK_UUID with your_task_id and keep ordinary results in your reply
         result.extend_from_slice(ACTIONS.as_bytes());
         let mut remaining = 4 * 1024;
         for bot in bots.iter().filter(|bot| bot.id != active.id).take(20) {
-            let peer = serde_json::json!({
+            let mut peer = serde_json::json!({
                 "assistant": format!("@{}", bot.name),
                 "role": snapshot_head(&bot.role, 96),
                 "description": snapshot_head(&bot.description, 220),
-            })
-            .to_string();
+            });
+            if bot.coordinates_only() {
+                peer["coordination_only"] = "Text handoffs only, no evidence_files".into();
+            }
+            let peer = peer.to_string();
             if peer.len() + 1 > remaining {
                 break;
             }

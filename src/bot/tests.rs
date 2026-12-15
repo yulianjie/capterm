@@ -451,6 +451,7 @@ fn definition(cli: BotCli) -> BotDefinition {
         default_model: String::new(),
         profile_id: profile().id,
         working_dir: "~/dev box's $HOME".into(),
+        coordination_only: None,
         workspace_mode: Default::default(),
         project_subdirectory: String::new(),
         workspace_read_only: false,

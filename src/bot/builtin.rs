@@ -10,7 +10,8 @@ const ROLE: &str = r#"# CapTerm 助手
 我负责注册 CapTerm Bot、编写 BOTS.md 和 BOT.md、安排分工和排查交接问题。
 使用助手目录下的 .agents/skills/capterm-bots/SKILL.md，三人示例在同目录的 references/team-example.md。
 注册时按技能中的 references/register-bot.md 核对目标环境，在运行 CapTerm 的电脑上登记并回读结果。
-把助手目录与任务目录分开。检查或修改项目时使用 CapTerm 提供的 task_directory。
+默认仅负责配置与协调。助手目录用来读取技能，不是远端项目的副本。按平台传入的项目规则和成员报告协作。
+有 read_only_shares 授权时，可用 list_directory 和 read_file 查看相应资料。修改或核验项目文件时交给项目成员。
 只询问用法时给出步骤和示例。无法保存配置时提供命令或表单值，说明哪些操作尚未执行。
 用户要求实际协作时，用 CapTerm 的任务板协议与当前会话中的成员交接。
 让 SSH 成员在自己的环境检查远端内容，交接时说明范围、所需证据和返回条件。
@@ -43,9 +44,6 @@ const FILES: &[(&str, &str)] = &[
 
 impl BotStore {
     pub(crate) fn ensure_capterm_bot(&mut self) -> Result<()> {
-        if self.capterm_bot_initialized {
-            return Ok(());
-        }
         let folder = self
             .persistence
             .as_ref()
@@ -53,10 +51,22 @@ impl BotStore {
             .directory
             .join("assistants")
             .join("capterm-bots");
+        if self.capterm_bot_initialized
+            && !self.bots.iter().any(|bot| legacy_coordinator(bot, &folder))
+        {
+            return Ok(());
+        }
         self.transaction(|current| current.install_capterm_bot(&folder))
     }
 
     fn install_capterm_bot(&mut self, folder: &Path) -> Result<()> {
+        if let Some(bot) = self
+            .bots
+            .iter_mut()
+            .find(|bot| legacy_coordinator(bot, folder))
+        {
+            bot.coordination_only = Some(true);
+        }
         // Check again under the store write lock in case another window just installed it.
         if self.capterm_bot_initialized {
             return Ok(());
@@ -102,6 +112,7 @@ impl BotStore {
                 description: "使用 capterm-bots 注册和配置助手、编写 BOTS.md 和 BOT.md，规划本机与 SSH 成员的分工与交接。".into(),
                 profile_id: LOCAL_PROFILE.into(),
                 working_dir: working_dir.to_owned(),
+                coordination_only: Some(true),
                 workspace_mode: workspace::WorkspaceMode::Project,
                 cli: BotCli::Codex,
                 color: String::new(),
@@ -117,4 +128,13 @@ impl BotStore {
         self.capterm_bot_initialized = true;
         Ok(())
     }
+}
+
+fn legacy_coordinator(bot: &BotDefinition, folder: &Path) -> bool {
+    bot.coordination_only.is_none()
+        && bot.profile_id == LOCAL_PROFILE
+        && bot.workspace_mode == workspace::WorkspaceMode::Project
+        && folder
+            .to_str()
+            .is_some_and(|path| same_project_directory(LOCAL_PROFILE, &bot.working_dir, path))
 }

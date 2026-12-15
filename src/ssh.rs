@@ -893,7 +893,7 @@ impl Connection {
         Ok(channel)
     }
 
-    async fn sftp(&self) -> Result<Arc<SftpSession>> {
+    pub(crate) async fn sftp(&self) -> Result<Arc<SftpSession>> {
         self.sftp
             .get_or_try_init(|| async {
                 let stream = self.sftp_channel().await?.into_stream();

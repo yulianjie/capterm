@@ -28,7 +28,8 @@ struct BotForm {
     description: Entity<TextareaState>,
     default_model: Entity<InputState>,
     directory: RefCell<Option<String>>,
-    workspace_mode: Cell<WorkspaceMode>,
+    // No project target for an assistant that only coordinates.
+    workspace_mode: Cell<Option<WorkspaceMode>>,
     project_subdirectory: Entity<InputState>,
     executable: Entity<InputState>,
     error: RefCell<Option<String>>,
@@ -48,10 +49,12 @@ impl BotForm {
 
     fn task_directory(&self, project: Option<&BotProject>, cx: &App) -> Option<String> {
         let host = self.host();
-        let mode = self.workspace_mode.get();
-        let root = match (mode, project) {
-            (_, None) => None,
-            (_, Some(project)) => Some(workspace::project_root(project, &host.id).ok()?),
+        let Some(mode) = self.workspace_mode.get() else {
+            return Some(self.configured_directory());
+        };
+        let root = match project {
+            None => None,
+            Some(project) => Some(workspace::project_root(project, &host.id).ok()?),
         };
         workspace::task_directory(
             &host.id,
@@ -264,9 +267,12 @@ impl Workbench {
                     .default_value(definition.map_or("", |bot| &bot.default_model).to_owned())
             }),
             directory: RefCell::new(definition.map(|bot| bot.working_dir.clone())),
-            workspace_mode: Cell::new(match definition.map(|bot| bot.workspace_mode) {
-                Some(WorkspaceMode::ProjectSubdirectory) => WorkspaceMode::ProjectSubdirectory,
-                _ => WorkspaceMode::Project,
+            workspace_mode: Cell::new(match definition {
+                Some(bot) if bot.coordinates_only() => None,
+                Some(bot) if bot.workspace_mode == WorkspaceMode::ProjectSubdirectory => {
+                    Some(WorkspaceMode::ProjectSubdirectory)
+                }
+                _ => Some(WorkspaceMode::Project),
             }),
             project_subdirectory: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -635,7 +641,8 @@ impl Workbench {
                     hidden: original.is_some_and(|bot| bot.hidden),
                     profile_id: submit_form.host().id.clone(),
                     working_dir,
-                    workspace_mode: submit_form.workspace_mode.get(),
+                    coordination_only: Some(submit_form.workspace_mode.get().is_none()),
+                    workspace_mode: submit_form.workspace_mode.get().unwrap_or(WorkspaceMode::Project),
                     project_subdirectory: submit_form.project_subdirectory.read(cx).value().to_string(),
                     workspace_read_only: submit_form.workspace_read_only.get(),
                     cli: submit_form.cli.get(),
@@ -1322,7 +1329,7 @@ fn bot_workspace_fields(
                 .w_full()
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
-                    for choice in [WorkspaceMode::Project, WorkspaceMode::ProjectSubdirectory] {
+                    for choice in [Some(WorkspaceMode::Project), Some(WorkspaceMode::ProjectSubdirectory), None] {
                         let form = mode_form.clone();
                         menu = menu.item(
                             PopupMenuItem::new(workspace_mode_label(choice))
@@ -1337,7 +1344,7 @@ fn bot_workspace_fields(
                     menu
                 }),
         ))
-        .when(mode == WorkspaceMode::ProjectSubdirectory, |el| {
+        .when(mode == Some(WorkspaceMode::ProjectSubdirectory), |el| {
             el.child(form_field(
                 "项目内相对路径",
                 p,
@@ -1398,11 +1405,12 @@ fn bot_workspace_fields(
                     ),
             )
         })
-        .child(muted(
-            "CLI 始终从助手目录启动，读取 BOT.md 和技能。任务目标通过提示词告知助手。",
-            p,
-        ))
-        .when_some(project, |el, project| {
+        .child(muted(if mode.is_none() {
+            "只使用助手目录。可接收项目规则、派工和交接文字结果，无需映射项目目录。项目文件由其他成员处理。"
+        } else {
+            "CLI 始终从助手目录启动，读取 BOT.md 和技能。任务目标通过提示词告知助手。"
+        }, p))
+        .when_some(project.filter(|_| mode.is_some()), |el, project| {
             let host = form.host();
             match workspace::project_root(project, &host.id) {
                 Ok(_) => el.children(preview.map(|path| {
@@ -1417,7 +1425,7 @@ fn bot_workspace_fields(
                 ),
             }
         })
-        .when(project.is_none(), |el| {
+        .when(mode.is_some() && project.is_none(), |el| {
             el.child(muted(
                 "文件夹项目使用项目绑定。默认项目未设置工作目录时沿用助手目录。",
                 p,
@@ -1425,10 +1433,11 @@ fn bot_workspace_fields(
         })
 }
 
-fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
+fn workspace_mode_label(mode: Option<WorkspaceMode>) -> &'static str {
     match mode {
-        WorkspaceMode::Project | WorkspaceMode::Fixed => "项目根目录",
-        WorkspaceMode::ProjectSubdirectory => "项目子目录",
+        Some(WorkspaceMode::Project | WorkspaceMode::Fixed) => "项目根目录",
+        Some(WorkspaceMode::ProjectSubdirectory) => "项目子目录",
+        None => "仅协调（助手目录）",
     }
 }
 

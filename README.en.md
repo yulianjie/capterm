@@ -56,7 +56,11 @@ For example, a reviewer can start Codex in `/home/dev/bots/reviewer` and work on
 
 On the same host, the task specifies the target path. Across environments, CapTerm includes the target machine and mapped path. The CLI's existing file permissions still apply.
 
-To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant. When the assistant follows a project from a different environment, add that environment's root directory under **Working directory mappings (工作目录映射)** in the project row. Each member uses its own environment's CLI credentials, permissions, and model settings. The SSH login shell must support POSIX syntax.
+**Coordinate without a local copy.** The built-in `CapTerm助手` defaults to **Coordination only (仅协调)**. It can join an SSH folder project, receive the remote project rules, delegate work, and summarize text results without a local project mapping.
+
+**Share selected folders.** Under **Conversation Settings → 跨助手只读授权**, specify which assistant can read which folder. Local and SSH assistants can use `list_directory` and `read_file` in either direction over the existing SSH connection. Each direction needs its own grant. See the [two-way setup example (Chinese)](docs/bots-md.md#跨助手只读授权).
+
+To run an assistant over SSH or in WSL, select a saved SSH host or an installed WSL distribution when registering the assistant. When an assistant needs project files in another environment, add that environment's root directory under **Working directory mappings (工作目录映射)** in the project row. Each member uses its own environment's CLI credentials, permissions, and model settings. The SSH login shell must support POSIX syntax.
 
 ### Handoffs and recovery
 

@@ -192,7 +192,12 @@ impl Workbench {
                                 .flex_shrink_0()
                                 .on_click(cx.listener(
                                     move |view, _, window, cx| {
-                                        view.open_bot_workspace_roots(&mapping_project, window, cx);
+                                        view.open_bot_workspace_roots(
+                                            &mapping_project,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                             )

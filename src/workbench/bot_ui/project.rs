@@ -82,7 +82,7 @@ impl Workbench {
         self.bot_store.project(&self.bot_store.active_project_id)
     }
 
-    pub(super) fn bot_project_location(&self, profile: &str) -> String {
+    pub(in crate::workbench) fn bot_project_location(&self, profile: &str) -> String {
         if profile == LOCAL_PROFILE {
             "本机".into()
         } else if let Some(name) = wsl::distribution(profile) {
@@ -209,6 +209,7 @@ impl Workbench {
     pub(super) fn open_bot_workspace_roots(
         &mut self,
         project_id: &str,
+        target: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -218,6 +219,11 @@ impl Workbench {
         let mut profiles = vec![LOCAL_PROFILE.to_owned()];
         profiles.extend(self.wsl_names.iter().map(|name| format!("wsl:{name}")));
         profiles.extend(self.bot_hosts().into_iter().map(|host| host.id));
+        if let Some(target) = target
+            && !profiles.iter().any(|profile| profile == target)
+        {
+            profiles.push(target.to_owned());
+        }
         for profile in project.workspace_roots.keys() {
             if !profiles.contains(profile) {
                 profiles.push(profile.clone());
@@ -230,7 +236,12 @@ impl Workbench {
             .collect();
         let profile = choices
             .iter()
-            .find(|(_, id)| project.workspace_roots.contains_key(id))
+            .find(|(_, id)| Some(id.as_str()) == target)
+            .or_else(|| {
+                choices
+                    .iter()
+                    .find(|(_, id)| project.workspace_roots.contains_key(id))
+            })
             .or_else(|| choices.first())
             .map_or_else(String::new, |(_, id)| id.clone());
         let path = project.workspace_roots.get(&profile).cloned();

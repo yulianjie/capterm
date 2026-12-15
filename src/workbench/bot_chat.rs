@@ -410,20 +410,29 @@ impl Workbench {
                         self.bot_tab(&b.profile_id).and_then(|tab| tab.connection.clone())
                     },
                 });
+                let mut profile = format!(
+                    "{}\nHost: {}\nTask directory (absolute file target, independent of CLI startup): {}\nRead-only file sandbox: {}\nCLI: {}\nDefault model: {}",
+                    b.description,
+                    host,
+                    if b.coordinates_only() {
+                        "Coordination only. Can configure assistants, exchange text and read explicitly shared paths. Assign project edits and evidence_files to project members.".into()
+                    } else {
+                        self.bot_task_directory(b, Some(thread))
+                            .unwrap_or_else(|_| "Unresolved project mapping".into())
+                    },
+                    b.workspace_read_only,
+                    b.cli.label(),
+                    b.default_model
+                );
+                if !thread.read_grants.is_empty() {
+                    profile.push('\n');
+                    crate::bot::shared_files::append_permissions(&mut profile, thread, b, &self.bot_store.bots);
+                }
                 Some(CoordinatorBot {
                     needs_project_rule: live.mentions.is_empty() && b.description.trim().is_empty(),
                     id: b.id.clone(),
                     name: b.name.clone(),
-                    profile: format!(
-                        "{}\nHost: {}\nTask directory (absolute file target, independent of CLI startup): {}\nRead-only file sandbox: {}\nCLI: {}\nDefault model: {}",
-                        b.description,
-                        host,
-                        self.bot_task_directory(b, Some(thread))
-                            .unwrap_or_else(|_| "Unresolved project mapping".into()),
-                        b.workspace_read_only,
-                        b.cli.label(),
-                        b.default_model
-                    ),
+                    profile,
                 })
             })
             .collect();
@@ -1914,12 +1923,25 @@ impl Workbench {
             .iter()
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?;
-        let binding = self.assignment_binding(room, bot)?;
-        let bot_id = bot.id.clone();
-        let (key, ()) = self.activate_task_round(
+        let bot = bot.clone();
+        let base = self.assistant_binding(&bot)?;
+        let missing = system_question
+            && self
+                .bot_store
+                .missing_workspace_mapping(thread, &bot.id)
+                .is_some();
+        let (key, binding) = self.activate_task_round(
             room,
             task_id,
             |store| {
+                // An active window may not have seen a mapping added by another window.
+                // Resolve only that missing root after the merge, keeping the original bot binding.
+                let binding = crate::bot::launch::queue_stamp(
+                    if missing { &*store } else { &checked },
+                    room,
+                    &bot,
+                    base,
+                )?;
                 if answer {
                     store.answer_task(room, task_id, text)
                 } else {
@@ -1930,12 +1952,13 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("会话已不存在。")?
-                    .bind_queued(task_id, &binding)
+                    .bind_queued(task_id, &binding)?;
+                Ok(binding)
             },
             cx,
         )?;
         let live = self.main_turns.get_mut(&key).unwrap();
-        live.peers.insert(bot_id, binding.clone());
+        live.peers.insert(bot.id, binding.clone());
         live.pending.retain(|row| row.id != task_id);
         live.pending.push_back(BoundTask {
             id: task_id.to_owned(),

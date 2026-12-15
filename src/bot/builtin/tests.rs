@@ -10,8 +10,7 @@ fn open_workbench(directory: &Path) -> Result<(BotStore, File)> {
 }
 
 #[tokio::test]
-async fn fresh_workbench_installs_skill_and_separates_project_from_launch_directory() -> Result<()>
-{
+async fn fresh_workbench_installs_skill_without_using_a_project_copy() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let project = tempfile::tempdir()?;
     let (mut store, _lease) = open_workbench(dir.path())?;
@@ -40,8 +39,31 @@ async fn fresh_workbench_installs_skill_and_separates_project_from_launch_direct
     let bot = &store.bots[0];
     assert_eq!(store.conversations[0].members, [bot.id.clone()]);
     let plan = workspace::plan_for_bot(&store, &store.conversations[0], bot)?;
-    assert_eq!(plan.task_dir, store.projects[0].working_dir);
-    assert_ne!(plan.task_dir, bot.working_dir);
+    assert!(plan.coordination_only);
+    assert!(plan.project_root.is_none());
+    assert_eq!(plan.task_dir, bot.working_dir);
+    assert_ne!(plan.task_dir, store.projects[0].working_dir);
+    Ok(())
+}
+
+#[test]
+fn existing_builtin_migrates_once_without_changing_user_choices() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut old, _lease) = open_workbench(dir.path())?;
+    let original = old.bots[0].clone();
+    let mut previous = original.clone();
+    previous.coordination_only = None;
+    previous.name = "Renamed".into();
+    previous.default_model = "custom-model".into();
+    old.persist_definition(Some(&original), previous.clone(), None)?;
+    let (mut updated, _lease) = open_workbench(dir.path())?;
+    previous.coordination_only = Some(true);
+    assert_eq!(updated.bots, [previous.clone()]);
+    let mut explicit = previous.clone();
+    explicit.coordination_only = Some(false);
+    updated.persist_definition(Some(&previous), explicit.clone(), None)?;
+    let (reopened, _lease) = open_workbench(dir.path())?;
+    assert_eq!(reopened.bots, [explicit]);
     Ok(())
 }
 
@@ -146,45 +168,8 @@ fn failed_setup_keeps_other_assistants_usable_and_can_retry() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires a saved SSH Codex assistant, known host and real local and remote CLI logins"]
 async fn live_ssh_round_trip() -> Result<()> {
-    let name = std::env::var("CAPTERM_TEST_SSH_BOT")?;
-    let saved = BotStore::load_from(&config::settings_path()?.with_file_name(STATE_FILE), false)?;
-    let mut peer = saved
-        .bots
-        .into_iter()
-        .find(|b| b.name == name && !on_device(&b.profile_id))
-        .context("Missing saved SSH assistant")?;
-    ensure!(
-        peer.cli == BotCli::Codex,
-        "This probe requires a Codex SSH assistant"
-    );
-    let settings = config::Settings::load()?;
-    let mut profile = settings
-        .profiles
-        .iter()
-        .chain(&saved.quick_hosts)
-        .find(|p| p.id == peer.profile_id && p.protocol == Protocol::Ssh)
-        .context("Missing saved SSH profile")?
-        .clone();
-    settings.resolve_jump_references(&mut profile);
-    settings.apply_ssh_defaults(&mut profile);
-    let (trust, _prompts) = tokio::sync::mpsc::unbounded_channel();
-    let connection = Connection::connect_with_progress(
-        &profile,
-        if profile.auth == config::AuthMethod::Password {
-            crate::credentials::load(&profile)?
-        } else {
-            None
-        },
-        crate::ssh::HostKeySettings {
-            path: config::known_hosts()?,
-            require_known: true,
-        },
-        trust,
-        true,
-        |_| {},
-    )
-    .await?;
-    eprintln!("Connected to saved SSH assistant {name}");
+    let (mut peer, profile, connection) = test_connection().await?;
+    let name = peer.name.clone();
     let tmp = tempfile::tempdir()?;
     let (mut store, _lease) = open_workbench(tmp.path())?;
     store.bots[0].default_model = std::env::var("CAPTERM_TEST_MAIN_MODEL").unwrap_or_default();
@@ -193,8 +178,16 @@ async fn live_ssh_round_trip() -> Result<()> {
     peer.workspace_read_only = true;
     let remote = peer.id.clone();
     store.bots.push(peer);
+    let project = if let Ok(path) = std::env::var("CAPTERM_TEST_MAIN_WORKDIR") {
+        let id = store.create_project("SSH project", &profile.id, &path, Default::default())?;
+        ensure!(store.project(&id).unwrap().workspace_roots.is_empty());
+        eprintln!("SSH folder project with no local directory mapping");
+        id
+    } else {
+        DEFAULT_PROJECT_ID.to_owned()
+    };
     let room = store.create_conversation_with_members(
-        DEFAULT_PROJECT_ID,
+        &project,
         "SSH acceptance",
         Some(&[local.clone(), remote.clone()]),
     )?;
@@ -228,9 +221,27 @@ async fn live_ssh_round_trip() -> Result<()> {
             "Unexpected or blocked recipient"
         );
         let ssh = (index == 1).then_some(&connection);
+        let rules = if let Some(p) = store.project(&project) {
+            local_agent::read_project_instructions(
+                &p.coordinator,
+                Some(&connection),
+                &p.working_dir,
+            )
+            .await?
+        } else {
+            None
+        };
         let checked = launch::LaunchSpec::new(&store, thread, current)?
-            .check(ssh, None)
+            .check(ssh, rules)
             .await?;
+        if index != 1 {
+            ensure!(
+                checked.workspace.plan.coordination_only
+                    && checked.workspace.project_root.is_none()
+            );
+        } else if project != DEFAULT_PROJECT_ID {
+            ensure!(checked.workspace.project_root.is_some());
+        }
         let call = store.begin_bound_task(&room, &task, ssh.map(|_| &profile), &checked)?;
         let id = &call.run_id;
         eprintln!(
@@ -238,37 +249,14 @@ async fn live_ssh_round_trip() -> Result<()> {
             index + 1,
             if ssh.is_some() { &name } else { NAME }
         );
-        let mut parser = BotOutputParser::new(call.cli);
-        let run = store.run_mut(&room, id).unwrap();
-        let output = |chunk| {
-            match chunk {
-                TaskOutput::Stdout(bytes) => parser.stdout(run, &bytes),
-                TaskOutput::Stderr(bytes) => parser.stderr(run, &bytes),
-            }
-            std::future::ready(())
-        };
-        let (_keep, cancel) = oneshot::channel();
-        let exit = tokio::time::timeout(std::time::Duration::from_secs(180), async {
-            if let Some(ssh) = ssh {
-                ssh.run_agent_task(
-                    &call.native.remote_command(&call.cli_dir),
-                    &call.native.input,
-                    cancel,
-                    output,
-                )
-                .await
-            } else {
-                worker::run_local(call.cli, &call.cli_dir, call.native, cancel, output).await
-            }
-        })
-        .await??;
-        parser.finish(run);
-        ensure!(
-            exit == TaskExit::Exited(0) && parser.failure().is_none(),
-            "CLI exit {exit:?}, {:?}: {}",
-            parser.failure(),
-            excerpt_tail(&run.diagnostics, 500)
-        );
+        let mut parser = run_cli(
+            &call.cli_dir,
+            call.cli,
+            call.native,
+            ssh,
+            store.run_mut(&room, id).unwrap(),
+        )
+        .await?;
         if index == 1 {
             receipt = format!("qa/{id}");
         }
@@ -310,4 +298,254 @@ async fn live_ssh_round_trip() -> Result<()> {
     }
     connection.disconnect().await?;
     Ok(())
+}
+
+async fn test_connection() -> Result<(BotDefinition, ConnectionProfile, Connection)> {
+    let name = std::env::var("CAPTERM_TEST_SSH_BOT")?;
+    let saved = BotStore::load_from(&config::settings_path()?.with_file_name(STATE_FILE), false)?;
+    let peer = saved
+        .bots
+        .into_iter()
+        .find(|b| b.name == name && !on_device(&b.profile_id))
+        .context("Missing saved SSH assistant")?;
+    ensure!(
+        peer.cli == BotCli::Codex,
+        "This probe requires a Codex SSH assistant"
+    );
+    let settings = config::Settings::load()?;
+    let mut profile = settings
+        .profiles
+        .iter()
+        .chain(&saved.quick_hosts)
+        .find(|p| p.id == peer.profile_id && p.protocol == Protocol::Ssh)
+        .context("Missing saved SSH profile")?
+        .clone();
+    settings.resolve_jump_references(&mut profile);
+    settings.apply_ssh_defaults(&mut profile);
+    let (trust, _prompts) = tokio::sync::mpsc::unbounded_channel();
+    let connection = Connection::connect_with_progress(
+        &profile,
+        if profile.auth == config::AuthMethod::Password {
+            crate::credentials::load(&profile)?
+        } else {
+            None
+        },
+        crate::ssh::HostKeySettings {
+            path: config::known_hosts()?,
+            require_known: true,
+        },
+        trust,
+        true,
+        |_| {},
+    )
+    .await?;
+    eprintln!("Connected to saved SSH assistant {name}");
+    Ok((peer, profile, connection))
+}
+
+#[tokio::test]
+#[ignore = "uses real local and SSH Codex assistants and disposable read-only samples"]
+async fn live_shared_reads_without_mappings() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, profile, connection) = test_connection().await?;
+    peer.bypass_permissions = false;
+    peer.workspace_read_only = true;
+    let tmp = tempfile::tempdir()?;
+    let (mut store, _lease) = open_workbench(tmp.path())?;
+    store.bots[0].default_model = std::env::var("CAPTERM_TEST_MAIN_MODEL").unwrap_or_default();
+    store.bots[0].workspace_read_only = true;
+    let local = store.bots[0].clone();
+    store.bots.push(peer.clone());
+    let local_dir = tempfile::tempdir()?;
+    let local_name = format!("local-{}.txt", Uuid::new_v4());
+    let remote_name = format!("remote-{}.txt", Uuid::new_v4());
+    let local_secret = Uuid::new_v4().to_string();
+    let remote_secret = Uuid::new_v4().to_string();
+    fs::write(local_dir.path().join(&local_name), &local_secret)?;
+    let sftp = connection.sftp().await?;
+    let root = format!("/tmp/capterm-read-test-{}", Uuid::new_v4());
+    let remote_path = format!("{root}/{remote_name}");
+    sftp.create_dir(&root).await?;
+    let result: Result<()> = async {
+        let mut file = sftp.create(&remote_path).await?;
+        file.write_all(remote_secret.as_bytes()).await?;
+        file.shutdown().await?;
+        let project = store.create_project("Unmapped SSH", &profile.id, &root, Default::default())?;
+        store.create_conversation_with_members(
+            &project, "Read test", Some(&[local.id.clone(), peer.id.clone()]),
+        )?;
+        let rules = format!(
+            "remote | {} | {} | {root}\nlocal | {} | {} | {}",
+            local.name, peer.name, peer.name, local.name, local_dir.path().display()
+        );
+        let binding = |bot: &BotDefinition| {
+            bot.queue_binding((bot.profile_id == profile.id).then_some(&profile))
+        };
+        let grants = store.parse_grants(&rules, &store.conversations[0].members, binding)?;
+        store.conversations[0].set_read_grants(grants)?;
+        ensure!(store.conversations[0].grant(&local.id, "local").is_err());
+        ensure!(store.conversations[0].grant(&peer.id, "remote").is_err());
+        ensure!(store.projects[0].workspace_roots.is_empty());
+        let (local_result, remote_result) = tokio::join!(
+            probe_read(store.clone(), local, "remote", remote_name, remote_secret, &profile, &connection),
+            probe_read(store, peer, "local", local_name, local_secret, &profile, &connection),
+        );
+        local_result?;
+        remote_result?;
+        ensure!(Arc::ptr_eq(&sftp, &connection.sftp().await?));
+        eprintln!("Verified both directions with the same SSH connection and cached SFTP session, zero mappings");
+        Ok(())
+    }.await;
+    let cleanup = sftp.remove_file(&remote_path).await;
+    sftp.remove_dir(&root).await?;
+    connection.disconnect().await?;
+    cleanup?;
+    result
+}
+
+async fn probe_read(
+    mut store: BotStore,
+    bot: BotDefinition,
+    share: &str,
+    name: String,
+    secret: String,
+    profile: &ConnectionProfile,
+    connection: &Connection,
+) -> Result<()> {
+    let room = store.conversations[0].id.clone();
+    let ssh = (bot.profile_id == profile.id).then_some(connection);
+    let binding =
+        |b: &BotDefinition| b.queue_binding((b.profile_id == profile.id).then_some(profile));
+    let turn = Uuid::new_v4().to_string();
+    let request = format!(
+        "这是 CapTerm 只读测试。禁止使用其他工具或转派，仅用原生 CAPTERM_ACTION。第一步用 list_directory 列出授权别名 {share} 的根目录 . 然后结束本次回复。第二步从 shared_read_result 的 entries 中找到唯一的 txt 文件，用 read_file 读取，随后结束回复。第三步收到文件文本后，只输出文件里的完整 UUID，不要再次请求。每步只做一个动作。"
+    );
+    store.conversations[0]
+        .turns
+        .push(Arc::new(serde_json::from_value(serde_json::json!({
+            "id":turn, "prompt":request, "status":"running", "started_at":1
+        }))?));
+    let task = store.enqueue_task(&room, &turn, &bot.id, &request, None, TaskCaller::User)?;
+    for step in 0..3 {
+        let thread = &store.conversations[0];
+        let current = thread.task(&task).unwrap();
+        ensure!(thread.ready_to_start(current));
+        let spec = launch::LaunchSpec::new(&store, thread, current)?;
+        let source = if let Some(read) = &spec.shared_read {
+            let host = read.verify_route(&store, binding)?;
+            ensure!(
+                host == if ssh.is_some() {
+                    LOCAL_PROFILE
+                } else {
+                    &profile.id
+                }
+            );
+            (host != LOCAL_PROFILE).then_some(connection)
+        } else {
+            None
+        };
+        let mut checked = spec.check(ssh, None).await?;
+        checked.read_shared(source).await?;
+        let payload = checked.shared_result.as_ref().map(|v| &v["result"]);
+        match step {
+            0 => ensure!(payload.is_none()),
+            1 => ensure!(
+                payload.context("missing list result")?["entries"][0]["name"] == name,
+                "directory mismatch"
+            ),
+            _ => ensure!(
+                payload.context("missing read result")?["text"] == secret,
+                "file mismatch"
+            ),
+        }
+        let call = store.begin_bound_task(&room, &task, ssh.map(|_| profile), &checked)?;
+        eprintln!("{} reading {share}, execution {}", bot.name, step + 1);
+        let mut parser = run_cli(
+            &call.cli_dir,
+            call.cli,
+            call.native,
+            ssh,
+            store.run_mut(&room, &call.run_id).unwrap(),
+        )
+        .await?;
+        let mut reads = 0;
+        for action in parser.take_actions() {
+            if matches!(action, WorkerAction::Progress { .. }) {
+                continue;
+            }
+            ensure!(
+                matches!(
+                    (step, &action),
+                    (0, WorkerAction::ListDirectory { .. }) | (1, WorkerAction::ReadFile { .. })
+                ),
+                "unexpected read sequence at step {step}"
+            );
+            ensure!(
+                store.apply_worker_action(&room, &call.run_id, &action)?
+                    == WorkerActionEffect::Refresh(task.clone())
+            );
+            reads += 1;
+        }
+        store.finish_run(&room, &call.run_id, BotRunStatus::Succeeded, None);
+        let thread = &store.conversations[0];
+        ensure!(
+            reads == usize::from(step < 2),
+            "missing action at step {step}: {}",
+            excerpt_tail(&thread.runs.last().unwrap().output, 220)
+        );
+        if step == 2 {
+            ensure!(
+                thread.task(&task).unwrap().status == TaskStatus::Succeeded
+                    && thread.runs.last().unwrap().output.contains(&secret),
+                "assistant did not return the file token"
+            );
+            eprintln!(
+                "{} verified {share} listing, randomized filename and file body",
+                bot.name
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_cli(
+    directory: &str,
+    cli: BotCli,
+    native: NativeInvocation,
+    ssh: Option<&Connection>,
+    run: &mut BotRun,
+) -> Result<BotOutputParser> {
+    let mut parser = BotOutputParser::new(cli);
+
+    let output = |chunk| {
+        match chunk {
+            TaskOutput::Stdout(bytes) => parser.stdout(run, &bytes),
+            TaskOutput::Stderr(bytes) => parser.stderr(run, &bytes),
+        }
+        std::future::ready(())
+    };
+    let (_keep, cancel) = oneshot::channel();
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        if let Some(ssh) = ssh {
+            ssh.run_agent_task(
+                &native.remote_command(directory),
+                &native.input,
+                cancel,
+                output,
+            )
+            .await
+        } else {
+            worker::run_local(cli, directory, native, cancel, output).await
+        }
+    })
+    .await??;
+    parser.finish(run);
+    ensure!(
+        exit == TaskExit::Exited(0) && parser.failure().is_none(),
+        "CLI exit {exit:?}, {:?}: {}",
+        parser.failure(),
+        excerpt_tail(&run.diagnostics, 500)
+    );
+    Ok(parser)
 }

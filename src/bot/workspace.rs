@@ -27,6 +27,8 @@ pub(crate) struct WorkspacePlan {
     #[serde(rename = "working_dir")]
     pub(crate) task_dir: String,
     pub(crate) within_project: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) coordination_only: bool,
 }
 
 /// Resolve configuration only. The launcher verifies these paths in the target environment.
@@ -50,7 +52,9 @@ pub(crate) fn plan_for_bot(
     room: &BotConversation,
     bot: &BotDefinition,
 ) -> Result<WorkspacePlan> {
-    let root = if !is_default_project(&room.project_id) {
+    let root = if bot.coordinates_only() {
+        None
+    } else if !is_default_project(&room.project_id) {
         let project = store.project(&room.project_id).context("项目已不存在。")?;
         Some(project_root(project, &bot.profile_id)?)
     } else if room.coordinator.profile_id() == bot.profile_id && !room.working_dir.is_empty() {
@@ -77,6 +81,7 @@ pub(crate) fn plan_for_bot(
         project_root: root.map(str::to_owned),
         task_dir,
         within_project,
+        coordination_only: bot.coordinates_only(),
     })
 }
 
@@ -140,6 +145,19 @@ pub(super) fn relative_subdirectory(value: &str) -> Result<String> {
 }
 
 impl BotStore {
+    pub(crate) fn missing_workspace_mapping(
+        &self,
+        room: &BotConversation,
+        bot_id: &str,
+    ) -> Option<(&BotProject, &BotDefinition)> {
+        let project = self.project(&room.project_id)?;
+        let bot = self.bots.iter().find(|bot| bot.id == bot_id)?;
+        (!bot.coordinates_only()
+            && project.profile_id != bot.profile_id
+            && !project.workspace_roots.contains_key(&bot.profile_id))
+        .then_some((project, bot))
+    }
+
     pub(crate) fn set_project_workspace_root(
         &mut self,
         project_id: &str,
@@ -208,6 +226,35 @@ mod tests {
             "workspace_mode":mode, "project_subdirectory":"operators/cummin",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn missing_mapping_is_specific_to_the_recipient_and_project() -> Result<()> {
+        let (mut store, project, room) = fixture()?;
+        let local = bot(LOCAL_PROFILE, WorkspaceMode::Project);
+        let mut remote = bot("host-a", WorkspaceMode::Project);
+        remote.id = "ssh".into();
+        store.bots.extend([local.clone(), remote.clone()]);
+        let thread = &store.conversations[0];
+        let (missing, assistant) = store.missing_workspace_mapping(thread, &local.id).unwrap();
+        assert_eq!(missing.id, project);
+        assert_eq!(assistant.profile_id, LOCAL_PROFILE);
+        assert!(
+            store
+                .missing_workspace_mapping(thread, &remote.id)
+                .is_none()
+        );
+        let before = super::super::launch::queue_stamp(&store, &room, &local, "binding".into())?;
+        let folder = tempfile::tempdir()?;
+        store.set_project_workspace_root(&project, LOCAL_PROFILE, folder.path().to_str())?;
+        assert!(
+            store
+                .missing_workspace_mapping(&store.conversations[0], &local.id)
+                .is_none()
+        );
+        let after = super::super::launch::queue_stamp(&store, &room, &local, "binding".into())?;
+        assert_ne!(before, after);
+        Ok(())
     }
 
     #[test]

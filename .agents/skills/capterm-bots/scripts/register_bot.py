@@ -81,6 +81,7 @@ def definition(args, data):
         "description": line(args.description.strip(), 2048), "profile_id": profile,
         "working_dir": directory, "cli": args.cli, "executable": executable,
         "default_model": model, "workspace_read_only": args.read_only,
+        "coordination_only": args.coordination_only,
         "workspace_mode": "project_subdirectory" if subdir else "project",
         "project_subdirectory": subdir, "hidden": False, "bypass_permissions": False,
     }
@@ -135,7 +136,10 @@ def main():
     parser.add_argument("--cli", choices=["codex", "claude", "pi", "opencode", "dsh"], default="codex")
     parser.add_argument("--model", default="")
     parser.add_argument("--executable", default="")
-    parser.add_argument("--subdir", default="")
+    workspace = parser.add_mutually_exclusive_group()
+    workspace.add_argument("--subdir", default="")
+    workspace.add_argument("--coordination-only", action="store_true",
+                           help="Coordinate via text in the assistant directory without a project mapping")
     parser.add_argument("--read-only", action="store_true")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--ssh", metavar="PROFILE")

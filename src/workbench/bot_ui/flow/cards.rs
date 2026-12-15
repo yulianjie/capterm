@@ -1156,6 +1156,26 @@ impl Workbench {
                 let cancel_room = room.id.clone();
                 let cancel_task = task.id.clone();
                 actions
+                    .when_some(
+                        self.bot_store.missing_workspace_mapping(room, &task.bot_id),
+                        |actions, (project, bot)| {
+                            let project = project.id.clone();
+                            let target = bot.profile_id.clone();
+                            actions.child(
+                                button(format!("{id}-map"), "工作目录映射", p)
+                                    .bg(p.raised)
+                                    .h(px(30.))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_bot_workspace_roots(
+                                            &project,
+                                            Some(&target),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        },
+                    )
                     .when(!choices.is_empty(), |actions| {
                         actions.child(
                             button(format!("{id}-reassign"), "改派给…", p)

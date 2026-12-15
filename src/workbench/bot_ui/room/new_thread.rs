@@ -133,7 +133,7 @@ impl Workbench {
             project_id: project_id.to_owned(),
             title,
             filter,
-            conversation: ConversationFields::new("", "", window, cx),
+            conversation: ConversationFields::new("", "", "", window, cx),
             members: RefCell::new(members),
             coordinator: RefCell::new(coordinator),
             error: RefCell::new(None),
@@ -621,6 +621,18 @@ impl Workbench {
         let choice = form.coordinator.borrow().clone();
         let members = form.members.borrow();
         let (instructions, directory) = form.conversation.values(cx);
+        let grants = match self.bot_store.parse_grants(
+            &form.conversation.grants.read(cx).value(),
+            &members,
+            |bot| self.assistant_binding(bot),
+        ) {
+            Ok(grants) => grants,
+            Err(e) => {
+                form.error.replace(Some(e.to_string()));
+                w.refresh();
+                return;
+            }
+        };
         let previous_project = self.bot_store.active_project_id.clone();
         match self.change_bot_store(
             |store| {
@@ -631,6 +643,11 @@ impl Workbench {
                 )?;
                 store.choose_coordinator(Some(&id), choice)?;
                 store.configure_conversation(&id, instructions, directory)?;
+                store
+                    .conversations
+                    .last_mut()
+                    .context("会话已不存在")?
+                    .set_read_grants(grants)?;
                 store.select_project(&form.project_id)?;
                 Ok(id)
             },

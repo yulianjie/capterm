@@ -475,7 +475,7 @@ impl Workbench {
     }
 
     pub(super) fn remove_bot_member(&mut self, room: &str, id: &str, c: &mut Context<Self>) {
-        self.edit_bot_room(room, |r| r.members.retain(|b| b != id), c);
+        self.edit_bot_room(room, |r| r.remove_member(id), c);
     }
     pub(super) fn bot_dm_picker(&self, w: &mut Window, c: &mut Context<Self>) {
         let entries = self

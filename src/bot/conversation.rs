@@ -846,6 +846,7 @@ mod tests {
             default_model: String::new(),
             cli: BotCli::Codex,
             working_dir: "~/test".into(),
+            coordination_only: None,
             workspace_mode: Default::default(),
             project_subdirectory: String::new(),
             workspace_read_only: false,

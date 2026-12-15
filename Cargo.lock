@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -909,6 +909,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "russh-sftp",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

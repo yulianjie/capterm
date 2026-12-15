@@ -39,6 +39,9 @@ impl Workbench {
         if let Some(room) = room {
             return Ok(workspace::plan_for_bot(&self.bot_store, room, bot)?.task_dir);
         }
+        if bot.coordinates_only() {
+            return Ok(bot.working_dir.clone());
+        }
         let root = self
             .active_bot_project()
             .map(|project| workspace::project_root(project, &bot.profile_id))

@@ -40,6 +40,7 @@ pub(crate) struct ResolvedWorkspace {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchSpec {
+    pub(crate) shared_read: Option<super::shared_files::Read>,
     pub(crate) plan: WorkspacePlan,
     pub(crate) inputs: FileDigests,
     pub(crate) assistant_dir: String,
@@ -50,6 +51,7 @@ pub(crate) struct LaunchSpec {
 }
 
 pub(crate) struct CheckedLaunch {
+    pub(super) shared_result: Option<serde_json::Value>,
     pub(crate) spec: LaunchSpec,
     pub(crate) workspace: ResolvedWorkspace,
     pub(crate) rules: Option<String>,
@@ -64,6 +66,10 @@ impl LaunchSpec {
             if report.evidence_files.is_empty() {
                 continue;
             }
+            ensure!(
+                !plan.coordination_only,
+                "仅协调的助手不能接收项目文件，请交接文字摘要或改派给项目成员。"
+            );
             let run = room
                 .runs
                 .iter()
@@ -89,7 +95,18 @@ impl LaunchSpec {
             .iter()
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在")?;
+        let shared_read = task
+            .shared_read()
+            .map(|request| request.resolve(room, &task.bot_id))
+            .transpose()?;
+        if shared_read.is_some() {
+            ensure!(
+                task.request_version == turn.request_version(),
+                "任务要求已变化，请重新请求目录读取"
+            );
+        }
         Ok(Self {
+            shared_read,
             plan,
             inputs,
             version: turn.request_version(),
@@ -121,6 +138,7 @@ impl LaunchSpec {
         workspace.read_only = self.read_only;
         workspace.verify(&self.inputs, connection).await?;
         Ok(CheckedLaunch {
+            shared_result: None,
             spec: self,
             workspace,
             rules,
@@ -130,6 +148,13 @@ impl LaunchSpec {
 }
 
 impl CheckedLaunch {
+    pub(crate) async fn read_shared(&mut self, connection: Option<&Connection>) -> Result<()> {
+        if let Some(request) = &self.spec.shared_read {
+            self.shared_result = Some(request.execute(connection).await?);
+        }
+        Ok(())
+    }
+
     pub(super) fn record(&self, target: &str) -> String {
         let work = &self.workspace;
         let files: Vec<_> = self
@@ -149,7 +174,12 @@ impl CheckedLaunch {
             "working_directory":work.cli_dir,
             "task_directory":work.task_dir,
             "verified_inputs":files,
-            "scope":"The CLI starts in your assistant directory for its skills and configuration. Keep that launch directory. Perform the assigned work in task_directory, using absolute paths or a per-command directory. Resolve relative task links against task_directory. Use the verified inputs. Do not edit your assistant files unless explicitly requested.",
+            "scope":if work.plan.coordination_only {
+                "Coordination only. task_directory is your assistant directory for skills and configuration, not a copy of the project. Use the supplied project rules, member reports and text handoffs. Delegate project file work to project members. Do not use evidence_files or treat the assistant directory as a project root."
+            } else {
+                "The CLI starts in your assistant directory for its skills and configuration. Keep that launch directory. Perform the assigned work in task_directory, using absolute paths or a per-command directory. Resolve relative task links against task_directory. Use the verified inputs. Do not edit your assistant files unless explicitly requested."
+            },
+            "coordination_only": work.plan.coordination_only,
             "project_rules":self.rules,
             "assistant_directory":self.spec.assistant_dir,
             "bot_rules":self.bot_rules,
@@ -348,6 +378,10 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
         files: &[String],
         connection: Option<&Connection>,
     ) -> Result<FileDigests> {
+        ensure!(
+            !self.plan.coordination_only || files.is_empty(),
+            "仅协调的助手不能核验项目文件，请交接文字摘要。"
+        );
         let mut result = FileDigests::new();
         for file in files {
             check_evidence_path(file)?;
@@ -453,6 +487,7 @@ pub(crate) fn queue_stamp(
         .context("会话已不存在")?;
     if room.project_id == super::DEFAULT_PROJECT_ID
         && room.working_dir.is_empty()
+        && !bot.coordinates_only()
         && bot.workspace_mode == workspace::WorkspaceMode::Fixed
     {
         return Ok(base);

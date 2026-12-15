@@ -14,7 +14,77 @@ fn example(root: &str) -> WorkspacePlan {
         project_root: Some(root.to_owned()),
         task_dir: root.to_owned(),
         within_project: true,
+        coordination_only: false,
     }
+}
+
+#[tokio::test]
+async fn coordination_in_ssh_project_uses_rules_and_text_without_project_files() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = BotStore::default();
+    let project = store.create_project("Remote", "ssh-host", "/srv/work", Default::default())?;
+    let room = store.create_conversation_in_project(&project, "Plan")?;
+    let coordinator = local_bot(&mut store, "Planner")?;
+    let worker = local_bot(&mut store, "Worker")?;
+    let assistant_dir = directory.path().to_str().unwrap();
+    std::fs::write(directory.path().join("BOT.md"), "Coordinate this team")?;
+    store.bots[0].working_dir = assistant_dir.into();
+    store.bots[0].coordination_only = Some(true);
+    store.bots[0].workspace_mode = WorkspaceMode::Project;
+    let thread = &mut store.conversations[0];
+    thread.turns.push(Arc::new(serde_json::from_value(json!({
+        "id":"turn","prompt":"Coordinate","status":"running","started_at":1
+    }))?));
+    assert!(
+        store
+            .missing_workspace_mapping(&store.conversations[0], &coordinator)
+            .is_none()
+    );
+    assert!(workspace::plan_for_bot(&store, &store.conversations[0], &store.bots[1]).is_err());
+    let source = store.enqueue_task(&room, "turn", &coordinator, "Plan", None, TaskCaller::User)?;
+    let thread = &store.conversations[0];
+    let spec = LaunchSpec::new(&store, thread, thread.task(&source).unwrap())?;
+    let checked = spec.check(None, Some("Rules from SSH".into())).await?;
+    assert!(checked.spec.cross_environment);
+    let info: Value = serde_json::from_str(&checked.record("local"))?;
+    assert_eq!(info["coordination_only"], true);
+    assert!(info["project_root"].is_null());
+    assert_eq!(info["task_directory"], info["working_directory"]);
+    assert_eq!(info["project_rules"], "Rules from SSH");
+    assert_eq!(info["bot_rules"], "Coordinate this team");
+    assert!(
+        checked
+            .workspace
+            .digests(&["BOT.md".into()], None)
+            .await
+            .is_err()
+    );
+
+    // A stale or unrelated local mapping must not redirect the coordinator.
+    let other = tempfile::tempdir()?;
+    store.set_project_workspace_root(&project, LOCAL_PROFILE, other.path().to_str())?;
+    let start = store.begin_bound_task(&room, &source, None, &checked)?;
+    let mut evidence = delegate_action(&source, "@Worker", "Check");
+    if let WorkerAction::Delegate { evidence_files, .. } = &mut evidence {
+        evidence_files.push("BOT.md".into());
+    }
+    assert!(
+        store
+            .apply_worker_action(&room, &start.run_id, &evidence)
+            .is_err()
+    );
+    let text = delegate_action(&source, "@Worker", "Return a report");
+    let WorkerActionEffect::Delegated(id) =
+        store.apply_worker_action(&room, &start.run_id, &text)?
+    else {
+        panic!("expected a text handoff")
+    };
+    store.finish_run(&room, &start.run_id, BotRunStatus::Succeeded, None);
+    let thread = &store.conversations[0];
+    let next = thread.task(&id).unwrap();
+    assert_eq!(next.bot_id, worker);
+    assert!(thread.ready_to_start(next));
+    Ok(())
 }
 
 #[tokio::test]
