@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use gpui_kit::*;
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::VncViewer;
-use crate::vnc::Input;
+use super::{ViewerEvent, VncViewer};
+use crate::vnc::{Input, MAX_CLIPBOARD_BYTES};
 
 #[derive(Default)]
 pub(super) struct Controls {
@@ -35,12 +35,32 @@ impl Controls {
 }
 
 impl VncViewer {
-    fn send_control(&mut self, input: Input, cx: &mut Context<Self>) {
+    pub(super) fn send_control(&mut self, input: Input, cx: &mut Context<Self>) {
         if let Some(sender) = &self.input
             && let Err(TrySendError::Full(_)) = sender.try_send(input)
         {
-            self.fail("VNC 连接无法及时发送键盘或鼠标事件".into(), cx);
+            self.fail("VNC 连接无法及时发送输入事件".into(), cx);
         }
+    }
+
+    pub(super) fn send_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(clipboard_text) else {
+            self.show_notice("本地剪贴板中没有可发送的文本", cx);
+            return false;
+        };
+        let text = if text.contains('\r') {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text
+        };
+        if text.len() >= MAX_CLIPBOARD_BYTES
+            || text.len() + text.matches('\n').count() + 1 > MAX_CLIPBOARD_BYTES
+        {
+            self.show_notice("本地剪贴板文本超过 1 MiB，未发送", cx);
+            return false;
+        }
+        self.send_control(Input::Clipboard(text), cx);
+        true
     }
 
     fn send_motion(&self, input: Input) {
@@ -106,9 +126,13 @@ impl VncViewer {
             return;
         }
         let key = &event.keystroke;
-        if self.can_reconnect() && key.key == "enter" && !key.modifiers.modified() {
+        if key.key == "f11" && !key.modifiers.modified() && self.phase == super::Phase::Connected {
             if !event.is_held {
-                cx.emit(super::VncReconnectRequested);
+                cx.emit(ViewerEvent::ToggleFullscreen);
+            }
+        } else if self.can_reconnect() && key.key == "enter" && !key.modifiers.modified() {
+            if !event.is_held {
+                cx.emit(ViewerEvent::Reconnect);
             }
         } else if self.image.is_some() {
             let identity = key.key.to_ascii_lowercase();
@@ -127,6 +151,16 @@ impl VncViewer {
                 // AltGr can be reported as Ctrl+Alt when the key generated text.
                 modifiers.control = false;
                 modifiers.alt = false;
+            }
+            // Queue the clipboard ahead of the paste keystroke on the same stream.
+            if self.share_clipboard
+                && is_paste(&identity, modifiers)
+                && previous.is_none()
+                && !self.send_clipboard(cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
             }
             self.sync_modifiers(modifiers, cx);
             let input = Input::Key { keysym, down: true };
@@ -286,6 +320,28 @@ impl VncViewer {
     }
 }
 
+fn clipboard_text(item: ClipboardItem) -> Option<String> {
+    // ClipboardItem::text also converts copied files to their local path names.
+    item.into_entries().find_map(|entry| match entry {
+        ClipboardEntry::String(value) if !value.text.is_empty() && !value.text.contains('\0') => {
+            Some(value.into_text())
+        }
+        _ => None,
+    })
+}
+
+fn is_paste(key: &str, modifiers: Modifiers) -> bool {
+    !modifiers.alt
+        && match key {
+            "v" => {
+                (modifiers.control && !modifiers.platform)
+                    || (cfg!(target_os = "macos") && modifiers.platform && !modifiers.control)
+            }
+            "insert" => modifiers.shift && !modifiers.control && !modifiers.platform,
+            _ => false,
+        }
+}
+
 fn pointer(buttons: u8, (x, y): (u16, u16)) -> Input {
     Input::Pointer { buttons, x, y }
 }
@@ -405,7 +461,39 @@ fn printable(text: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Keystroke, keysym};
+    use super::{
+        ClipboardEntry, ClipboardItem, ExternalPaths, Keystroke, Modifiers, clipboard_text,
+        is_paste, keysym,
+    };
+
+    #[test]
+    fn clipboard_shares_only_plain_text() {
+        let files = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                vec!["private.txt".into()].into(),
+            ))],
+        };
+        assert_eq!(clipboard_text(files), None);
+        assert_eq!(
+            clipboard_text(ClipboardItem::new_string("a\0b".into())),
+            None
+        );
+        assert_eq!(
+            clipboard_text(ClipboardItem::new_string("文字".into())),
+            Some("文字".into())
+        );
+    }
+
+    #[test]
+    fn clipboard_is_only_sent_for_paste_shortcuts() {
+        assert!(is_paste("v", Modifiers::control()));
+        assert!(is_paste("v", Modifiers::control_shift()));
+        assert!(is_paste("insert", Modifiers::shift()));
+        assert!(!is_paste("c", Modifiers::control()));
+        assert!(!is_paste("v", Modifiers::default()));
+        assert!(!is_paste("v", Modifiers::control() | Modifiers::alt()));
+        assert!(!is_paste("insert", Modifiers::control()));
+    }
 
     #[test]
     fn keysyms_cover_navigation_shifted_characters_and_unicode() {

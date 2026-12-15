@@ -381,6 +381,12 @@ pub(super) const MAX_LEFT_WIDTH: Pixels = px(480.);
 pub(super) const MIN_RIGHT_WIDTH: Pixels = px(260.);
 pub(super) const MAX_RIGHT_WIDTH: Pixels = px(440.);
 
+// Keep the panel header, search box, a group title and one complete session
+// visible above the monitor, including at the largest UI font size.
+fn max_monitor_height(height: Pixels) -> Pixels {
+    (height - px(228.)).max(px(130.))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Split {
     Files,
@@ -398,6 +404,10 @@ impl Render for SplitDrag {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
+        let p = Palette::new(self.settings.light);
+        if let Some(viewer) = self.fullscreen_viewer(window, cx) {
+            return self.render_fullscreen_vnc(viewer, p, cx);
+        }
         let compact = size.width < px(900.);
         let narrow_right = size.width < px(1200.);
         if compact != self.compact {
@@ -406,7 +416,6 @@ impl Render for Workbench {
                 terminal.update(cx, |terminal, cx| terminal.set_compact(compact, cx));
             }
         }
-        let p = Palette::new(self.settings.light);
         let mono = Theme::global(cx).mono_font_family.clone();
         let font = Theme::global(cx).font_family.clone();
         if let Some(choice) = self.startup_choice {
@@ -445,9 +454,7 @@ impl Render for Workbench {
         let right = self
             .right_width
             .min((size.width - left_reserve - px(340.)).clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH));
-        let monitor_height = self
-            .monitor_height
-            .min((size.height - px(184.)).max(px(130.)));
+        let monitor_height = self.monitor_height.min(max_monitor_height(size.height));
         let center_width = size.width
             - if full_left { left } else { px(0.) }
             - if full_right {
@@ -630,7 +637,7 @@ impl Workbench {
                         }
                         Split::Monitor => {
                             this.monitor_height = (viewport.height - px(24.) - position.y)
-                                .clamp(px(130.), (viewport.height - px(184.)).max(px(130.)))
+                                .clamp(px(130.), max_monitor_height(viewport.height))
                         }
                         Split::Transfers(tab) => {
                             let height = viewport.height
@@ -1579,16 +1586,12 @@ impl Workbench {
                 },
             )
             .when_some(
-                tab.filter(|tab| matches!(tab.phase, Phase::Connecting | Phase::Connected))
-                    .and_then(Tab::vnc),
-                |bar, viewer| {
-                    let viewer = viewer.clone();
-                    bar.child(
-                        icon_tool("disconnect-vnc", IconName::X, "断开 VNC 连接", p).on_click(
-                            move |_, _, cx| viewer.update(cx, |viewer, cx| viewer.disconnect(cx)),
-                        ),
-                    )
-                },
+                tab.filter(|tab| {
+                    self.active_file_editor.is_none()
+                        && matches!(tab.phase, Phase::Connecting | Phase::Connected)
+                })
+                .and_then(Tab::vnc),
+                |bar, viewer| bar.child(self.vnc_toolbar(viewer, p, cx)),
             )
     }
 
@@ -2038,11 +2041,16 @@ impl Workbench {
                     ),
             )
             .child(
-                div().px(px(8.)).pt(px(7.)).pb(px(4.)).child(
-                    input(&self.filter, "搜索会话", p)
-                        .prefix(icon(IconName::Search, 14., p.dim))
-                        .text_size(ui_text(13.)),
-                ),
+                div()
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .pt(px(7.))
+                    .pb(px(4.))
+                    .child(
+                        input(&self.filter, "搜索会话", p)
+                            .prefix(icon(IconName::Search, 14., p.dim))
+                            .text_size(ui_text(13.)),
+                    ),
             )
             .child(
                 col()
@@ -2081,11 +2089,15 @@ impl Workbench {
                                 )
                             })
                             .unwrap_or_default();
+                        // Only the list can shrink. Otherwise each group's children
+                        // paint past its bottom and overlap the following header.
                         col()
+                            .flex_shrink_0()
                             .child(
                                 row()
                                     .id(SharedString::from(key))
                                     .h(px(27.))
+                                    .flex_shrink_0()
                                     .gap(px(5.))
                                     .px(px(6.))
                                     .text_size(ui_text(11.))
@@ -2103,7 +2115,11 @@ impl Workbench {
                                     ))
                                     .when(linked, |el| el.child(icon(IconName::Link, 12., p.dim)))
                                     .child(
-                                        div().flex_1().truncate().child(format!("{title}{sync}")),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("{title}{sync}")),
                                     )
                                     .child(
                                         div()
@@ -2178,6 +2194,8 @@ impl Workbench {
             .id(SharedString::from(format!("saved:{}", profile.id)))
             .group("saved-session")
             .h(px(38.))
+            .min_h(ui_text(36.))
+            .flex_shrink_0()
             .gap(px(7.))
             .rounded(px(5.))
             .pl(px(9.))

@@ -1,3 +1,5 @@
+mod clipboard;
+
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_UPDATE_PIXELS: usize = 2 * MAX_FRAME_PIXELS;
 const MAX_NAME_BYTES: usize = 64 * 1024;
 const MAX_REASON_BYTES: usize = 4096;
-const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const RFB_33: &[u8; 12] = b"RFB 003.003\n";
 const RFB_37: &[u8; 12] = b"RFB 003.007\n";
@@ -29,6 +31,8 @@ const VNC_AUTH: u8 = 2;
 const RAW: i32 = 0;
 const COPY_RECT: i32 = 1;
 const DESKTOP_SIZE: i32 = -223;
+const EXTENDED_DESKTOP_SIZE: i32 = -308;
+const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ceu32 as i32;
 
 // SetPixelFormat for 32-bit, little-endian, true-color BGRX on the wire.
 const SET_PIXEL_FORMAT: [u8; 20] = [
@@ -69,8 +73,54 @@ impl FrameSnapshot {
 }
 
 pub enum Input {
-    Key { keysym: u32, down: bool },
-    Pointer { buttons: u8, x: u16, y: u16 },
+    Key {
+        keysym: u32,
+        down: bool,
+    },
+    Pointer {
+        buttons: u8,
+        x: u16,
+        y: u16,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+        screen: Screen,
+    },
+    Clipboard(String),
+    ResetClipboard {
+        enabled: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    id: u32,
+    flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Fixed,
+    Single(Screen),
+    Multiple,
+}
+
+// Unlike frames, these events must not be overwritten by a newer update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Desktop {
+        width: u16,
+        height: u16,
+        layout: Layout,
+    },
+    Notice(&'static str),
+    Clipboard(String),
+}
+
+enum Request {
+    Update([u8; 10]),
+    Clipboard(clipboard::Message),
 }
 
 pub async fn probe(host: &str, port: u16, password: Option<&str>) -> Result<()> {
@@ -84,10 +134,11 @@ pub async fn run(
     password: Option<&str>,
     input: mpsc::Receiver<Input>,
     status: watch::Sender<Status>,
+    events: mpsc::Sender<Event>,
 ) -> Result<()> {
     tokio::select! {
         _ = status.closed() => Ok(()),
-        result = run_session(host, port, password, input, &status) => result,
+        result = run_session(host, port, password, input, &status, events) => result,
     }
 }
 
@@ -97,23 +148,38 @@ async fn run_session(
     password: Option<&str>,
     input: mpsc::Receiver<Input>,
     status: &watch::Sender<Status>,
+    events: mpsc::Sender<Event>,
 ) -> Result<()> {
     let (mut stream, width, height) = connect(host, port, password).await?;
     let mut setup = Vec::from(SET_PIXEL_FORMAT);
-    setup.extend_from_slice(&[2, 0, 0, 3]); // SetEncodings
-    for encoding in [COPY_RECT, RAW, DESKTOP_SIZE] {
+    let encodings = [
+        COPY_RECT,
+        RAW,
+        DESKTOP_SIZE,
+        EXTENDED_DESKTOP_SIZE,
+        EXTENDED_CLIPBOARD,
+    ];
+    setup.extend_from_slice(&[2, 0, 0, encodings.len() as u8]); // SetEncodings
+    for encoding in encodings {
         setup.extend_from_slice(&encoding.to_be_bytes());
     }
     setup.extend_from_slice(&update_request(width, height, false));
     write_message(&mut stream, &setup).await?;
     status.send_replace(Status::Connected);
+    events
+        .send(Event::Desktop {
+            width,
+            height,
+            layout: Layout::Fixed,
+        })
+        .await?;
 
     let (reader, writer) = stream.into_split();
     let (requests, request_rx) = mpsc::channel(1);
     let frame = Frame::new(width, height)?;
     tokio::select! {
-        result = read_updates(BufReader::new(reader), frame, requests, status) => result,
-        result = write_events(writer, input, request_rx) => result,
+        result = read_updates(BufReader::new(reader), frame, requests, status, &events) => result,
+        result = write_events(writer, input, request_rx, &events) => result,
     }
 }
 
@@ -274,10 +340,15 @@ impl Frame {
         })
     }
 
-    async fn read_rectangles(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<Update> {
+    async fn read_rectangles(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Update> {
         stream.read_u8().await?; // Padding.
         let rectangles = stream.read_u16().await?;
         let mut update_pixels = 0;
+        let mut update = Update::Empty;
         for index in 0..rectangles {
             let destination = Rectangle {
                 x: usize::from(stream.read_u16().await?),
@@ -289,12 +360,52 @@ impl Frame {
             if encoding == DESKTOP_SIZE {
                 ensure!(index + 1 == rectangles, "VNC DesktopSize 必须位于更新末尾");
                 *self = Self::new(destination.width as u16, destination.height as u16)?;
+                events
+                    .send(Event::Desktop {
+                        width: self.width,
+                        height: self.height,
+                        layout: Layout::Fixed,
+                    })
+                    .await?;
                 return Ok(Update::Resized);
+            }
+            if encoding == EXTENDED_DESKTOP_SIZE {
+                let layout = read_layout(stream).await?;
+                // The rest of a rejected reply (including its size) is undefined.
+                if !matches!(update, Update::Drawn) {
+                    update = Update::Layout;
+                }
+                if destination.x == 1 && destination.y != 0 {
+                    events
+                        .send(Event::Notice(match destination.y {
+                            1 => "VNC 服务端禁止更改分辨率",
+                            2 => "VNC 服务端资源不足，无法更改分辨率",
+                            3 => "VNC 服务端不支持该分辨率或屏幕布局",
+                            4 => "分辨率请求已转交远程系统，正在等待更新",
+                            _ => "VNC 服务端拒绝了分辨率请求",
+                        }))
+                        .await?;
+                    continue;
+                }
+                let (width, height) = (destination.width as u16, destination.height as u16);
+                if (width, height) != (self.width, self.height) {
+                    *self = Self::new(width, height)?;
+                    update = Update::Drawn;
+                }
+                events
+                    .send(Event::Desktop {
+                        width,
+                        height,
+                        layout,
+                    })
+                    .await?;
+                continue;
             }
 
             destination.validate(self.width, self.height)?;
             update_pixels += destination.width * destination.height;
             ensure!(update_pixels <= MAX_UPDATE_PIXELS, "VNC 帧更新超出大小限制");
+            update = Update::Drawn;
             match encoding {
                 RAW => {
                     for y in 0..destination.height {
@@ -328,11 +439,7 @@ impl Frame {
                 _ => bail!("VNC 服务器发送了不受支持的帧编码（{encoding}）"),
             }
         }
-        Ok(if update_pixels > 0 {
-            Update::Drawn
-        } else {
-            Update::Empty
-        })
+        Ok(update)
     }
 }
 
@@ -365,14 +472,42 @@ impl Rectangle {
 enum Update {
     Drawn,
     Resized,
+    Layout,
     Empty,
+}
+
+async fn read_layout(stream: &mut (impl AsyncRead + Unpin)) -> Result<Layout> {
+    let count = stream.read_u8().await?;
+    discard_bytes(stream, 3).await?;
+    if count != 1 {
+        discard_bytes(stream, usize::from(count) * 16).await?;
+        return Ok(Layout::Multiple);
+    }
+    let id = stream.read_u32().await?;
+    discard_bytes(stream, 8).await?; // screen position and size
+    let flags = stream.read_u32().await?;
+    Ok(Layout::Single(Screen { id, flags }))
+}
+
+fn set_desktop_size(width: u16, height: u16, screen: Screen) -> [u8; 24] {
+    let mut request = [0; 24];
+    request[0] = 251;
+    request[2..4].copy_from_slice(&width.to_be_bytes());
+    request[4..6].copy_from_slice(&height.to_be_bytes());
+    request[6] = 1;
+    request[8..12].copy_from_slice(&screen.id.to_be_bytes());
+    request[16..18].copy_from_slice(&width.to_be_bytes());
+    request[18..20].copy_from_slice(&height.to_be_bytes());
+    request[20..24].copy_from_slice(&screen.flags.to_be_bytes());
+    request
 }
 
 async fn read_updates(
     mut stream: impl AsyncRead + Unpin,
     mut frame: Frame,
-    requests: mpsc::Sender<[u8; 10]>,
+    requests: mpsc::Sender<Request>,
     status: &watch::Sender<Status>,
+    events: &mpsc::Sender<Event>,
 ) -> Result<()> {
     let mut incremental = false;
     loop {
@@ -384,22 +519,27 @@ async fn read_updates(
         };
         let update = timeout(
             MESSAGE_TIMEOUT,
-            read_message(&mut stream, &mut frame, message),
+            read_message(&mut stream, &mut frame, message, events, &requests),
         )
         .await
         .context("读取 VNC 消息超时")?
         .context("读取 VNC 消息失败")?;
         if let Some(update) = update {
             match update {
-                Update::Drawn => incremental = true,
+                // A non-incremental request would trigger another ExtendedDesktopSize.
+                Update::Drawn | Update::Layout => incremental = true,
                 Update::Resized => incremental = false,
                 Update::Empty => {}
             }
-            if !matches!(update, Update::Empty) {
+            if matches!(update, Update::Drawn | Update::Resized) {
                 status.send_replace(Status::Frame(FrameSnapshot::new(frame.clone())));
             }
             if requests
-                .send(update_request(frame.width, frame.height, incremental))
+                .send(Request::Update(update_request(
+                    frame.width,
+                    frame.height,
+                    incremental,
+                )))
                 .await
                 .is_err()
             {
@@ -413,9 +553,11 @@ async fn read_message(
     stream: &mut (impl AsyncRead + Unpin),
     frame: &mut Frame,
     message: u8,
+    events: &mpsc::Sender<Event>,
+    requests: &mpsc::Sender<Request>,
 ) -> Result<Option<Update>> {
     match message {
-        0 => return frame.read_rectangles(stream).await.map(Some),
+        0 => return frame.read_rectangles(stream, events).await.map(Some),
         1 => {
             stream.read_u8().await?; // Padding.
             stream.read_u16().await?; // First color index.
@@ -424,9 +566,8 @@ async fn read_message(
         }
         2 => {} // Bell.
         3 => {
-            discard_bytes(stream, 3).await?;
-            let length = read_length(stream, MAX_CLIPBOARD_BYTES, "剪贴板消息").await?;
-            discard_bytes(stream, length).await?;
+            let message = clipboard::read(stream).await?;
+            requests.send(Request::Clipboard(message)).await?;
         }
         _ => bail!("VNC 服务器发送了不受支持的消息（{message}）"),
     }
@@ -443,15 +584,36 @@ fn update_request(width: u16, height: u16, incremental: bool) -> [u8; 10] {
 async fn write_events(
     mut stream: impl AsyncWrite + Unpin,
     mut input: mpsc::Receiver<Input>,
-    mut requests: mpsc::Receiver<[u8; 10]>,
+    mut requests: mpsc::Receiver<Request>,
+    events: &mpsc::Sender<Event>,
 ) -> Result<()> {
+    let mut clipboard = clipboard::Clipboard::default();
     loop {
         tokio::select! {
-            request = requests.recv() => {
-                let Some(request) = request else { return Ok(()) };
-                write_message(&mut stream, &request).await?;
-            }
+            // Complete protocol replies before acting on the next UI command.
+            // The reader queues at most one reply and runs in this same task.
+            biased;
+            request = requests.recv() => match request {
+                Some(Request::Update(request)) => write_message(&mut stream, &request).await?,
+                Some(Request::Clipboard(message)) => {
+                    if let Some(reply) = clipboard.receive(message, events).await? {
+                        write_message(&mut stream, &reply).await?;
+                    }
+                }
+                None => return Ok(()),
+            },
             event = input.recv() => match event {
+                Some(Input::Resize { width, height, screen }) => {
+                    frame_pixels(width, height)?;
+                    write_message(&mut stream, &set_desktop_size(width, height, screen)).await?;
+                }
+                Some(Input::Clipboard(text)) => {
+                    if !clipboard.disabled {
+                        let message = clipboard.offer(&text)?;
+                        write_message(&mut stream, &message).await?;
+                    }
+                }
+                Some(Input::ResetClipboard { enabled }) => clipboard.reset(enabled),
                 Some(Input::Key { keysym, down }) => {
                     let mut message = [4, u8::from(down), 0, 0, 0, 0, 0, 0];
                     message[4..8].copy_from_slice(&keysym.to_be_bytes());

@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.2.26"
+version = "0.2.27"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -894,6 +894,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "encoding_rs",
+ "flate2",
  "glob",
  "gpui-kit",
  "gpui-pre-reqwest",

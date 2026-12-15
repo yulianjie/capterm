@@ -54,7 +54,10 @@ async fn expect_setup(stream: &mut TcpStream, width: u16, height: u16) {
     .await;
     expect_message(
         stream,
-        &[2, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 255, 255, 255, 33],
+        &[
+            2, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 255, 255, 255, 33, 255, 255, 254, 204, 192, 161,
+            229, 206,
+        ],
     )
     .await;
     let [w0, w1] = width.to_be_bytes();
@@ -103,6 +106,7 @@ async fn receives_pixels_and_sends_input_during_a_partial_update() {
                 .await
                 .unwrap();
             stream.write_all(&[1, 2, 3, 9, 4, 5, 6, 0]).await.unwrap();
+            expect_message(&mut stream, &[6, 0, 0, 0, 0, 0, 0, 2, b'h', b'i']).await;
             expect_message(&mut stream, &[4, 1, 0, 0, 0, 0, 255, 13]).await;
             expect_message(&mut stream, &[4, 0, 0, 0, 0, 0, 255, 13]).await;
             expect_message(&mut stream, &[5, 1, 0, 1, 0, 2]).await;
@@ -132,10 +136,13 @@ async fn receives_pixels_and_sends_input_during_a_partial_update() {
         async move |port| {
             let (input, receiver) = mpsc::channel(4);
             let (status, mut frames) = watch::channel(Status::Connecting);
-            let (result, ()) =
-                tokio::join!(run("127.0.0.1", port, None, receiver, status), async {
+            let (events, mut rx) = mpsc::channel(4);
+            let (result, ()) = tokio::join!(
+                run("127.0.0.1", port, None, receiver, status, events),
+                async {
                     frames.changed().await.unwrap();
                     assert!(matches!(&*frames.borrow_and_update(), Status::Connected));
+                    input.send(Input::Clipboard("hi".into())).await.unwrap();
                     input
                         .send(Input::Key {
                             keysym: 0xff0d,
@@ -160,6 +167,15 @@ async fn receives_pixels_and_sends_input_during_a_partial_update() {
                         .unwrap();
 
                     let full = next_frame(&mut frames).await;
+                    assert_eq!(
+                        rx.recv().await,
+                        Some(Event::Desktop {
+                            width: 2,
+                            height: 3,
+                            layout: Layout::Fixed
+                        })
+                    );
+                    assert_eq!(rx.recv().await, Some(Event::Clipboard("ok".into())));
                     assert_eq!((full.width, full.height), (2, 3));
                     assert_eq!(
                         full.bgra,
@@ -178,7 +194,8 @@ async fn receives_pixels_and_sends_input_during_a_partial_update() {
                     assert_eq!((resized.width, resized.height), (1, 2));
                     assert_eq!(resized.bgra, [0, 0, 0, 255, 0, 0, 0, 255]);
                     observed.send(3).await.unwrap();
-                });
+                }
+            );
             result.unwrap();
         },
     )
@@ -312,7 +329,8 @@ async fn rejects_frames_and_rectangles_that_exceed_bounds() {
         async |port| {
             let (_input, receiver) = mpsc::channel(1);
             let (status, _receiver) = watch::channel(Status::Connecting);
-            let error = run("127.0.0.1", port, None, receiver, status)
+            let (events, _rx) = mpsc::channel(4);
+            let error = run("127.0.0.1", port, None, receiver, status, events)
                 .await
                 .unwrap_err();
             assert!(format!("{error:#}").contains("帧矩形超出桌面边界"));
@@ -340,11 +358,14 @@ async fn closing_the_input_stops_a_stalled_frame_read() {
         async move |port| {
             let (input, receiver) = mpsc::channel(1);
             let (status, _status_receiver) = watch::channel(Status::Connecting);
-            let (result, ()) =
-                tokio::join!(run("127.0.0.1", port, None, receiver, status), async {
+            let (events, _rx) = mpsc::channel(4);
+            let (result, ()) = tokio::join!(
+                run("127.0.0.1", port, None, receiver, status, events),
+                async {
                     stalled.await.unwrap();
                     drop(input);
-                });
+                }
+            );
             result.unwrap();
         },
     )
@@ -362,11 +383,129 @@ async fn dropping_the_status_receiver_stops_a_stalled_handshake() {
         async move |port| {
             let (_input, receiver) = mpsc::channel(1);
             let (status, status_receiver) = watch::channel(Status::Connecting);
-            let (result, ()) =
-                tokio::join!(run("127.0.0.1", port, None, receiver, status), async {
+            let (events, _rx) = mpsc::channel(4);
+            let (result, ()) = tokio::join!(
+                run("127.0.0.1", port, None, receiver, status, events),
+                async {
                     connected.await.unwrap();
                     drop(status_receiver);
-                });
+                }
+            );
+            result.unwrap();
+        },
+    )
+    .await;
+}
+
+fn layout_rect(width: u16, height: u16, reason: u16, result: u16) -> Vec<u8> {
+    let mut bytes = vec![0, 0, 0, 1];
+    for value in [reason, result, width, height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&(-308i32).to_be_bytes());
+    bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[0x80, 0, 0, 5]);
+    bytes
+}
+
+#[tokio::test]
+async fn negotiates_resolution_and_keeps_the_desktop_on_rejection() {
+    let (done, wait) = oneshot::channel();
+    exchange(
+        async move |mut stream| {
+            accept_none_38(&mut stream, 640, 480).await;
+            expect_setup(&mut stream, 640, 480).await;
+            stream
+                .write_all(&layout_rect(640, 480, 0, 0))
+                .await
+                .unwrap();
+            expect_message(&mut stream, &[3, 1, 0, 0, 0, 0, 2, 128, 1, 224]).await;
+            for (w, h, result) in [(2560u16, 1440u16, 0), (3840, 2160, 1), (3840, 2160, 0)] {
+                let [a, b] = w.to_be_bytes();
+                let [c, d] = h.to_be_bytes();
+                expect_message(
+                    &mut stream,
+                    &[
+                        251, 0, a, b, c, d, 1, 0, 0, 0, 0, 42, 0, 0, 0, 0, a, b, c, d, 0x80, 0, 0,
+                        5,
+                    ],
+                )
+                .await;
+                let (reply, current) = if result == 0 {
+                    (layout_rect(w, h, 1, result), (w, h))
+                } else {
+                    (layout_rect(0, 0, 1, result), (2560, 1440))
+                };
+                stream.write_all(&reply).await.unwrap();
+                expect_message(&mut stream, &update_request(current.0, current.1, true)).await;
+            }
+            // A raw rectangle at the last pixel of the 4K frame.
+            stream
+                .write_all(&[
+                    0, 0, 0, 1, 14, 255, 8, 111, 0, 1, 0, 1, 0, 0, 0, 0, 1, 2, 3, 0,
+                ])
+                .await
+                .unwrap();
+            expect_message(&mut stream, &update_request(3840, 2160, true)).await;
+            wait.await.unwrap();
+        },
+        async move |port| {
+            let (input, receiver) = mpsc::channel(4);
+            let (status, mut frames) = watch::channel(Status::Connecting);
+            let (events, mut rx) = mpsc::channel(4);
+            let (result, ()) = tokio::join!(
+                run("127.0.0.1", port, None, receiver, status, events),
+                async {
+                    assert!(matches!(
+                        rx.recv().await,
+                        Some(Event::Desktop {
+                            layout: Layout::Fixed,
+                            ..
+                        })
+                    ));
+                    let Some(Event::Desktop {
+                        layout: Layout::Single(screen),
+                        ..
+                    }) = rx.recv().await
+                    else {
+                        panic!()
+                    };
+                    for (width, height, accepted) in
+                        [(2560, 1440, true), (3840, 2160, false), (3840, 2160, true)]
+                    {
+                        input
+                            .send(Input::Resize {
+                                width,
+                                height,
+                                screen,
+                            })
+                            .await
+                            .unwrap();
+                        if accepted {
+                            assert_eq!(
+                                rx.recv().await,
+                                Some(Event::Desktop {
+                                    width,
+                                    height,
+                                    layout: Layout::Single(screen)
+                                })
+                            );
+                        } else {
+                            assert!(matches!(rx.recv().await, Some(Event::Notice(_))));
+                        }
+                    }
+                    loop {
+                        let frame = next_frame(&mut frames).await;
+                        if frame.bgra.ends_with(&[1, 2, 3, 255]) {
+                            assert_eq!((frame.width, frame.height), (3840, 2160));
+                            break;
+                        }
+                    }
+                    done.send(()).unwrap();
+                }
+            );
             result.unwrap();
         },
     )

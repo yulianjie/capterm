@@ -46,7 +46,7 @@ use crate::telnet;
 use crate::terminal::highlight::{BUNDLED, LinuxHighlights};
 use crate::terminal::{ClipboardImage, TerminalCommand, TerminalSize, TerminalView};
 use files::{FileEvent, FilePane};
-use vnc_viewer::{VncPhaseChanged, VncReconnectRequested, VncViewer};
+use vnc_viewer::{ViewerEvent, VncViewer};
 
 const DRAFT_HINT: &str = "输入命令，Enter 发送，↑ 调出历史";
 const SENDER_HISTORY_LIMIT: usize = 200;
@@ -205,7 +205,7 @@ enum TabContent {
     Terminal(TerminalTab),
     Vnc {
         viewer: Entity<VncViewer>,
-        _subscriptions: [Subscription; 2],
+        _subscription: Subscription,
     },
 }
 
@@ -393,6 +393,7 @@ struct Workbench {
     left_visible: bool,
     right_visible: bool,
     focus_mode: bool,
+    vnc_fullscreen: Option<vnc_viewer::Fullscreen>,
     left_width: Pixels,
     right_width: Pixels,
     monitor_height: Pixels,
@@ -520,6 +521,7 @@ impl Workbench {
             left_visible: true,
             right_visible: true,
             focus_mode: false,
+            vnc_fullscreen: None,
             monitor_height: px(424.),
             collapsed_groups: HashSet::new(),
             drawer: None,
@@ -1337,22 +1339,33 @@ impl Workbench {
         let id = self.new_id();
         let content = if matches!(session, Session::Vnc(_)) {
             let viewer = cx.new(|cx| VncViewer::new(self.runtime.handle().clone(), cx));
-            let status = cx.subscribe(&viewer, move |this, viewer, _: &VncPhaseChanged, cx| {
-                if let Some(tab) = this.tab_mut(id) {
-                    tab.phase = viewer.read(cx).phase();
-                    cx.notify();
-                }
-            });
-            let retry = cx.subscribe_in(
+            let subscription = cx.subscribe_in(
                 &viewer,
                 window,
-                move |this, _, _: &VncReconnectRequested, window, cx| {
-                    this.request_reconnect(id, window, cx);
+                move |this, viewer, event: &ViewerEvent, window, cx| match event {
+                    ViewerEvent::Changed => {
+                        if let Some(tab) = this.tab_mut(id) {
+                            tab.phase = viewer.read(cx).phase();
+                            cx.notify();
+                        }
+                    }
+                    ViewerEvent::Reconnect => this.request_reconnect(id, window, cx),
+                    ViewerEvent::ToggleFullscreen => this.toggle_vnc_fullscreen(id, window, cx),
+                    ViewerEvent::Clipboard(text) => {
+                        if this.active == Some(id)
+                            && !this.bot_mode
+                            && this.active_file_editor.is_none()
+                            && window.is_window_active()
+                            && viewer.read(cx).is_focused(window)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        }
+                    }
                 },
             );
             TabContent::Vnc {
                 viewer,
-                _subscriptions: [status, retry],
+                _subscription: subscription,
             }
         } else {
             TabContent::Terminal(self.build_shell_tab(id, &session, window, cx))

@@ -311,6 +311,14 @@ impl Workbench {
         if self.startup_choice.is_some() {
             return false;
         }
+        if self.vnc_fullscreen.is_some() {
+            if key.key == "escape" && !key.modifiers.modified() {
+                self.exit_vnc_fullscreen(window, cx);
+                return true;
+            }
+            // Leave the rest of the keyboard to the remote desktop.
+            return false;
+        }
         let action = self.settings.shortcuts.action(key);
         if action == Some(ShortcutAction::ToggleBot) {
             self.set_bot_mode(!self.bot_mode, window, cx);

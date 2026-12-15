@@ -1,4 +1,6 @@
 mod input;
+mod toolbar;
+pub(super) use toolbar::Fullscreen;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,10 +15,14 @@ use tokio::sync::{mpsc, watch};
 
 use super::Phase;
 use super::ui::{Palette, col, primary};
-use crate::vnc::{self, Frame, Input, Status};
+use crate::vnc::{self, Frame, Input, Layout, Status};
 
-pub(super) struct VncPhaseChanged;
-pub(super) struct VncReconnectRequested;
+pub(super) enum ViewerEvent {
+    Changed,
+    Reconnect,
+    ToggleFullscreen,
+    Clipboard(String),
+}
 
 pub(super) struct VncViewer {
     runtime: Handle,
@@ -25,6 +31,12 @@ pub(super) struct VncViewer {
     error: Option<String>,
     transport: Option<tokio::task::AbortHandle>,
     status_task: Option<Task<()>>,
+    desktop: Option<(u16, u16)>,
+    original_size: Option<(u16, u16)>,
+    layout: Layout,
+    share_clipboard: bool,
+    notice: Option<&'static str>,
+    notice_timer: Option<Task<()>>,
     input: Option<mpsc::Sender<Input>>,
     controls: input::Controls,
     pending_frame: Option<Frame>,
@@ -39,8 +51,7 @@ struct DisplayedFrame {
     height: u16,
 }
 
-impl EventEmitter<VncPhaseChanged> for VncViewer {}
-impl EventEmitter<VncReconnectRequested> for VncViewer {}
+impl EventEmitter<ViewerEvent> for VncViewer {}
 
 impl VncViewer {
     pub(super) fn new(runtime: Handle, cx: &mut Context<Self>) -> Self {
@@ -52,6 +63,12 @@ impl VncViewer {
             error: None,
             transport: None,
             status_task: None,
+            desktop: None,
+            original_size: None,
+            layout: Layout::Fixed,
+            share_clipboard: true,
+            notice: None,
+            notice_timer: None,
             input: None,
             controls: input::Controls::default(),
             pending_frame: None,
@@ -86,18 +103,38 @@ impl VncViewer {
 
         let (input, receiver) = mpsc::channel(256);
         let (status, mut updates) = watch::channel(Status::Connecting);
+        let (events, mut event_rx) = mpsc::channel(8);
         self.input = Some(input);
+        if !self.share_clipboard {
+            self.send_control(Input::ResetClipboard { enabled: false }, cx);
+        }
         self.transport = Some(
             self.runtime
                 .spawn(async move {
-                    let result =
-                        vnc::run(&host, port, password.as_deref(), receiver, status.clone()).await;
+                    let result = vnc::run(
+                        &host,
+                        port,
+                        password.as_deref(),
+                        receiver,
+                        status.clone(),
+                        events,
+                    )
+                    .await;
                     status.send_replace(Status::Closed(result.err().map(|err| format!("{err:#}"))));
                 })
                 .abort_handle(),
         );
         self.status_task = Some(cx.spawn(async move |viewer, cx| {
-            while updates.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    Some(event) = event_rx.recv() => {
+                        if viewer.update(cx, |viewer, cx| viewer.handle_event(event, cx)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    changed = updates.changed() => if changed.is_err() { break; }
+                }
                 let status = updates.borrow_and_update().clone();
                 let closed = matches!(status, Status::Closed(_));
                 if viewer
@@ -122,6 +159,46 @@ impl VncViewer {
 
     pub(super) fn release_input(&mut self, cx: &mut Context<Self>) {
         self.release_controls(cx);
+        self.send_control(
+            Input::ResetClipboard {
+                enabled: self.share_clipboard,
+            },
+            cx,
+        );
+    }
+
+    fn handle_event(&mut self, event: vnc::Event, cx: &mut Context<Self>) {
+        match event {
+            vnc::Event::Desktop {
+                width,
+                height,
+                layout,
+            } => {
+                self.desktop = Some((width, height));
+                self.original_size.get_or_insert((width, height));
+                self.layout = layout;
+                cx.emit(ViewerEvent::Changed);
+            }
+            vnc::Event::Notice(message) => self.show_notice(message, cx),
+            vnc::Event::Clipboard(text) if self.share_clipboard => {
+                cx.emit(ViewerEvent::Clipboard(text));
+            }
+            _ => {}
+        }
+    }
+
+    fn show_notice(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.notice = Some(message);
+        self.notice_timer = Some(cx.spawn(async |viewer, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                viewer.notice = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn update_status(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -141,7 +218,7 @@ impl VncViewer {
     fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
         if self.phase != phase {
             self.phase = phase;
-            cx.emit(VncPhaseChanged);
+            cx.emit(ViewerEvent::Changed);
         }
         cx.notify();
     }
@@ -157,6 +234,11 @@ impl VncViewer {
 
     fn stop_transport(&mut self) {
         self.input = None;
+        self.desktop = None;
+        self.original_size = None;
+        self.layout = Layout::Fixed;
+        self.notice = None;
+        self.notice_timer = None;
         self.controls = input::Controls::default();
         if let Some(task) = self.transport.take() {
             task.abort();
@@ -291,7 +373,7 @@ impl VncViewer {
             .when(self.can_reconnect(), |body| {
                 body.child(
                     primary("vnc-reconnect", "重新连接", palette)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(VncReconnectRequested))),
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ViewerEvent::Reconnect))),
                 )
             })
     }
@@ -330,6 +412,7 @@ impl Render for VncViewer {
         let palette = Palette::new(!Theme::global(cx).is_dark());
         let mut viewport = div()
             .id("vnc-desktop")
+            .relative()
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -361,7 +444,27 @@ impl Render for VncViewer {
                 .bg(palette.base)
                 .child(self.render_status(palette, cx));
         }
-        viewport
+        viewport.when_some(self.notice, |el, notice| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left(px(12.))
+                    .right(px(12.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .rounded_md()
+                            .bg(palette.panel)
+                            .text_color(palette.ink)
+                            .px(px(12.))
+                            .py(px(6.))
+                            .shadow_md()
+                            .child(notice),
+                    ),
+            )
+        })
     }
 }
 
@@ -410,6 +513,22 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::{Bounds, Viewport, point, px, size};
+
+    #[test]
+    fn scaled_desktops_map_input_to_remote_pixels() {
+        let container = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        for (width, height) in [(2560, 1440), (3840, 2160)] {
+            let view = Viewport::fit(container, width, height).unwrap();
+            assert_eq!(
+                view.position(point(px(640.), px(360.)), false),
+                Some((width / 2, height / 2))
+            );
+            assert_eq!(
+                view.position(point(px(1279.9), px(719.9)), false),
+                Some((width - 1, height - 1))
+            );
+        }
+    }
 
     #[test]
     fn pointer_uses_fitted_image_coordinates() {
