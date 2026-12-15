@@ -120,6 +120,184 @@ async fn canonical_folder_prevents_escaping_and_compares_actual_writer_directori
 }
 
 #[tokio::test]
+async fn project_tasks_reserve_independent_paths_across_conversations() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cli = tempfile::tempdir()?;
+    let path = root.path().to_str().unwrap();
+    std::fs::create_dir_all(root.path().join(".rsi/op-1"))?;
+    let mut store = BotStore::default();
+    let project = store.create_project("Ops", LOCAL_PROFILE, path, Default::default())?;
+    let bot = local_bot(&mut store, "Runner")?;
+    store.bots[0].working_dir = cli.path().to_str().unwrap().into();
+    let mut jobs = Vec::new();
+    for (i, scope) in [
+        json!([".rsi/op-1/", "shared/index.md"]),
+        json!([".rsi/op-10"]),
+        json!([".rsi/op-1/results.json"]),
+        json!([".rsi/op-2", "shared/index.md"]),
+        json!([]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let room = store.create_conversation_in_project(&project, &format!("Op {i}"))?;
+        let thread = store
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .unwrap();
+        thread.turns.push(Arc::new(serde_json::from_value(json!({
+            "id":"turn","prompt":"Prepare","status":"running","started_at":1
+        }))?));
+        let assignment = serde_json::from_value(json!({
+            "bot_id":bot,"task":"Prepare","model":null,"depends_on":[],"work_paths":scope
+        }))?;
+        let task = store.enqueue_planned(&room, "turn", &assignment)?;
+        jobs.push((room, task));
+    }
+    let mut store: BotStore = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+    let mut work = Vec::new();
+    let first_room = jobs[0].0.clone();
+    let mut first_run = String::new();
+    for (room, id) in jobs {
+        let thread = store.conversations.iter().find(|r| r.id == room).unwrap();
+        let checked = LaunchSpec::new(&store, thread, thread.task(&id).unwrap())?
+            .check(None, None)
+            .await?;
+        let blocker = store.workspace_blocker(&checked.workspace, |_| true);
+        if work.len() >= 2 {
+            let (owner, run, _) = blocker.context("overlap must queue")?;
+            assert_eq!(owner.id, first_room);
+            assert_eq!(run.id, first_run);
+            work.push(checked.workspace);
+            continue;
+        }
+        assert!(blocker.is_none());
+        let launch = store.begin_bound_task(&room, &id, None, &checked)?;
+        if work.is_empty() {
+            first_run = launch.run_id.clone();
+            let record: Value = serde_json::from_str(&checked.record("local"))?;
+            assert_eq!(
+                record["work_paths"],
+                json!([".rsi/op-1", "shared/index.md"])
+            );
+            assert_eq!(
+                record["task_directory"],
+                local_text(&root.path().canonicalize()?)?
+            );
+            assert_eq!(record["working_directory"], local_text(cli.path())?);
+            assert!(std::str::from_utf8(&launch.native.input)?.contains("work_paths"));
+        }
+        let run = store.run_mut(&room, &launch.run_id).unwrap();
+        let saved: ResolvedWorkspace =
+            serde_json::from_slice(&serde_json::to_vec(&run.workspace)?)?;
+        work.push(saved);
+    }
+    assert!(store.workspace_blocker(&work[2], |_| false).is_none());
+    assert!(store.finish_run(&first_room, &first_run, BotRunStatus::Succeeded, None));
+    assert!(store.workspace_blocker(&work[2], |_| true).is_none());
+    assert!(store.workspace_blocker(&work[3], |_| true).is_none());
+    // The other running worker still blocks a whole-project task.
+    assert!(store.workspace_blocker(&work[4], |_| true).is_some());
+    assert!(!work[0].conflicts_with(&work[1]));
+    assert!(work[0].conflicts_with(&work[2]));
+    assert!(work[2].conflicts_with(&work[0]));
+    assert!(
+        work[0]
+            .conflict_path(&work[3])
+            .unwrap()
+            .ends_with("shared/index.md")
+    );
+    assert!(work[4].conflicts_with(&work[1]));
+    let mut sub = example(path);
+    sub.task_dir = root.path().join(".rsi/op-1").to_str().unwrap().into();
+    let mut outside = ResolvedWorkspace::resolve(&sub, path, None).await?;
+    outside
+        .resolve_access(&work[1].work_paths, &FileDigests::new(), None)
+        .await;
+    assert!(outside.lock_project && outside.conflicts_with(&work[1]));
+    let mut other = work[1].clone();
+    other.work_paths = serde_json::from_value(json!([".rsi/OP-10"]))?;
+    assert_eq!(
+        other.conflicts_with(&work[1]),
+        cfg!(any(windows, target_os = "macos"))
+    );
+    other.plan.project_id = crate::bot::DEFAULT_PROJECT_ID.to_owned();
+    assert!(!other.conflicts_with(&work[4]));
+    assert!(!root.path().join(".rsi/op-10").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_reads_block_writers_but_can_be_shared_by_independent_tasks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().to_str().unwrap();
+    let base = ResolvedWorkspace::resolve(&example(path), path, None).await?;
+    let inputs = FileDigests::from([("data/input".into(), "digest".into())]);
+    let mut tasks = Vec::new();
+    for (name, reads) in [
+        ("out/1", true),
+        ("out/2", true),
+        ("data", false),
+        ("data/input", false),
+    ] {
+        let mut task = base.clone();
+        let paths = serde_json::from_value(json!([name]))?;
+        let files = if reads {
+            inputs.clone()
+        } else {
+            FileDigests::new()
+        };
+        task.resolve_access(&paths, &files, None).await;
+        tasks.push(task);
+    }
+    assert!(!tasks[0].conflicts_with(&tasks[1]));
+    assert!(tasks[0].conflicts_with(&tasks[2]));
+    assert!(tasks[3].conflicts_with(&tasks[0]));
+    tasks[2].read_only = true;
+    assert!(!tasks[0].conflicts_with(&tasks[2]));
+    assert!(tasks[2].conflicts_with(&tasks[3]));
+    tasks[3].read_only = true;
+    assert!(!tasks[2].conflicts_with(&tasks[3]));
+    tasks[1].plan.profile_id = "other-host".into();
+    assert!(!tasks[1].conflicts_with(&base));
+    let mut legacy = serde_json::to_value(&base)?;
+    assert!(legacy.get("work_paths").is_none());
+    legacy["read_only"] = json!(false);
+    assert!(serde_json::from_value::<ResolvedWorkspace>(legacy)?.conflicts_with(&tasks[0]));
+    Ok(())
+}
+
+#[test]
+fn work_paths_require_a_complete_explicit_declaration() -> Result<()> {
+    assert!(WorkPaths::direct("edit .rsi/op1, see .rsi/op2").is_empty());
+    assert!(WorkPaths::direct("work_paths=[\"only\"]\nmore text").is_empty());
+    assert_eq!(
+        WorkPaths::direct("@bot edit\nwork_paths=[\"op/a/\",\"op/a\"]").paths(),
+        ["op/a"]
+    );
+    for invalid in [
+        "../secret",
+        "/tmp",
+        "C:/tmp",
+        "a\\b",
+        "file/*",
+        "a//b",
+        "a/./b",
+        "",
+        "~",
+        "d/..",
+        "file\nname",
+    ] {
+        let paths: WorkPaths = serde_json::from_value(json!(["valid", invalid]))?;
+        assert!(paths.is_empty(), "{invalid}");
+    }
+    let paths: WorkPaths = serde_json::from_value(json!(vec!["a"; 17]))?;
+    assert!(paths.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn verified_inputs_bind_to_successful_producer_and_recheck_on_consumption() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("资料 K's");
@@ -305,7 +483,23 @@ async fn guest_workspace_paths_and_cross_environment_digests() -> Result<()> {
     tokio::fs::create_dir_all(&skill).await?;
     tokio::fs::write(skill.join("SKILL.md"), "skill marker").await?;
     let assistant_dir = scratch.guest_path(&assistant)?;
-    let guest = ResolvedWorkspace::resolve(&plan, &assistant_dir, None).await?;
+    let mut guest = ResolvedWorkspace::resolve(&plan, &assistant_dir, None).await?;
+    let mut alias = guest.clone();
+    let link = format!("{dir}/linked");
+    let script = format!("ln -s card.md {}", shell_quote(&guest.file_name(&link)));
+    wsl::query(&distro, &script, 4096).await?;
+    let indirect = serde_json::from_value(json!([link]))?;
+    alias
+        .resolve_access(&indirect, &FileDigests::new(), None)
+        .await;
+    assert!(alias.lock_project && alias.work_paths.is_empty());
+    let paths = serde_json::from_value(json!([file, format!("{dir}/out/new")]))?;
+    guest
+        .resolve_access(&paths, &FileDigests::new(), None)
+        .await;
+    assert_eq!(guest.work_paths, paths);
+    assert!(!guest.lock_project);
+    assert!(guest.conflicts_with(&alias));
     assert_eq!(guest.cli_dir, assistant_dir);
     let mut cli =
         crate::bot::BotCli::Custom.invocation("/bin/sh", None, None, false, Vec::new())?;

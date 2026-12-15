@@ -18,6 +18,58 @@ pub(crate) enum WorkspaceMode {
     ProjectSubdirectory,
 }
 
+/// An empty list always reserves the entire task directory. Never drop just
+/// the invalid parts of a declaration: that could omit a shared output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<Vec<String>>")]
+pub(crate) struct WorkPaths(Vec<String>);
+
+impl From<Option<Vec<String>>> for WorkPaths {
+    fn from(paths: Option<Vec<String>>) -> Self {
+        let mut paths = paths.unwrap_or_default();
+        if paths.len() > 16 || paths.iter().map(String::len).sum::<usize>() > 4096 {
+            return Self::default();
+        }
+        for path in &mut paths {
+            if path.ends_with('/') {
+                path.pop();
+            }
+            if path.starts_with('~')
+                || path.contains('\\')
+                || path.len() > 1024
+                || relative_subdirectory(path).is_err()
+            {
+                return Self::default();
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Self(paths)
+    }
+}
+
+impl WorkPaths {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn paths(&self) -> &[String] {
+        &self.0
+    }
+
+    // Direct mentions bypass the planner. Only an explicit last-line
+    // directive can narrow a user task, never a path mentioned in prose.
+    pub(super) fn direct(request: &str) -> Self {
+        request
+            .trim_end()
+            .lines()
+            .next_back()
+            .and_then(|line| line.trim().strip_prefix("work_paths="))
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WorkspacePlan {
     pub(crate) project_id: String,

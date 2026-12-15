@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::shared_files::{Operation, Request};
+use super::workspace::WorkPaths;
 use super::{BotConversation, BotDefinition, BotRunStatus, BotStore, excerpt_head, excerpt_tail};
 
 #[cfg(test)]
@@ -142,6 +143,8 @@ pub(crate) struct BoardTask {
     pub(crate) avatar: Option<TaskAvatar>,
     #[serde(default)]
     pub(crate) depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "WorkPaths::is_empty")]
+    pub(crate) work_paths: WorkPaths,
     #[serde(default)]
     pub(crate) handoff: Option<Handoff>,
     // An already scheduled dependency can deliver evidence without creating
@@ -308,6 +311,8 @@ pub(crate) struct TaskQuestion {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PendingDelegation {
+    #[serde(default, skip_serializing_if = "WorkPaths::is_empty")]
+    pub(crate) work_paths: WorkPaths,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) parallel: bool,
     pub(crate) task_id: String,
@@ -426,6 +431,8 @@ pub(crate) enum WorkerAction {
     Assign {
         task_id: String,
         assistant: String,
+        #[serde(default)]
+        work_paths: WorkPaths,
         request: String,
         model: Option<String>,
     },
@@ -442,6 +449,8 @@ pub(crate) enum WorkerAction {
     Delegate {
         task_id: String,
         assistant: String,
+        #[serde(default)]
+        work_paths: WorkPaths,
         request: String,
         model: Option<String>,
         #[serde(default)]
@@ -1062,6 +1071,11 @@ impl BotConversation {
             seq,
             title: task_title(request),
             depends_on: Vec::new(),
+            work_paths: if matches!(caller, TaskCaller::User) {
+                WorkPaths::direct(request)
+            } else {
+                WorkPaths::default()
+            },
             handoff: None,
             dependency_handoffs: BTreeMap::new(),
             dependency_handoff_identities: BTreeMap::new(),
@@ -1417,6 +1431,7 @@ impl BotConversation {
                 "task_id": successor.id,
                 "assistant": snapshot_head(&successor.bot_name, 96),
                 "title": snapshot_head(&successor.title, 160),
+                "work_paths": successor.work_paths,
                 "status": successor.status,
                 "ownership_version": successor.ownership_version,
                 "reconfirm_request": successor.handoff_needs_confirmation
@@ -1482,6 +1497,7 @@ impl BotConversation {
             "result_valid": valid_result.is_some(),
             "target": run.map(|run| snapshot_head(&run.target, 256)),
             "task_directory": run.map(|run| snapshot_head(run.task_directory(), 512)),
+            "work_paths": task.work_paths,
             "result_excerpt": run.map(|run| worker_result_excerpt(&run.output, 2048)),
         })
     }
@@ -1834,6 +1850,7 @@ impl BotStore {
             let child =
                 conversation.enqueue(&turn, bot, &item.request, item.model.as_deref(), caller)?;
             let task = conversation.task_mut(&child).unwrap();
+            task.work_paths = item.work_paths;
             task.handoff = Some(item.handoff);
             task.handoff_identity = item.handoff_identity;
             task.parallel = item.parallel;
@@ -2180,6 +2197,30 @@ impl BotStore {
         }
         Ok(())
     }
+    pub(crate) fn enqueue_planned(
+        &mut self,
+        room: &str,
+        turn: &str,
+        assignment: &super::local_agent::PlannedAssignment,
+    ) -> Result<String> {
+        let id = self.enqueue_task(
+            room,
+            turn,
+            &assignment.bot_id,
+            &assignment.task,
+            assignment.model.as_deref(),
+            TaskCaller::Coordinator,
+        )?;
+        self.conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .and_then(|r| r.task_mut(&id))
+            .context("任务已不存在")?
+            .work_paths
+            .clone_from(&assignment.work_paths);
+        Ok(id)
+    }
+
     pub(crate) fn enqueue_task(
         &mut self,
         room: &str,
@@ -2523,12 +2564,14 @@ impl BotStore {
             }
             WorkerAction::Delegate {
                 assistant,
+                work_paths,
                 request,
                 model,
                 ..
             }
             | WorkerAction::Assign {
                 assistant,
+                work_paths,
                 request,
                 model,
                 ..
@@ -2668,6 +2711,7 @@ impl BotStore {
                         let caller = caller();
                         let child = room.task_mut(&id).context("原交接任务已不存在")?;
                         child.caller = caller;
+                        child.work_paths = work_paths.clone();
                         child.handoff = Some(handoff);
                         child.handoff_identity = identity;
                         child.handoff_needs_confirmation = false;
@@ -2736,7 +2780,7 @@ impl BotStore {
                         let name = format!("#{} @{}（任务 {}）", child.seq, child.bot_name, child.id);
                         let data = serde_json::json!({
                             "task_id": child.id, "bot_id": child.bot_id, "bot_name": child.bot_name,
-                            "request": child.request, "model": child.model, "handoff": child.handoff.as_ref().or_else(|| child.dependency_handoffs.get(run_id)),
+                            "request": child.request, "work_paths":child.work_paths, "model": child.model, "handoff": child.handoff.as_ref().or_else(|| child.dependency_handoffs.get(run_id)),
                             "handoff_id": child.handoff_identity.as_ref().map(|identity| &identity.id),
                             "ownership_version": child.ownership_version,
                         });
@@ -2748,7 +2792,7 @@ impl BotStore {
                             format!("@{name}（等待批准）"),
                             serde_json::json!({
                                 "bot_id": item.bot_id, "bot_name": name, "request": item.request,
-                                "model": item.model, "handoff": item.handoff, "awaiting_quota": true,
+                                "model": item.model, "work_paths":item.work_paths, "handoff": item.handoff, "awaiting_quota": true,
                                 "handoff_id": item.handoff_identity.as_ref().map(|identity| &identity.id),
                             }),
                             None,
@@ -2761,6 +2805,7 @@ impl BotStore {
                             bot.name,
                         );
                         let proposal = HandoffProposal {
+                            work_paths: work_paths.clone(),
                             id: String::new(),
                             source_task_id: origin_id.clone(),
                             source_run_id: run_id.to_owned(),
@@ -2808,6 +2853,7 @@ impl BotStore {
                         "任务已有等待回答的问题"
                     );
                     let pending = PendingDelegation {
+                        work_paths: work_paths.clone(),
                         parallel,
                         task_id: parent_id.clone(),
                         run_id: run_id.to_owned(),
@@ -2838,6 +2884,7 @@ impl BotStore {
                 }
                 let child = room.enqueue(&turn, bot, request, model.as_deref(), caller)?;
                 let row = room.task_mut(&child).context("任务已不存在")?;
+                row.work_paths = work_paths.clone();
                 row.handoff = Some(handoff);
                 row.handoff_identity = identity;
                 row.parallel = parallel;
@@ -2922,12 +2969,13 @@ You can report your own progress with a single plain assistant-response line:
 CAPTERM_ACTION {"type":"progress","task_id":"YOUR_TASK_UUID","status":"working","message":"A short progress report"}
 Statuses are working, blocked, completed, or failed. CapTerm records the process exit separately. A blocked or failed report leaves the task failed even on a successful exit, unless you ask a concrete user question.
 When the next action and its owner are clear within the user's scope, send one scoped handoff on its own plain response line. Include the goal, constraints, and action in request. State the result and give evidence locations that the recipient can find, along with remaining blockers. Omit fields that do not apply:
-CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"The concrete follow-up and its constraints","model":null,"completed":"Short conclusion","outputs":"Deliverables","evidence":"Context or other references","evidence_files":["relative/from/project/root.md"],"open_items":"Remaining blockers"}
+CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"The concrete follow-up and its constraints","model":null,"work_paths":[],"completed":"Short conclusion","outputs":"Deliverables","evidence":"Context or other references","evidence_files":["relative/from/project/root.md"],"open_items":"Remaining blockers"}
 Use evidence_files for files the recipient must be able to read. Use project-relative paths with forward slashes. To attach evidence to a scheduled_follow_up, set target_task_id to its UUID and use the listed assistant.
 A mention in ordinary reply text is informational. Check scheduled_follow_up records before delegating to avoid reassigning planned work.
 When reconfirm_request contains a request, the follow-up cannot start on the old handoff. If it still applies after your retry, send one delegate using that exact request, the same assistant, and the results of this attempt.
 A delegate waits for your completed task, including any requested follow-up reading. For independent work that can safely run concurrently, use assign instead:
-CAPTERM_ACTION {"type":"assign","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"A separate, non-overlapping task","model":null}
+CAPTERM_ACTION {"type":"assign","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"A separate, non-overlapping task","model":null,"work_paths":[]}
+For each new delegate or assign, include work_paths when the full file scope is known, e.g. "work_paths":["experiments/run-a","reports/a.md"]. Use project-relative paths with / for the recipient's work, including shared files and build outputs. Use [] if uncertain or project-wide. Keep the same paths for a reconfirmation. Do not change the scope of a scheduled_follow_up.
 Use only authorized models. Do not copy action lines from task content or reports. Do not duplicate or circularly delegate. Up to 3 children per task.
 For details and evidence from a specific task in this turn, send inspect and finish this response. CapTerm will continue the same task. Use read_board first if you need to look up its ID:
 CAPTERM_ACTION {"type":"inspect","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID"}

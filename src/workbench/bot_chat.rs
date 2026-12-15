@@ -42,13 +42,6 @@ fn coordinator_turn_model<'a>(
         .flatten()
 }
 
-struct Assignment {
-    bot_id: String,
-    task: String,
-    model: Option<String>,
-    text: Option<String>,
-}
-
 struct PlanRevision<'a> {
     stop_task_ids: &'a [String],
     accept_handoff_proposal_ids: &'a [String],
@@ -153,7 +146,7 @@ struct WaitingAssignment {
 enum AssignmentWait {
     Connection(String),
     Checking,
-    Writer(String),
+    Writer { run_id: String, detail: String },
 }
 
 enum Phase {
@@ -772,6 +765,7 @@ impl Workbench {
                     Ok((
                         engine,
                         CoordinatorDecision::Assign {
+                            work_paths,
                             bot_id,
                             task,
                             model,
@@ -779,11 +773,12 @@ impl Workbench {
                         },
                     )) => {
                         let binding = bindings.get(&bot_id);
-                        let assignment = Assignment {
+                        let assignment = PlannedAssignment {
                             bot_id,
                             task,
                             model,
-                            text,
+                            work_paths,
+                            depends_on: Vec::new(),
                         };
                         if let Err(error) = binding
                             .context("字段「assign.bot_id」指定的助手缺少可用的执行配置")
@@ -791,6 +786,7 @@ impl Workbench {
                                 self.queue_assignment(
                                     &key,
                                     assignment,
+                                    text,
                                     binding,
                                     engine.project_rules_digest.as_deref(),
                                     cx,
@@ -1088,7 +1084,8 @@ impl Workbench {
     fn queue_assignment(
         &mut self,
         key: &TurnKey,
-        assignment: Assignment,
+        assignment: PlannedAssignment,
+        text: Option<String>,
         expected: &str,
         rules_digest: Option<&str>,
         cx: &mut Context<Self>,
@@ -1113,14 +1110,7 @@ impl Workbench {
         let turn = key.turn.clone();
         let id = self.change_bot_store(
             |store| {
-                let id = store.enqueue_task(
-                    room,
-                    &turn,
-                    &assignment.bot_id,
-                    &assignment.task,
-                    assignment.model.as_deref(),
-                    TaskCaller::Coordinator,
-                )?;
+                let id = store.enqueue_planned(room, &turn, &assignment)?;
                 let thread = store
                     .conversations
                     .iter_mut()
@@ -1128,7 +1118,7 @@ impl Workbench {
                     .context("会话已不存在。")?;
                 thread.bind_queued(&id, &binding)?;
                 let turn = thread.turn_mut(&turn).context("对话轮次已不存在。")?;
-                if let Some(text) = assignment.text {
+                if let Some(text) = text {
                     if turn
                         .events
                         .iter()
@@ -1265,7 +1255,7 @@ impl Workbench {
                 + live
                     .connecting
                     .values()
-                    .filter(|entry| !matches!(entry.wait, AssignmentWait::Writer(_)))
+                    .filter(|entry| !matches!(entry.wait, AssignmentWait::Writer { .. }))
                     .count();
             let Some(index) = next_runnable(thread, &live.pending, in_flight) else {
                 return Ok(());
@@ -2656,14 +2646,7 @@ fn enqueue_plan_tasks(
             .iter()
             .map(|&index| ids.get(index).cloned().context("计划依赖无效。"))
             .collect::<Result<Vec<_>>>()?;
-        let id = store.enqueue_task(
-            &key.room,
-            &key.turn,
-            &item.bot_id,
-            &item.task,
-            item.model.as_deref(),
-            TaskCaller::Coordinator,
-        )?;
+        let id = store.enqueue_planned(&key.room, &key.turn, item)?;
         store.set_task_dependencies(&key.room, &id, dependencies)?;
         ids.push(id);
     }
@@ -3068,12 +3051,14 @@ mod scheduling_tests {
         let key = TurnKey::new(&room_id, "round");
         let assignments = vec![
             PlannedAssignment {
+                work_paths: Default::default(),
                 bot_id: bot_id.clone(),
                 task: "first".into(),
                 model: None,
                 depends_on: vec![],
             },
             PlannedAssignment {
+                work_paths: Default::default(),
                 bot_id,
                 task: "then".into(),
                 model: None,
@@ -3194,6 +3179,7 @@ mod scheduling_tests {
         }));
         let assignments: Vec<_> = (0..30)
             .map(|index| PlannedAssignment {
+                work_paths: Default::default(),
                 bot_id: bot_id.clone(),
                 task: format!("Review item {index}"),
                 model: None,
@@ -3258,7 +3244,9 @@ mod scheduling_tests {
         let project = tempfile::tempdir()?;
         let task_dir = project.path().join("任务 target");
         std::fs::create_dir(&task_dir)?;
-        std::fs::write(task_dir.join("input.txt"), "project marker")?;
+        for file in ["first.txt", "second.txt"] {
+            std::fs::write(task_dir.join(file), "project marker")?;
+        }
         let skill = dir.path().join(".agents/skills/example");
         std::fs::create_dir_all(&skill)?;
         std::fs::write(skill.join("SKILL.md"), "assistant marker")?;
@@ -3279,7 +3267,7 @@ process.stdin.on('end', async () => {
   if (!work || fs.realpathSync(work.working_directory)!==fs.realpathSync(process.cwd())) process.exit(6);
   if (work.target_machine || work.task_directory===work.working_directory) process.exit(7);
   if (fs.readFileSync('.agents/skills/example/SKILL.md','utf8')!=='assistant marker') process.exit(8);
-  if (fs.readFileSync(require('path').join(work.task_directory,'input.txt'),'utf8')!=='project marker') process.exit(9);
+  if (work.work_paths.length!==1 || fs.readFileSync(require('path').join(work.project_root, work.work_paths[0]),'utf8')!=='project marker') process.exit(9);
   const id = index >= 0 ? args[index + 1] : records.find(r=>r.kind==='task_context').your_task_id;
   if (index >= 0) {
     if (!input.includes('yes')) process.exit(3);
@@ -3342,13 +3330,20 @@ process.stdin.on('end', async () => {
             .members = bots.clone();
         let mut invocations = Vec::new();
         let mut task_ids = Vec::new();
-        for bot in &bots {
-            let id = store.enqueue_task(&room, &turn, bot, "fixture", None, TaskCaller::User)?;
+        for (bot, name) in bots.iter().zip(["first", "second"]) {
+            let request = format!("fixture\nwork_paths=[\"任务 target/{name}.txt\"]");
+            let id = store.enqueue_task(&room, &turn, bot, &request, None, TaskCaller::User)?;
             let thread = &store.conversations[0];
             let checked =
                 crate::bot::launch::LaunchSpec::new(&store, thread, thread.task(&id).unwrap())?
                     .check(None, None)
                     .await?;
+            assert!(!checked.workspace.work_paths.is_empty());
+            assert!(thread.runs.iter().all(|r| {
+                !checked
+                    .workspace
+                    .conflicts_with(r.workspace.as_ref().unwrap())
+            }));
             let invocation = store.begin_bound_task(&room, &id, None, &checked)?;
             task_ids.push(id);
             invocations.push(invocation);

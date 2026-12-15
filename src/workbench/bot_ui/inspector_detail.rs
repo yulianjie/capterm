@@ -42,6 +42,7 @@ impl Workbench {
             .as_ref()
             .filter(|detail| issue_color.is_some() && !detail.trim().is_empty())
             .cloned()
+            .or_else(|| self.workspace_wait_detail(room, task))
             .or_else(|| {
                 task.question
                     .as_ref()
@@ -59,6 +60,12 @@ impl Workbench {
                 let path = self.bot_task_directory(bot, Some(room)).ok()?;
                 Some(panel_location(&self.bot_host_label(bot), &path))
             });
+        let scope = match run.and_then(|r| r.workspace.as_ref()) {
+            Some(work) if work.lock_project => Some("整个项目（路径核验未通过）".to_owned()),
+            Some(work) if !work.work_paths.is_empty() => Some(work.work_paths.paths().join("\n")),
+            None if !task.work_paths.is_empty() => Some(task.work_paths.paths().join("\n")),
+            _ => None,
+        };
         let cli_path = run
             .map(|r| r.working_dir.as_str())
             .or_else(|| bot.map(|b| b.working_dir.as_str()))
@@ -251,6 +258,14 @@ impl Workbench {
                         el.child(panel_metadata(
                             "任务目录",
                             copyable_text("bot-detail-location", "复制任务位置", path, |text| panel_mono(text, 11.5, p.ink)),
+                            52.,
+                            p,
+                        ))
+                    })
+                    .when_some(scope, |el, paths| {
+                        el.child(panel_metadata(
+                            "互斥范围",
+                            copyable_text("bot-detail-work-paths", "复制项目相对路径", paths, |text| panel_mono(text, 11.5, p.ink)),
                             52.,
                             p,
                         ))

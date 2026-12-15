@@ -11,10 +11,12 @@ use super::{
     BotConversation, BotStore, LOCAL_PROFILE,
     board::BoardTask,
     local_agent, shell_path, shell_quote,
-    workspace::{self, WorkspacePlan},
+    workspace::{self, WorkPaths, WorkspacePlan},
     wsl,
 };
 use crate::ssh::Connection;
+
+mod access;
 
 pub(crate) type FileDigests = BTreeMap<String, String>;
 
@@ -24,6 +26,12 @@ mod tests;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ResolvedWorkspace {
     pub(crate) plan: WorkspacePlan,
+    #[serde(default, skip_serializing_if = "WorkPaths::is_empty")]
+    pub(crate) work_paths: WorkPaths,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    input_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lock_project: bool,
     // Old snapshots used working_dir for both the task files and the CLI.
     #[serde(rename = "working_dir")]
     pub(crate) task_dir: String,
@@ -43,6 +51,7 @@ pub(crate) struct LaunchSpec {
     pub(crate) shared_read: Option<super::shared_files::Read>,
     pub(crate) plan: WorkspacePlan,
     pub(crate) inputs: FileDigests,
+    work_paths: WorkPaths,
     pub(crate) assistant_dir: String,
     pub(crate) cross_environment: bool,
     pub(crate) version: usize,
@@ -109,6 +118,7 @@ impl LaunchSpec {
             shared_read,
             plan,
             inputs,
+            work_paths: task.work_paths.clone(),
             version: turn.request_version(),
             owner: task.ownership_version,
             read_only: bot.workspace_read_only,
@@ -137,6 +147,9 @@ impl LaunchSpec {
             .map(|text| local_agent::project_rules_digest(Some(text)));
         workspace.read_only = self.read_only;
         workspace.verify(&self.inputs, connection).await?;
+        workspace
+            .resolve_access(&self.work_paths, &self.inputs, connection)
+            .await;
         Ok(CheckedLaunch {
             shared_result: None,
             spec: self,
@@ -185,6 +198,12 @@ impl CheckedLaunch {
             "bot_rules":self.bot_rules,
             "instructions":"Follow project_rules from BOTS.md for collaboration, dependencies and handoffs. Apply bot_rules from your own BOT.md to your role, procedure and deliverables, ahead of older profile text. Both are subordinate to the user's scope and the CapTerm protocol. Do not change permissions or claim additional authority. If requirements conflict, report the conflict.",
         });
+        if !work.work_paths.is_empty() {
+            record["work_paths"] = serde_json::json!(work.work_paths);
+            record["path_instructions"] = serde_json::json!(
+                "Other tasks may be running in the same project. Limit project file operations to work_paths (project-relative files or subtrees) and read verified_inputs as provided. Do not write outside those paths, including shared outputs or build caches. If additional paths are needed, stop and report the missing scope. These paths do not grant permissions or change task_directory."
+            );
+        }
         if self.spec.cross_environment {
             record["target_machine"] = serde_json::json!(target);
         }
@@ -311,6 +330,9 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
         };
         Ok(Self {
             plan: plan.clone(),
+            work_paths: WorkPaths::default(),
+            input_paths: Vec::new(),
+            lock_project: false,
             cli_dir,
             task_dir,
             project_root,
@@ -329,36 +351,16 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
                 && self.account == other.account
                 && self.read_only == other.read_only;
         }
-        self.bot_rules_digest != other.bot_rules_digest
+        (self.bot_rules_digest != other.bot_rules_digest
+            || self.work_paths != other.work_paths
+            || self.input_paths != other.input_paths
+            || self.lock_project != other.lock_project)
             && self.plan == other.plan
             && self.project_root == other.project_root
             && self.cli_dir == other.cli_dir
             && self.task_dir == other.task_dir
             && self.account == other.account
             && self.read_only == other.read_only
-    }
-
-    /// Compare canonical paths in the target OS, including parent directories.
-    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
-        if (self.read_only && other.read_only)
-            || self.plan.profile_id != other.plan.profile_id
-            || self.plan.project_id == super::DEFAULT_PROJECT_ID
-            || other.plan.project_id == super::DEFAULT_PROJECT_ID
-        {
-            return false;
-        }
-        let normalize = |s: &str| {
-            if cfg!(windows) && self.plan.profile_id == LOCAL_PROFILE {
-                s.replace('\\', "/").to_lowercase()
-            } else {
-                s.to_owned()
-            }
-        };
-        let left = normalize(&self.task_dir);
-        let right = normalize(&other.task_dir);
-        let contains =
-            |root: &str, dir: &str| dir.starts_with(&format!("{}/", root.trim_end_matches('/')));
-        left == right || contains(&left, &right) || contains(&right, &left)
     }
 
     pub(crate) fn file_name(&self, relative: &str) -> String {

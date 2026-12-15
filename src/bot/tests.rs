@@ -1441,6 +1441,7 @@ pub(super) fn start_local_task(
 
 pub(super) fn delegate_action(task_id: &str, assistant: &str, request: &str) -> WorkerAction {
     WorkerAction::Delegate {
+        work_paths: Default::default(),
         task_id: task_id.to_owned(),
         assistant: assistant.to_owned(),
         request: request.to_owned(),
@@ -2763,6 +2764,7 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
                 &room,
                 &alpha_invocation.run_id,
                 &WorkerAction::Assign {
+                    work_paths: Default::default(),
                     task_id: root.clone(),
                     assistant: "@Beta Bot".into(),
                     request: request.into(),
@@ -2778,6 +2780,7 @@ fn task_board_guards_sender_and_supports_bounded_reciprocal_delegation() -> Resu
                 &room,
                 &alpha_invocation.run_id,
                 &WorkerAction::Assign {
+                    work_paths: Default::default(),
                     task_id: root.clone(),
                     assistant: "@Beta Bot".into(),
                     request: "Fourth follow-up".into(),
@@ -3130,6 +3133,7 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
     )?;
     let first = store.begin_task(&room, &default_task, None)?;
     let unsupported = WorkerAction::Delegate {
+        work_paths: Default::default(),
         task_id: default_task.clone(),
         assistant: "@Beta".into(),
         request: "Check".into(),
@@ -3194,6 +3198,7 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
     );
 
     let selected_only = WorkerAction::Delegate {
+        work_paths: Default::default(),
         task_id: task.clone(),
         assistant: "@Beta".into(),
         request: "Use the coordinator selection".into(),
@@ -3212,6 +3217,7 @@ fn peer_models_require_explicit_user_authorization_and_use_their_own_default() -
     );
 
     let explicit = WorkerAction::Assign {
+        work_paths: Default::default(),
         task_id: task.clone(),
         assistant: "@Beta".into(),
         request: "Separate second check".into(),
@@ -3387,11 +3393,19 @@ fn peer_assignment_runs_now_but_delegate_and_inspect_wait_for_success() -> Resul
     let alpha = local_bot(&mut store, "Alpha")?;
     local_bot(&mut store, "Beta")?;
     let (root, first) = start_local_task(&mut store, &room, &alpha, "Review")?;
-    let action = WorkerAction::parse_line(&format!(r#"CAPTERM_ACTION {{"type":"assign","task_id":"{root}","assistant":"@Beta","request":"Independent check","model":null}}"#))?.unwrap();
+    let action = WorkerAction::parse_line(&format!(r#"CAPTERM_ACTION {{"type":"assign","task_id":"{root}","assistant":"@Beta","request":"Independent check","work_paths":["out/alpha"],"model":null}}"#))?.unwrap();
     let child = delegated_id(store.apply_worker_action(&room, &first.run_id, &action)?);
     assert_eq!(
         store.apply_worker_action(&room, &first.run_id, &action)?,
         WorkerActionEffect::Ignored
+    );
+    assert_eq!(
+        store.conversations[0]
+            .task(&child)
+            .unwrap()
+            .work_paths
+            .paths(),
+        ["out/alpha"]
     );
     let second = store.begin_task(&room, &child, None)?;
     assert!(std::str::from_utf8(&second.native.input)?.contains(&first.run_id));

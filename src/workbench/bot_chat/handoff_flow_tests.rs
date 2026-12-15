@@ -256,6 +256,7 @@ fn conflicting_serial_owners_hold_dispatch_until_the_coordinator_decides() -> Re
     let mut fixture = HandoffFixture::new()?;
     let child = fixture.enqueue_handoff()?;
     let conflict = WorkerAction::Delegate {
+        work_paths: Default::default(),
         task_id: fixture.source.clone(),
         assistant: "@other-worker".into(),
         request: REVIEW_REQUEST.into(),

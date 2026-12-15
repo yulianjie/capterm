@@ -625,6 +625,7 @@ impl Workbench {
             .as_ref()
             .filter(|detail| issue_color.is_some() && !detail.trim().is_empty())
             .cloned()
+            .or_else(|| self.workspace_wait_detail(room, task))
             .or_else(|| {
                 task.question
                     .as_ref()

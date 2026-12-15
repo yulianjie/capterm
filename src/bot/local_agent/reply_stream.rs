@@ -95,6 +95,7 @@ fn reply_prefix(json: &str) -> Option<String> {
         match key.as_str() {
             "action" if !reply && value == "reply" => reply = true,
             "bot_id" | "task" | "model" | "assignments" if value.is_null() => {}
+            "work_paths" if value.is_null() || value.as_array().is_some_and(Vec::is_empty) => {}
             _ => return None,
         }
         rest = rest
@@ -110,7 +111,7 @@ mod tests {
 
     #[test]
     fn recognizes_only_reply_text_and_decodes_partial_escapes() {
-        let prefix = r##"{"action":"reply","bot_id":null,"task":null,"model":null,"assignments":null,"text":""##;
+        let prefix = r##"{"action":"reply","work_paths":[],"bot_id":null,"task":null,"model":null,"assignments":null,"text":""##;
         assert_eq!(
             reply_prefix(&format!("{prefix}你好\\n")),
             Some("你好\n".into())

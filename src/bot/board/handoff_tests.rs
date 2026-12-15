@@ -112,9 +112,15 @@ fn accepting_a_conflict_rebinds_the_original_task_and_preserves_its_edges() -> R
 
     let mut replacement =
         delegate_action(&source, "@Gamma", "Read-only review using the new evidence");
-    let WorkerAction::Delegate { evidence_files, .. } = &mut replacement else {
+    let WorkerAction::Delegate {
+        work_paths,
+        evidence_files,
+        ..
+    } = &mut replacement
+    else {
         unreachable!()
     };
+    *work_paths = WorkPaths::from(Some(vec!["review/Gamma".into()]));
     evidence_files.push("design/current.md".into());
     assert_eq!(
         store.apply_worker_action(&room, &run.run_id, &replacement)?,
@@ -166,6 +172,7 @@ fn accepting_a_conflict_rebinds_the_original_task_and_preserves_its_edges() -> R
     let conversation = &mut store.conversations[0];
     let target = conversation.task(&original).unwrap();
     assert_eq!(target.bot_id, gamma);
+    assert_eq!(target.work_paths.paths(), ["review/Gamma"]);
     assert_eq!(target.ownership_version, 1);
     assert_eq!(target.depends_on, std::slice::from_ref(&prerequisite));
     assert_eq!(target.handoff_identity.as_ref().unwrap().id, proposal);

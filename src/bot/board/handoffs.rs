@@ -33,6 +33,8 @@ impl HandoffIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct HandoffProposal {
+    #[serde(default, skip_serializing_if = "WorkPaths::is_empty")]
+    pub(super) work_paths: WorkPaths,
     pub(super) id: String,
     pub(super) source_task_id: String,
     pub(super) source_run_id: String,
@@ -543,6 +545,7 @@ impl BotStore {
         task.model_settings = Some(bot.into());
         task.title = task_title(&proposal.request);
         task.request = Arc::from(proposal.request);
+        task.work_paths = proposal.work_paths;
         task.ownership_version = next_revision;
         for identity in task.dependency_handoff_identities.values_mut() {
             identity.target_owner_revision = next_revision;

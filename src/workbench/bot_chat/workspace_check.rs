@@ -277,31 +277,39 @@ impl Workbench {
                 }
             }
         }
-        if let Some(owner) = self
+        if let Some((room, run, path)) = self
             .bot_store
-            .conversations
-            .iter()
-            .flat_map(|r| &r.runs)
-            .find(|run| {
-                run.status.is_running()
-                    && self.bot_runs.contains_key(&run.id)
-                    && run
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|workspace| checked.workspace.conflicts_with(workspace))
-            })
+            .workspace_blocker(&checked.workspace, |id| self.bot_runs.contains_key(id))
         {
-            let owner = owner.id.clone();
+            let owner = run.id.clone();
+            let seq = run
+                .task_id
+                .as_deref()
+                .and_then(|id| room.task(id))
+                .map(|task| format!("#{} ", task.seq))
+                .unwrap_or_default();
+            let location = if room.id == key.room {
+                String::new()
+            } else {
+                format!(
+                    "会话「{}」的 ",
+                    room.title.chars().take(24).collect::<String>()
+                )
+            };
+            let detail = format!("等待{location}{seq}@{} 释放路径 {path}", run.bot_name);
             let ticket = self.new_id();
             let live = self.main_turns.get_mut(key).unwrap();
             live.connecting.insert(
                 ticket,
                 WaitingAssignment {
                     task: task.clone(),
-                    wait: AssignmentWait::Writer(owner),
+                    wait: AssignmentWait::Writer {
+                        run_id: owner,
+                        detail: detail.clone(),
+                    },
                 },
             );
-            self.set_chat_progress(key, "正在等待同一工作目录中的写入结束…".into(), cx);
+            self.set_chat_progress(key, detail, cx);
             return Ok(());
         }
         let detail = format!("@{} 正在执行任务…", bot.name);
@@ -313,6 +321,27 @@ impl Workbench {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn workspace_wait_detail(
+        &self,
+        room: &crate::bot::BotConversation,
+        task: &crate::bot::board::BoardTask,
+    ) -> Option<String> {
+        if task.status != TaskStatus::Queued {
+            return None;
+        }
+        let turn = self
+            .main_turns
+            .get(&TurnKey::new(&room.id, &task.turn_id))?;
+        turn.connecting
+            .values()
+            .find_map(|entry| match &entry.wait {
+                AssignmentWait::Writer { detail, .. } if entry.task.id == task.id => {
+                    Some(detail.clone())
+                }
+                _ => None,
+            })
+    }
+
     pub(in crate::workbench) fn release_workspace_waiters(
         &mut self,
         id: &str,
@@ -326,7 +355,8 @@ impl Workbench {
                 .connecting
                 .iter()
                 .filter_map(|(ticket, entry)| {
-                    matches!(&entry.wait,AssignmentWait::Writer(run) if run==id).then_some(*ticket)
+                    matches!(&entry.wait, AssignmentWait::Writer { run_id, .. } if run_id == id)
+                        .then_some(*ticket)
                 })
                 .collect::<Vec<_>>();
             tickets.sort_unstable();
