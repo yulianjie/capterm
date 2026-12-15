@@ -49,7 +49,13 @@ async fn coordination_in_ssh_project_uses_rules_and_text_without_project_files()
     let info: Value = serde_json::from_str(&checked.record("local"))?;
     assert_eq!(info["coordination_only"], true);
     assert!(info["project_root"].is_null());
-    assert_eq!(info["task_directory"], info["working_directory"]);
+    // The CLI retains the configured spelling (e.g. RUNNER~1), while file
+    // operations use the canonical path of the same assistant directory.
+    assert_eq!(info["working_directory"], local_text(directory.path())?);
+    assert_eq!(
+        info["task_directory"],
+        local_text(&directory.path().canonicalize()?)?
+    );
     assert_eq!(info["project_rules"], "Rules from SSH");
     assert_eq!(info["bot_rules"], "Coordinate this team");
     assert!(
