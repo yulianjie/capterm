@@ -32,8 +32,7 @@ pub(crate) struct Grant {
 impl BotStore {
     pub(crate) fn describe_grants(&self, room: &BotConversation) -> String {
         let name = |id: &str| {
-            self.bots
-                .iter()
+            self.bots_in_project(&room.project_id)
                 .find(|b| b.id == id)
                 .map_or("已移除", |b| b.name.as_str())
         };
@@ -211,11 +210,23 @@ impl Request {
         })
     }
 
-    pub(super) fn resolve(&self, room: &BotConversation, reader: &str) -> Result<Read> {
+    pub(super) fn resolve(
+        &self,
+        store: &BotStore,
+        room: &BotConversation,
+        reader: &str,
+    ) -> Result<Read> {
         let grant = room.grant(reader, &self.share)?;
         ensure!(grant.id == self.grant_id, "目录授权已变更，请重新请求");
+        ensure!(
+            store
+                .bots_in_project(&room.project_id)
+                .any(|bot| bot.id == grant.source),
+            "授权目录的来源助手在当前项目中不可用。"
+        );
         validate_path(self.operation, &self.path)?;
         Ok(Read {
+            project_id: room.project_id.clone(),
             request: self.clone(),
             grant: grant.clone(),
         })
@@ -239,6 +250,7 @@ fn validate_path(operation: Operation, path: &str) -> Result<()> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Read {
+    project_id: String,
     grant: Grant,
     request: Request,
 }
@@ -269,8 +281,7 @@ impl Read {
     ) -> Result<&'a str> {
         let check = |id: &str, stamp: &str| -> Result<()> {
             let bot = store
-                .bots
-                .iter()
+                .bots_in_project(&self.project_id)
                 .find(|b| b.id == id)
                 .context("助手已移除")?;
             ensure!(
@@ -321,7 +332,7 @@ pub(crate) fn append_permissions(
         .filter(|g| g.reader == bot.id && room.members.contains(&g.source))
         .filter_map(|g| {
             bots.iter()
-                .find(|b| b.id == g.source)
+                .find(|b| b.id == g.source && b.available_in(&room.project_id))
                 .map(|b| (&g.alias, &b.name))
         })
         .collect::<std::collections::BTreeMap<_, _>>();

@@ -841,6 +841,7 @@ fn codex_native_thread_is_not_promoted_by_a_late_reply_after_invalidation() -> R
                 executable: String::new(),
                 bypass_permissions: false,
                 hidden: false,
+                visible_project_id: None,
             })?;
             next.conversations[0].members.push(bot.clone());
             Ok((room, bot))
@@ -929,6 +930,7 @@ fn scenario(
         role: String::new(),
         color: String::new(),
         hidden: false,
+        visible_project_id: None,
         description: String::new(),
         default_model: String::new(),
         profile_id: LOCAL_PROFILE.into(),

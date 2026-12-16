@@ -891,14 +891,8 @@ impl Workbench {
         let alternatives = if !room.archived
             && matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser)
         {
-            room.members
-                .iter()
-                .filter_map(|id| {
-                    self.bot_store
-                        .bots
-                        .iter()
-                        .find(|bot| &bot.id == id && bot.id != task.bot_id)
-                })
+            self.bot_store.members(room)
+                .filter(|bot| bot.id != task.bot_id)
                 .map(|bot| (bot.name.clone(), bot.id.clone()))
                 .collect::<Vec<_>>()
         } else {

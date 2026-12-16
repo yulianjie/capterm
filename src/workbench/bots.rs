@@ -711,6 +711,7 @@ impl Workbench {
             .iter()
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?;
+        bot.check_project(&thread.project_id)?;
         let profile = if crate::bot::on_device(&bot.profile_id) {
             None
         } else {
@@ -782,6 +783,7 @@ impl Workbench {
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?
             .clone();
+        bot.check_project(&thread.project_id)?;
         if let Some(run) = thread
             .runs
             .iter()
@@ -825,6 +827,7 @@ impl Workbench {
                     .context("会话已不存在。")
             })
             .transpose()?;
+        bot.check_project(room.map_or(&self.bot_store.active_project_id, |room| &room.project_id))?;
         bot.working_dir = self.bot_task_directory(&bot, room)?;
         self.open_bot_terminal(bot, None, None, window, cx)
     }

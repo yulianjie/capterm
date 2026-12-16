@@ -198,7 +198,10 @@ impl Workbench {
                                             match view.bot_store.parse_grants(
                                                 &text,
                                                 &room.members,
-                                                |bot| view.assistant_binding(bot),
+                                                |bot| {
+                                                    bot.check_project(&room.project_id)?;
+                                                    view.assistant_binding(bot)
+                                                },
                                             ) {
                                                 Ok(grants) => Some(grants),
                                                 Err(e) => {

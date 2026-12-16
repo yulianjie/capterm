@@ -228,7 +228,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let mut addressed = parse_message(prompt, model, &self.bot_store.bots)?;
         let thread = self
             .bot_store
             .conversations
@@ -236,21 +235,7 @@ impl Workbench {
             .find(|r| r.id == room)
             .context("找不到该会话。")?;
         ensure!(!thread.archived, "请先恢复已归档的会话。");
-        if let Some(bot) = &thread.direct_bot_id {
-            ensure!(
-                addressed.assistants.is_empty() || addressed.assistants == [bot.clone()],
-                "私聊只能发送给当前助手。"
-            );
-            addressed.assistants = vec![bot.clone()];
-        }
-        if addressed.everyone {
-            ensure!(!thread.members.is_empty(), "请先邀请助手加入会话。");
-            for bot in &thread.members {
-                if !addressed.assistants.contains(bot) {
-                    addressed.assistants.push(bot.clone());
-                }
-            }
-        }
+        let addressed = self.bot_store.addressed_message(thread, prompt, model)?;
         ensure!(
             addressed.assistants.len() <= MAX_TASKS_PER_TURN,
             "每轮最多向 {MAX_TASKS_PER_TURN} 位助手派工，请用 @ 指定本轮需要的助手。"
@@ -301,14 +286,15 @@ impl Workbench {
                         .collect();
                 }
                 for bot in &addressed.assistants {
+                    let member = store
+                        .bots
+                        .iter()
+                        .find(|b| &b.id == bot)
+                        .context("助手已不存在。")?;
+                    member.check_project(&thread.project_id)?;
                     if !thread.members.contains(bot) {
-                        thread.members.push(bot.clone());
-                        if let Some(member) = store.bots.iter().find(|b| &b.id == bot) {
-                            turn.record_event(
-                                format!("{}加入了会话（由 @ 邀请）", member.name),
-                                None,
-                            );
-                        }
+                        thread.invite(member)?;
+                        turn.record_event(format!("{}加入了会话（由 @ 邀请）", member.name), None);
                     }
                 }
                 thread.turns.push(turn.into());
@@ -325,7 +311,7 @@ impl Workbench {
                     .conversations
                     .iter()
                     .find(|r| r.id == room)
-                    .is_some_and(|r| r.members.contains(&bot.id))
+                    .is_some_and(|r| r.has_member(bot))
             })
             .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
             .collect();
@@ -412,7 +398,7 @@ impl Workbench {
             .bot_store
             .bots
             .iter()
-            .filter(|b| thread.members.contains(&b.id))
+            .filter(|b| thread.has_member(b))
             .filter(|b| live.mentions.is_empty() || live.mentions.contains(&b.id))
             .filter_map(|b| {
                 let host = if b.profile_id == LOCAL_PROFILE {
@@ -1849,7 +1835,7 @@ impl Workbench {
             .bot_store
             .bots
             .iter()
-            .filter(|bot| thread.members.contains(&bot.id))
+            .filter(|bot| thread.has_member(bot))
             .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
             .collect();
         let owned_here = self.has_live_bot_round(room);

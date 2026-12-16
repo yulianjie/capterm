@@ -680,6 +680,19 @@ impl BotConversation {
             .map(Arc::as_ref)
     }
 
+    fn task_owner<'a>(
+        &self,
+        task: &BoardTask,
+        bots: &'a [BotDefinition],
+    ) -> Result<&'a BotDefinition> {
+        let bot = bots
+            .iter()
+            .find(|bot| bot.id == task.bot_id)
+            .context("助手已不存在")?;
+        bot.check_project(&self.project_id)?;
+        Ok(bot)
+    }
+
     pub(crate) fn task_for_run(&self, run_id: &str) -> Option<&BoardTask> {
         self.tasks
             .iter()
@@ -1854,10 +1867,7 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
-        ensure!(
-            conversation.members.contains(&bot.id),
-            "只能改派给当前会话成员"
-        );
+        ensure!(conversation.has_member(bot), "只能改派给当前会话成员");
         let task = conversation.task_mut(id).context("任务已不存在")?;
         ensure!(
             matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser),
@@ -1978,8 +1988,9 @@ impl BotStore {
             );
             for item in &pending {
                 ensure!(
-                    conversation.members.contains(&item.bot_id)
-                        && self.bots.iter().any(|bot| bot.id == item.bot_id),
+                    self.bots
+                        .iter()
+                        .any(|bot| bot.id == item.bot_id && conversation.has_member(bot)),
                     "接收任务的助手已不在会话中"
                 );
             }
@@ -2052,7 +2063,9 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
-        conversation.check_resumption(conversation.task(id).context("任务已不存在")?)?;
+        let task = conversation.task(id).context("任务已不存在")?;
+        conversation.check_resumption(task)?;
+        let bot = conversation.task_owner(task, &self.bots)?;
         let task = conversation.task_mut(id).context("任务已不存在")?;
         ensure!(
             matches!(
@@ -2065,11 +2078,6 @@ impl BotStore {
             !task.restorable() || task.run_id.is_none(),
             "上次执行已结束，下一阶段尚未下发，请使用恢复队列继续。"
         );
-        let bot = self
-            .bots
-            .iter()
-            .find(|bot| bot.id == task.bot_id)
-            .context("助手已不存在")?;
         let model_settings = TaskModelSettings::from(bot);
         // Older tasks only stored the resolved model, so use the saved Bot default.
         if task.model_settings.as_ref() != Some(&model_settings) {
@@ -2118,10 +2126,7 @@ impl BotStore {
             .iter()
             .find(|bot| bot.id == task.bot_id)
             .context("助手已不存在")?;
-        ensure!(
-            conversation.members.contains(&bot.id),
-            "助手已不在当前会话中"
-        );
+        ensure!(conversation.has_member(bot), "助手已不在当前会话中");
         let previous_run = task.run_id.as_deref().and_then(|id| {
             conversation.runs.iter().find(|run| {
                 run.id == id
@@ -2333,6 +2338,7 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
+        room.task_owner(room.task(id).context("任务已不存在")?, &self.bots)?;
         let task = room.task_mut(id).context("任务已不存在")?;
         ensure!(
             task.status == TaskStatus::WaitingUser,
@@ -2383,7 +2389,9 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
-        room.check_resumption(room.task(id).context("任务已不存在")?)?;
+        let task = room.task(id).context("任务已不存在")?;
+        room.check_resumption(task)?;
+        room.task_owner(task, &self.bots)?;
         let task = room.task_mut(id).context("任务已不存在")?;
         ensure!(!task.restorable(), "此任务尚未下发，请先恢复队列。");
         ensure!(
@@ -2474,7 +2482,7 @@ impl BotStore {
             .iter_mut()
             .find(|conversation| conversation.id == room)
             .context("会话已不存在")?;
-        ensure!(room.members.contains(&bot.id), "助手不在当前会话中");
+        ensure!(room.has_member(bot), "助手不在当前会话中");
         room.enqueue(turn, bot, request, resolved_model(bot, model), caller)
     }
 
@@ -2594,7 +2602,9 @@ impl BotStore {
                 "用户正在调整计划，暂不接受助手派工和控制"
             );
             ensure!(
-                room.members.contains(&task.bot_id),
+                self.bots
+                    .iter()
+                    .any(|b| b.id == task.bot_id && room.has_member(b)),
                 "发起者已不在当前会话中"
             );
         }
@@ -2745,7 +2755,10 @@ impl BotStore {
                     .context("只能打断本轮任务")?;
                 ensure!(
                     target.bot_id != task.bot_id
-                        && room.members.contains(&target.bot_id)
+                        && self
+                            .bots
+                            .iter()
+                            .any(|b| b.id == target.bot_id && room.has_member(b))
                         && room.direct_bot_id.is_none(),
                     "只能打断同轮的其他助手"
                 );
@@ -2920,7 +2933,7 @@ impl BotStore {
                     .filter(|bot| bot.name.to_lowercase() == name);
                 let bot = targets.next().context("找不到指定的助手")?;
                 ensure!(targets.next().is_none(), "派工对象名称不唯一");
-                ensure!(room.members.contains(&bot.id), "只能转派给当前会话成员");
+                ensure!(room.has_member(bot), "只能转派给当前会话成员");
                 if !handoff.evidence_files.is_empty() {
                     ensure!(
                         !bot.coordinates_only()

@@ -138,6 +138,7 @@ impl BotStore {
                 color: String::new(),
                 avatar: None,
                 hidden: false,
+                visible_project_id: None,
                 default_model: String::new(),
                 executable: String::new(),
                 project_subdirectory: String::new(),

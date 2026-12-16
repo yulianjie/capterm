@@ -90,6 +90,18 @@ async fn scoped_read_rechecks_grant_and_only_supplies_data_to_the_next_input() -
     let spec = launch(&restored)?;
     let read = spec.shared_read.as_ref().unwrap();
     assert_eq!(read.verify_route(&restored, bind)?, LOCAL_PROFILE);
+    let mut scoped = restored.clone();
+    scoped.bots[1].visible_project_id = Some(crate::bot::DEFAULT_PROJECT_ID.into());
+    assert!(read.verify_route(&scoped, bind).is_err());
+    assert!(launch(&scoped).is_err());
+    let mut context = String::new();
+    append_permissions(
+        &mut context,
+        &scoped.conversations[0],
+        &scoped.bots[0],
+        &scoped.bots,
+    );
+    assert!(context.is_empty());
     let mut moved = restored.clone();
     moved.bots[1].working_dir.push_str("/changed");
     assert!(read.verify_route(&moved, bind).is_err());

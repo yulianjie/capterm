@@ -110,10 +110,24 @@ def register(args):
     if not isinstance(bots, list):
         raise ValueError("bots.json 中的 bots 必须是数组")
     bot = definition(args, data)
+    if args.project is not None:
+        project = line(args.project.strip())
+        if project == "default":
+            bot["visible_project_id"] = project
+        else:
+            projects = data.get("projects", [])
+            matches = [p["id"] for p in projects if p["id"] == project]
+            if not matches:
+                matches = [p["id"] for p in projects if p["name"] == project]
+            if len(matches) != 1:
+                raise ValueError("未找到唯一的项目，请核对项目名或使用项目 ID")
+            bot["visible_project_id"] = matches[0]
     for current in bots:
         if current["name"].lower() != bot["name"].lower():
             continue
         differences = [k for k, v in bot.items() if current.get(k, False if isinstance(v, bool) else "") != v]
+        if args.project is None and current.get("visible_project_id") is not None:
+            differences.append("visible_project_id")
         if differences:
             raise ValueError("同名助手已存在，请在工作台核对或编辑。不同字段 " + ", ".join(differences))
         return {"status": "existing", "id": current["id"], "name": current["name"]}
@@ -133,6 +147,7 @@ def main():
     parser.add_argument("--directory", required=True)
     parser.add_argument("--description", required=True)
     parser.add_argument("--role", default="")
+    parser.add_argument("--project", help="Limit visibility to a project by ID or unique name (default for the default project)")
     parser.add_argument("--cli", choices=["codex", "claude", "pi", "opencode", "dsh"], default="codex")
     parser.add_argument("--model", default="")
     parser.add_argument("--executable", default="")

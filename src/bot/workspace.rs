@@ -186,6 +186,7 @@ pub(crate) fn plan_for_bot(
     room: &BotConversation,
     bot: &BotDefinition,
 ) -> Result<WorkspacePlan> {
+    bot.check_project(&room.project_id)?;
     let root = if bot.coordinates_only() {
         None
     } else if !is_default_project(&room.project_id) {
@@ -285,7 +286,9 @@ impl BotStore {
         bot_id: &str,
     ) -> Option<(&BotProject, &BotDefinition)> {
         let project = self.project(&room.project_id)?;
-        let bot = self.bots.iter().find(|bot| bot.id == bot_id)?;
+        let bot = self
+            .bots_in_project(&room.project_id)
+            .find(|bot| bot.id == bot_id)?;
         (!bot.coordinates_only()
             && project.profile_id != bot.profile_id
             && !project.workspace_roots.contains_key(&bot.profile_id))

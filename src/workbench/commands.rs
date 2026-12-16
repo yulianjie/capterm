@@ -462,8 +462,7 @@ impl Workbench {
         };
         let entries = self
             .bot_store
-            .bots
-            .iter()
+            .visible_bots(&r.project_id)
             .filter(|b| !r.members.contains(&b.id))
             .map(|b| {
                 let id = b.id.clone();
@@ -488,8 +487,7 @@ impl Workbench {
     pub(super) fn bot_dm_picker(&self, w: &mut Window, c: &mut Context<Self>) {
         let entries = self
             .bot_store
-            .bots
-            .iter()
+            .visible_bots(&self.bot_store.active_project_id)
             .map(|b| {
                 let id = b.id.clone();
                 Choice::new(
@@ -585,15 +583,19 @@ impl Workbench {
                 entries.push(choice);
             }
         }
-        entries.extend(self.bot_store.bots.iter().map(|b| {
-            let id = b.id.clone();
-            Choice::new(
-                b.name.clone(),
-                b.role.clone(),
-                IconName::Bot,
-                move |v, w, c| v.open_bot_dm(&id, w, c),
-            )
-        }));
+        entries.extend(
+            self.bot_store
+                .visible_bots(&self.bot_store.active_project_id)
+                .map(|b| {
+                    let id = b.id.clone();
+                    Choice::new(
+                        b.name.clone(),
+                        b.role.clone(),
+                        IconName::Bot,
+                        move |v, w, c| v.open_bot_dm(&id, w, c),
+                    )
+                }),
+        );
         self.picker(
             "搜索 Bot 工作台",
             "搜索会话、助手、任务和消息",

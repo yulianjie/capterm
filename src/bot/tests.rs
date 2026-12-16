@@ -102,6 +102,178 @@ fn new_conversations_snapshot_only_visible_assistants() -> Result<()> {
 }
 
 #[test]
+fn project_visibility_round_trips_without_changing_another_windows_roster() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut editor, _lease) = BotStore::open_in(dir.path())?;
+    let project = editor
+        .transaction(|s| s.create_project("Shop", "server", "/srv/shop", Default::default()))?;
+    let id = editor.persist_definition(None, definition(BotCli::Codex), None)?;
+    let original = editor.bots[0].clone();
+    assert!(
+        serde_json::to_value(&original)?
+            .get("visible_project_id")
+            .is_none()
+    );
+    editor.transaction(|s| s.create_conversation("Old roster"))?;
+    let (mut other, _other_lease) = BotStore::open_in(dir.path())?;
+    let mut scoped = original.clone();
+    scoped.visible_project_id = Some(project.clone());
+    editor.persist_definition(Some(&original), scoped.clone(), None)?;
+    // The other window selected this bot before the edit. Commit rechecks the
+    // target project, even when the original selection is now entirely invalid.
+    other.transaction(|s| {
+        s.create_conversation_with_members(
+            DEFAULT_PROJECT_ID,
+            "Stale selection",
+            Some(std::slice::from_ref(&id)),
+        )
+    })?;
+    assert!(other.conversations[1].members.is_empty());
+    assert_eq!(other.conversations[0].members, std::slice::from_ref(&id));
+    assert_eq!(other.members(&other.conversations[0]).count(), 0);
+    assert_eq!(other.visible_bots(&project).count(), 1);
+    assert!(
+        other
+            .persist_definition(Some(&original), original.clone(), None)
+            .is_err()
+    );
+    let (mut reopened, _lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(reopened.bots[0], scoped);
+    reopened.persist_definition(Some(&scoped), original, None)?;
+    assert_eq!(
+        reopened
+            .members(&reopened.conversations[0])
+            .next()
+            .unwrap()
+            .id,
+        id
+    );
+    assert!(reopened.conversations[1].members.is_empty());
+    let mut invalid = definition(BotCli::Pi);
+    invalid.visible_project_id = Some("missing".into());
+    assert!(reopened.persist_definition(None, invalid, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn project_visibility_uses_the_target_project_for_creation_copy_and_invitation() -> Result<()> {
+    let mut store = BotStore::default();
+    let shop = store.create_project("Shop", "host", "/shop", Default::default())?;
+    let docs = store.create_project("Docs", "host", "/docs", Default::default())?;
+    store.select_project(&docs)?;
+    let global = local_bot(&mut store, "Global")?;
+    let local = local_bot(&mut store, "Shop")?;
+    let default = local_bot(&mut store, "Default")?;
+    store.bots[1].visible_project_id = Some(shop.clone());
+    store.bots[2].visible_project_id = Some(DEFAULT_PROJECT_ID.into());
+    store.create_conversation_in_project(&shop, "Shop room")?;
+    store.create_conversation_in_project(&docs, "Docs room")?;
+    store.create_conversation("Default room")?;
+    assert_eq!(store.conversations[0].members, [global.clone(), local]);
+    assert_eq!(
+        store.conversations[1].members,
+        std::slice::from_ref(&global)
+    );
+    assert_eq!(store.conversations[2].members, [global.clone(), default]);
+    assert!(store.conversations[1].invite(&store.bots[1]).is_err());
+    store.bots[1].hidden = true;
+    assert!(store.conversations[0].has_member(&store.bots[1]));
+    assert_eq!(store.bots_in_project(&shop).count(), 2);
+    assert_eq!(store.bots_in_project(&docs).count(), 1);
+    assert_eq!(
+        store.new_conversation_members(&shop, Some(&store.conversations[0].members)),
+        [global]
+    );
+    Ok(())
+}
+
+#[test]
+fn project_visibility_applies_to_explicit_mentions_broadcast_and_old_dms() -> Result<()> {
+    let mut store = BotStore::default();
+    let shop = store.create_project("Shop", "host", "/shop", Default::default())?;
+    let global = local_bot(&mut store, "校对")?;
+    let scoped = local_bot(&mut store, "校对助手")?;
+    store.create_conversation("Group")?;
+    store.create_conversation_in_project(&shop, "Shop")?;
+    store.create_conversation("Private")?;
+    store.conversations[2].direct_bot_id = Some(scoped.clone());
+    store.conversations[2].members = vec![scoped.clone()];
+    store.bots[1].visible_project_id = Some(shop);
+    let room = &store.conversations[0];
+    for prompt in [
+        "@校对助手 复核",
+        "@\"校对助手\" 复核",
+        "@全体 @校对助手 复核",
+    ] {
+        assert!(store.addressed_message(room, prompt, None).is_err());
+    }
+    assert_eq!(
+        store
+            .addressed_message(room, "@全体 复核", None)?
+            .assistants,
+        [global]
+    );
+    assert_eq!(
+        store
+            .addressed_message(&store.conversations[1], "@校对助手 复核", None)?
+            .assistants,
+        [scoped]
+    );
+    assert!(
+        store
+            .addressed_message(&store.conversations[2], "复核", None)
+            .is_err()
+    );
+    store.bots[0].visible_project_id = store.bots[1].visible_project_id.clone();
+    assert!(
+        store
+            .addressed_message(&store.conversations[0], "@全体 复核", None)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn project_visibility_is_rechecked_for_queued_work_retries_and_delegation() -> Result<()> {
+    let mut store = BotStore::default();
+    let shop = store.create_project("Shop", "host", "/shop", Default::default())?;
+    let room = store.create_conversation("Group")?;
+    let alpha = local_bot(&mut store, "Alpha")?;
+    let beta = local_bot(&mut store, "Beta")?;
+    let (failed, run) = start_local_task(&mut store, &room, &beta, "Try")?;
+    store.finish_run(&room, &run.run_id, BotRunStatus::Failed, None);
+    let turn = main_turn(&mut store, &room)?;
+    let queued = store.enqueue_task(&room, &turn, &beta, "Queued", None, TaskCaller::User)?;
+    let source = store.enqueue_task(&room, &turn, &alpha, "Plan", None, TaskCaller::User)?;
+    store.bots[1].visible_project_id = Some(shop);
+    assert!(
+        store
+            .enqueue_task(&room, &turn, &beta, "New", None, TaskCaller::Coordinator)
+            .is_err()
+    );
+    assert!(store.reassign_task(&room, &source, &beta).is_err());
+    assert!(store.retry_task(&room, &failed).is_err());
+    assert!(store.begin_task(&room, &queued, None).is_err());
+    assert!(workspace::plan(&store, &room, &queued).is_err());
+    assert!(launch::queue_stamp(&store, &room, &store.bots[1], "stamp".into()).is_err());
+    let run = store.begin_task(&room, &source, None)?;
+    assert!(!String::from_utf8(run.native.input)?.contains("@Beta"));
+    let action = delegate_action(&source, "@Beta", "Check");
+    assert!(
+        store
+            .apply_worker_action(&room, &run.run_id, &action)
+            .is_err()
+    );
+    assert_eq!(
+        store.conversations[0].task(&failed).unwrap().status,
+        TaskStatus::Failed
+    );
+    store.bots[1].visible_project_id = None;
+    store.retry_task(&room, &failed)?;
+    Ok(())
+}
+
+#[test]
 fn copying_members_keeps_selection_order_and_creates_an_empty_conversation() -> Result<()> {
     let mut store = BotStore::default();
     let project = store.create_project("Project", "host", "/srv/project", Default::default())?;
@@ -119,7 +291,8 @@ fn copying_members_keeps_selection_order_and_creates_an_empty_conversation() -> 
         "id":"old", "prompt":"old message", "started_at":0, "status":"succeeded"
     }))?);
     store.bots[1].hidden = true;
-    let selected = store.new_conversation_members(Some(&store.conversations[0].members));
+    let selected =
+        store.new_conversation_members(DEFAULT_PROJECT_ID, Some(&store.conversations[0].members));
     assert_eq!(selected, [last, first]);
     let id = store.create_conversation_with_members(&project, "Copy", Some(&selected))?;
     assert_ne!(source, id);
@@ -144,10 +317,19 @@ fn creating_a_room_rechecks_members_without_falling_back_to_all_visible_bots() -
     let selected = [hidden, deleted.clone()];
     store.bots[0].hidden = true;
     store.delete_definition(&deleted)?;
-    assert!(store.new_conversation_members(Some(&[])).is_empty());
+    assert!(
+        store
+            .new_conversation_members(DEFAULT_PROJECT_ID, Some(&[]))
+            .is_empty()
+    );
     store.create_conversation_with_members(DEFAULT_PROJECT_ID, "", Some(&selected))?;
     assert!(store.conversations[0].members.is_empty());
-    assert_eq!(store.new_conversation_members(None).len(), 1);
+    assert_eq!(
+        store
+            .new_conversation_members(DEFAULT_PROJECT_ID, None)
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -447,6 +629,7 @@ fn definition(cli: BotCli) -> BotDefinition {
         role: String::new(),
         color: String::new(),
         hidden: false,
+        visible_project_id: None,
         description: String::new(),
         default_model: String::new(),
         profile_id: profile().id,

@@ -82,9 +82,8 @@ impl Workbench {
             .map_or("待命", |_| "工作中");
         let others = self
             .bot_store
-            .bots
-            .iter()
-            .filter(|bot| !bot.hidden && !room.members.contains(&bot.id));
+            .visible_bots(&room.project_id)
+            .filter(|bot| !room.members.contains(&bot.id));
         col().flex_1().min_h_0().child(
             col()
                 .flex_1()
@@ -167,9 +166,7 @@ impl Workbench {
                         }),
                 )
                 .children(
-                    room.members
-                        .iter()
-                        .filter_map(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+                    self.bot_store.members(room)
                         .map(|bot| self.bot_member_details(room, bot, false, p, cx)),
                 )
                 .when(others.clone().next().is_some(), |el| {
@@ -396,7 +393,7 @@ impl Workbench {
             bot.id.clone(),
             bot.id.clone(),
         );
-        let week = bot_week_stats(&self.bot_store.conversations, &bot.id);
+        let week = bot_week_stats(&self.bot_store.conversations, bot);
         let all_rooms = self.bot_ui.panel.all_rooms;
         let mut records = bot_history(
             &self.bot_store.conversations,
@@ -404,6 +401,7 @@ impl Workbench {
             room.map(|room| room.id.as_str()),
             all_rooms,
         )
+        .filter(|record| bot.available_in(&record.room.project_id))
         .collect::<Vec<_>>();
         records.sort_by_key(|record| std::cmp::Reverse(record.started_at()));
         col()
@@ -715,7 +713,7 @@ fn bot_model_label(bot: &BotDefinition) -> String {
     format!("{} · {model}", bot.cli.label())
 }
 
-fn bot_week_stats(rooms: &[BotConversation], bot: &str) -> (usize, usize, String) {
+fn bot_week_stats(rooms: &[BotConversation], bot: &BotDefinition) -> (usize, usize, String) {
     use chrono::Datelike as _;
     let now = chrono::Local::now();
     let week =
@@ -728,7 +726,8 @@ fn bot_week_stats(rooms: &[BotConversation], bot: &str) -> (usize, usize, String
     let mut done = 0;
     let mut seconds = 0;
     let mut timed = 0;
-    for record in bot_history(rooms, bot, None, true) {
+    for record in bot_history(rooms, &bot.id, None, true)
+        .filter(|record| bot.available_in(&record.room.project_id)) {
         let (started, end, status) = match record.kind {
             HistoryKind::Task(task) => (task.created_at, task.finished_at, task.status),
             HistoryKind::Legacy(run) => (run.started_at, run.finished_at, run.status.into()),

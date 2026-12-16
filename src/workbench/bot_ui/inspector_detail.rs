@@ -35,7 +35,7 @@ impl Workbench {
         let avatar_task = task.id.clone();
         let avatar_owner = cx.weak_entity();
         let selected_avatar = task.avatar.clone();
-        let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
+        let bot = self.bot_store.bots_in_project(&room.project_id).find(|bot| bot.id == task.bot_id);
         let issue_color = bot_task_issue_color(task.status, p);
         let description = task
             .detail

@@ -539,7 +539,7 @@ impl BotStore {
         let bot = self
             .bots
             .iter()
-            .find(|bot| bot.id == proposal.target_bot_id && conversation.members.contains(&bot.id))
+            .find(|bot| bot.id == proposal.target_bot_id && conversation.has_member(bot))
             .context("提案中的接手助手已不在本轮会话")?;
         bot.validate()?;
         if let Some(model) = &proposal.model {

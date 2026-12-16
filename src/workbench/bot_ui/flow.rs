@@ -118,8 +118,7 @@ impl Workbench {
     ) {
         let placeholder = self
             .active_bot_conversation()
-            .and_then(|room| room.direct_bot_id.as_ref())
-            .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+            .and_then(|room| self.bot_store.direct_bot(room))
             .map_or_else(
                 || "输入消息，@ 指定负责人…".to_owned(),
                 |bot| format!("给 {} 派活…", bot.name),
@@ -367,9 +366,7 @@ impl Workbench {
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_bot_left(cx))),
                 )
             });
-        let direct = thread
-            .and_then(|room| room.direct_bot_id.as_ref())
-            .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id));
+        let direct = thread.and_then(|room| self.bot_store.direct_bot(room));
         let header = if let Some(room) = thread.filter(|room| room.archived) {
             let id = room.id.clone();
             header
@@ -398,6 +395,10 @@ impl Workbench {
                 )
         } else if let Some(bot) = direct {
             self.bot_dm_header(header, thread, bot, width, right_docked, p, cx)
+        } else if let Some(room) = thread.filter(|room| room.direct_bot_id.is_some()) {
+            header
+                .child(heading(room.title.clone()).truncate())
+                .child(div().flex_1())
         } else {
             self.bot_group_header(header, thread, width, right_docked, p, cx)
         };
@@ -508,11 +509,7 @@ impl Workbench {
         header
             .child(title)
             .when_some(room.filter(|_| width >= 640.), |header, room| {
-                let members: Vec<_> = room
-                    .members
-                    .iter()
-                    .filter_map(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
-                    .collect();
+                let members: Vec<_> = self.bot_store.members(room).collect();
                 header.when(!members.is_empty(), |header| {
                     header.child(
                         row()

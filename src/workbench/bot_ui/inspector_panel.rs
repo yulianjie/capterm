@@ -220,7 +220,7 @@ impl Workbench {
     ) -> impl IntoElement {
         let state = &self.bot_ui.panel;
         let direct = room.and_then(|room| room.direct_bot_id.as_deref());
-        let members = room.map_or(0, |room| room.members.len() + 1);
+        let members = room.map_or(0, |room| self.bot_store.members(room).count() + 1);
         let tasks = direct.map_or_else(
             || {
                 room.map_or(0, |room| {
@@ -237,6 +237,7 @@ impl Workbench {
             },
             |bot| {
                 bot_history(&self.bot_store.conversations, bot, None, true)
+                    .filter(|record| record.room.project_id == self.bot_store.active_project_id)
                     .filter(|record| matches!(record.kind, HistoryKind::Task(_)))
                     .count()
             },
@@ -583,8 +584,7 @@ impl Workbench {
         }
         if let Some(bot) = self
             .bot_store
-            .bots
-            .iter()
+            .bots_in_project(&self.bot_store.active_project_id)
             .find(|bot| bot.id == selected.bot)
         {
             return self.bot_profile_detail(bot, room, p, cx);

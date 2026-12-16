@@ -157,7 +157,21 @@ fn registration_script_respects_store_lock_and_preserves_existing_rooms() -> Res
     let saved = fs::read(&file)?;
     assert!(run(&["--apply"])?.status.success());
     assert!(!run(&["--apply", "--model", "other"])?.status.success());
+    assert!(!run(&["--apply", "--project", "default"])?.status.success());
+    assert!(!run(&["--apply", "--project", "missing"])?.status.success());
     assert_eq!(saved, fs::read(&file)?);
+    let project =
+        store.transaction(|s| s.create_project("Shop", "host", "/shop", Default::default()))?;
+    let scoped = ["--apply", "--name", "项目评审", "--project", "Shop"];
+    assert!(run(&scoped)?.status.success());
+    assert!(store.refresh_if_changed()?);
+    assert_eq!(store.bots[2].visible_project_id.as_ref(), Some(&project));
+    assert!(
+        run(&["--name", "项目评审", "--project", &project])?
+            .status
+            .success()
+    );
+    assert!(!run(&["--name", "项目评审"])?.status.success());
     Ok(())
 }
 

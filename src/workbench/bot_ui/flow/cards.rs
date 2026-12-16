@@ -584,8 +584,7 @@ impl Workbench {
                                 .map(|run| {
                                     let target = match self
                                         .bot_store
-                                        .bots
-                                        .iter()
+                                        .bots_in_project(&room.project_id)
                                         .find(|bot| bot.id == task.bot_id)
                                     {
                                         Some(bot) => format!(
@@ -796,7 +795,10 @@ impl Workbench {
                 .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
                 .map(flow_activity_text)
         });
-        let bot = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id);
+        let bot = self
+            .bot_store
+            .bots_in_project(&room.project_id)
+            .find(|bot| bot.id == task.bot_id);
         let (location, directory) = run.map_or_else(
             || {
                 bot.map_or_else(
@@ -1184,17 +1186,11 @@ impl Workbench {
                     }),
             )
             .when(question.system && !question.limit_approval, |actions| {
-                let choices: Vec<_> = room
-                    .members
-                    .iter()
-                    .filter(|id| *id != &task.bot_id)
-                    .filter_map(|id| {
-                        self.bot_store
-                            .bots
-                            .iter()
-                            .find(|bot| &bot.id == id)
-                            .map(|bot| (bot.id.clone(), bot.name.clone()))
-                    })
+                let choices: Vec<_> = self
+                    .bot_store
+                    .members(room)
+                    .filter(|bot| bot.id != task.bot_id)
+                    .map(|bot| (bot.id.clone(), bot.name.clone()))
                     .collect();
                 let weak = cx.weak_entity();
                 let reassign_room = room.id.clone();

@@ -124,7 +124,9 @@ impl Workbench {
             |project| project.coordinator.clone(),
         );
         let copied = selected.is_some();
-        let members = self.bot_store.new_conversation_members(selected.as_deref());
+        let members = self
+            .bot_store
+            .new_conversation_members(project_id, selected.as_deref());
         let fullscreen = window.viewport_size().width < px(640.);
         let form = Rc::new(NewRoomForm {
             _filter_changes: cx.subscribe_in(&filter, window, |_, _, _: &InputEvent, w, _| {
@@ -254,7 +256,7 @@ impl Workbench {
         let mut list = col().max_h(px(230.));
         let mut shown = 0;
         let mut selected_count = 0;
-        for bot in self.bot_store.visible_bots() {
+        for bot in self.bot_store.visible_bots(&form.project_id) {
             let selected = members.contains(&bot.id);
             selected_count += usize::from(selected);
             let host = self.bot_host_label(bot);
@@ -349,8 +351,13 @@ impl Workbench {
                     .border_t_1()
                     .border_color(p.line)
                     .child(muted(
-                        if self.bot_store.bots.is_empty() {
-                            "还没有助手"
+                        if self
+                            .bot_store
+                            .bots_in_project(&form.project_id)
+                            .next()
+                            .is_none()
+                        {
+                            "此项目还没有可用助手"
                         } else if query.is_empty() {
                             "所有助手均已隐藏"
                         } else {
@@ -388,6 +395,7 @@ impl Workbench {
                         let form = room_form.clone();
                         let _ = owner.update(cx, |view, cx| {
                             view.open_bot_form_from_room(
+                                &room_form.project_id,
                                 move |id| form.members.borrow_mut().push(id),
                                 w,
                                 cx,
@@ -624,7 +632,10 @@ impl Workbench {
         let grants = match self.bot_store.parse_grants(
             &form.conversation.grants.read(cx).value(),
             &members,
-            |bot| self.assistant_binding(bot),
+            |bot| {
+                bot.check_project(&form.project_id)?;
+                self.assistant_binding(bot)
+            },
         ) {
             Ok(grants) => grants,
             Err(e) => {

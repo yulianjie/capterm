@@ -291,7 +291,10 @@ impl Workbench {
                 });
         }
 
-        let archived = thread.is_some_and(|room| room.archived);
+        let read_only = thread.is_some_and(|room| {
+            room.archived
+                || (room.direct_bot_id.is_some() && self.bot_store.direct_bot(room).is_none())
+        });
         col()
             .flex_1()
             .items_center()
@@ -308,7 +311,7 @@ impl Workbench {
                     .child(icon(IconName::MessageSquare, 22., p.accent)),
             )
             .child(
-                heading(if archived {
+                heading(if read_only {
                     "暂无消息".to_owned()
                 } else {
                     direct
@@ -320,7 +323,7 @@ impl Workbench {
                 })
                 .text_size(ui_text(16.)),
             )
-            .when(!archived, |empty| {
+            .when(!read_only, |empty| {
                 empty.child(muted(
                     if direct.is_some() {
                         "消息将直接交给这位助手处理。"
@@ -1145,10 +1148,7 @@ impl Workbench {
         text: &str,
         p: Palette,
     ) -> Div {
-        if let Some(bot) = room
-            .and_then(|room| room.direct_bot_id.as_ref())
-            .and_then(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
-        {
+        if let Some(bot) = room.and_then(|room| self.bot_store.direct_bot(room)) {
             let name = format!("@{}", bot.name);
             return row()
                 .gap(px(4.))
@@ -1168,7 +1168,7 @@ impl Workbench {
                         .tooltip(bot_text_tooltip(name)),
                 );
         }
-        if let Ok(addressed) = parse_message(text, None, &self.bot_store.bots) {
+        if let Ok(addressed) = self.bot_store.project_message(room, text, None) {
             if addressed.everyone {
                 return row()
                     .gap(px(4.))
@@ -1321,11 +1321,10 @@ impl Workbench {
                 str::to_owned,
             );
         let weak = cx.weak_entity();
-        let choices = room
-            .members
-            .iter()
-            .filter(|bot| *bot != &task.bot_id)
-            .filter_map(|id| self.bot_store.bots.iter().find(|bot| &bot.id == id))
+        let choices = self
+            .bot_store
+            .members(room)
+            .filter(|bot| bot.id != task.bot_id)
             .map(|bot| (bot.id.clone(), bot.name.clone()))
             .collect::<Vec<_>>();
         let reassign_room = room.id.clone();

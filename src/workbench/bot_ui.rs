@@ -31,7 +31,7 @@ use gpui_kit::*;
 
 use crate::bot::attachments::{ImageAttachment, image_message};
 use crate::bot::board::TaskStatus;
-use crate::bot::conversation::{MainTurn, mention, parse_message};
+use crate::bot::conversation::{MainTurn, mention};
 use crate::bot::{
     ActivityKind, BotActivity, BotCli, BotConversation, BotDefinition, BotRun, BotRunStatus,
     CoordinatorChoice,

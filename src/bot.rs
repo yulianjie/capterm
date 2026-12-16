@@ -144,6 +144,9 @@ pub(crate) struct BotDefinition {
     pub(crate) avatar: Option<Arc<gpui_kit::Image>>,
     #[serde(default)]
     pub(crate) hidden: bool,
+    // None preserves the global scope of assistants created by earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) visible_project_id: Option<String>,
     #[serde(default)]
     pub(crate) description: String,
     #[serde(default)]
@@ -169,6 +172,17 @@ pub(crate) struct BotDefinition {
 }
 
 impl BotDefinition {
+    pub(crate) fn available_in(&self, project_id: &str) -> bool {
+        self.visible_project_id
+            .as_deref()
+            .is_none_or(|id| id == project_id)
+    }
+
+    pub(crate) fn check_project(&self, project_id: &str) -> Result<()> {
+        ensure!(self.available_in(project_id), "此助手在当前项目中不可用。");
+        Ok(())
+    }
+
     pub(crate) fn coordinates_only(&self) -> bool {
         self.coordination_only == Some(true)
     }
@@ -643,6 +657,22 @@ impl From<StoredBotConversation> for BotConversation {
 }
 
 impl BotConversation {
+    // Preserve the saved roster when a global assistant becomes project-specific.
+    // Unlike hiding, narrowing its scope also suspends existing memberships.
+    pub(crate) fn has_member(&self, bot: &BotDefinition) -> bool {
+        bot.available_in(&self.project_id) && self.members.contains(&bot.id)
+    }
+
+    pub(crate) fn invite(&mut self, bot: &BotDefinition) -> Result<()> {
+        bot.check_project(&self.project_id)?;
+        ensure!(self.direct_bot_id.is_none(), "请先打开协作会话");
+        ensure!(!self.archived, "请先取消归档。");
+        if !self.members.contains(&bot.id) {
+            self.members.push(bot.id.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn turn_mut(&mut self, id: &str) -> Option<&mut conversation::MainTurn> {
         self.turns
             .iter_mut()
@@ -1265,10 +1295,14 @@ impl BotStore {
         {
             store.active_project_id = default_project_id();
         }
-        let legacy_members: Vec<_> = store.bots.iter().map(|bot| bot.id.clone()).collect();
         for room in &mut store.conversations {
             if room.legacy_members_missing {
-                room.members = legacy_members.clone();
+                room.members = store
+                    .bots
+                    .iter()
+                    .filter(|bot| bot.available_in(&room.project_id))
+                    .map(|bot| bot.id.clone())
+                    .collect();
                 room.legacy_members_missing = false;
             }
             room.migrate_tasks();
@@ -1631,6 +1665,11 @@ impl BotStore {
         };
         ensure!(disk.is_object(), "Bot 工作台数据格式错误");
         let mut registry = Self::default();
+        if bot.visible_project_id.is_some()
+            && let Some(projects) = disk.get("projects")
+        {
+            registry.projects = serde_json::from_value(projects.clone())?;
+        }
         if let Some(bots) = disk.get_mut("bots") {
             registry.bots = serde_json::from_value(bots.take())?;
         }
@@ -1679,6 +1718,12 @@ impl BotStore {
     }
 
     pub(crate) fn save_definition(&mut self, mut bot: BotDefinition) -> Result<String> {
+        if let Some(id) = bot.visible_project_id.as_deref() {
+            ensure!(
+                is_default_project(id) || self.project(id).is_some(),
+                "助手所属项目已不存在。"
+            );
+        }
         bot.name = bot.name.trim().to_owned();
         bot.role = bot.role.trim().to_owned();
         ensure!(
@@ -1819,12 +1864,41 @@ impl BotStore {
         Ok(())
     }
 
-    pub(crate) fn visible_bots(&self) -> impl Iterator<Item = &BotDefinition> {
-        self.bots.iter().filter(|bot| !bot.hidden)
+    pub(crate) fn bots_in_project(
+        &self,
+        project_id: &str,
+    ) -> impl Iterator<Item = &BotDefinition> + Clone {
+        self.bots
+            .iter()
+            .filter(move |bot| bot.available_in(project_id))
     }
 
-    pub(crate) fn new_conversation_members(&self, selected: Option<&[String]>) -> Vec<String> {
-        let visible = self.visible_bots().map(|bot| &bot.id);
+    pub(crate) fn visible_bots(
+        &self,
+        project_id: &str,
+    ) -> impl Iterator<Item = &BotDefinition> + Clone {
+        self.bots_in_project(project_id).filter(|bot| !bot.hidden)
+    }
+
+    pub(crate) fn members(&self, room: &BotConversation) -> impl Iterator<Item = &BotDefinition> {
+        room.members.iter().filter_map(move |id| {
+            self.bots_in_project(&room.project_id)
+                .find(|bot| &bot.id == id)
+        })
+    }
+
+    pub(crate) fn direct_bot(&self, room: &BotConversation) -> Option<&BotDefinition> {
+        let id = room.direct_bot_id.as_deref()?;
+        self.bots_in_project(&room.project_id)
+            .find(|bot| bot.id == id)
+    }
+
+    pub(crate) fn new_conversation_members(
+        &self,
+        project_id: &str,
+        selected: Option<&[String]>,
+    ) -> Vec<String> {
+        let visible = self.visible_bots(project_id).map(|bot| &bot.id);
         let Some(selected) = selected else {
             return visible.cloned().collect();
         };
@@ -1883,7 +1957,7 @@ impl BotStore {
             working_dir,
             id: id.clone(),
             title: title.to_owned(),
-            members: self.new_conversation_members(selected),
+            members: self.new_conversation_members(project_id, selected),
             read_grants: Vec::new(),
             direct_bot_id: None,
             pinned: false,
@@ -2064,6 +2138,7 @@ impl BotStore {
             .iter_mut()
             .find(|room| room.id == conversation_id)
             .context("会话已不存在")?;
+        bot.check_project(&conversation.project_id)?;
         let mut bot_runs = conversation
             .runs
             .iter()
@@ -2193,7 +2268,7 @@ impl BotStore {
             let peers: Vec<_> = self
                 .bots
                 .iter()
-                .filter(|peer| conversation.members.contains(&peer.id))
+                .filter(|peer| conversation.has_member(peer))
                 .collect();
             input = board::worker_input(
                 &context,

@@ -13,7 +13,7 @@
 ## 配置前先确认执行环境
 
 1. 在 Bot 左栏新建助手，或右键已有助手选择「编辑助手」。核对执行环境、系统用户和助手目录。CLI 在助手目录中启动并发现技能。跨环境时需配置项目根目录映射。任务详情中的「启动目录」用于核对 CLI 配置，「任务目录」用于核对项目文件。参见 [工作目录与执行位置](design/bot-mode.md#工作目录与执行位置)。
-2. 在「CLI 与模型」里选择 CLI。找不到命令时填写该机器上的完整路径。Windows 本机可以识别受支持的 npm 启动器和 DeepSeek Harness 桌面安装中的 CLI。下文的 Shell 示例适用于 Linux、macOS 和 WSL。
+2. 在「运行配置」里选择 CLI。找不到命令时填写该机器上的完整路径。Windows 本机可以识别受支持的 npm 启动器和 DeepSeek Harness 桌面安装中的 CLI。下文的 Shell 示例适用于 Linux、macOS 和 WSL。
 3. 默认模型先留空，权限选「CLI 默认」。切换 CLI 时，检查并清空或更换旧的程序路径和模型。保存后发一条新任务，验证能否使用项目需要的技能和工具。
 
 这里的**成员助手**包括私聊和被 `@` 点名的助手。**主助手**负责派工与汇总，使用独立的启动设置。CLI 内部的子助手由各自的 CLI 或扩展管理，和 CapTerm 任务板上的成员分开配置。
@@ -86,6 +86,6 @@ printf '%s\n' '{"type":"get_commands"}' | pi --offline --no-session --mode rpc
 ## 启动失败怎么查
 
 - **并行任务立即报 `Failed to open channel (ConnectFailed)`。** 此时 SSH 尚未启动远端 CLI。先按 [SSH 并发通道限制与远端配置](ssh-max-sessions.md)核对服务端是否记录了 `no more sessions`。
-- **`Unknown option: -`，很快退出且没有回复。** 先看「编辑助手 → CLI 与模型」。例如选了 Codex CLI 却保留 `capterm-pi`，Pi 就会收到 Codex 的 `exec --json … -`。要用 Pi 就选回 Pi 并保留匹配的脚本，要用 Codex 就清空旧路径或指定正确的 `codex`。自动重试只会补充任务指令，无法替你改启动参数。
+- **`Unknown option: -`，很快退出且没有回复。** 先看「编辑助手 → 运行配置」。例如选了 Codex CLI 却保留 `capterm-pi`，Pi 就会收到 Codex 的 `exec --json … -`。要用 Pi 就选回 Pi 并保留匹配的脚本，要用 Codex 就清空旧路径或指定正确的 `codex`。自动重试只会补充任务指令，无法替你改启动参数。
 - **命令能启动，技能或角色却消失。** 比较相同目录下默认命令和脚本的版本、项目信任、技能目录与扩展。模型列表正常只能说明模型查询成功。
 - **脚本能手动运行，CapTerm 收不到结果。** 检查脚本是否保留标准输入、原样转发参数和退出码，并只向标准输出写入 CLI 的事件流。Shell 脚本可用 `exec "$cli_bin" "$@"` 转发，额外诊断写到标准错误。

@@ -50,7 +50,10 @@ impl Workbench {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        if thread.is_some_and(|room| room.archived) {
+        let unavailable = thread.is_some_and(|room| {
+            room.direct_bot_id.is_some() && self.bot_store.direct_bot(room).is_none()
+        });
+        if unavailable || thread.is_some_and(|room| room.archived) {
             return row()
                 .h(px(44.))
                 .flex_shrink_0()
@@ -60,7 +63,17 @@ impl Workbench {
                 .border_color(p.line)
                 .bg(p.base)
                 .child(icon(IconName::Archive, 14., p.muted))
-                .child(muted("恢复会话后可继续发送消息", p).text_size(ui_text(12.)));
+                .child(
+                    muted(
+                        if unavailable {
+                            "此助手在当前项目中不可用，仅可查看历史记录。"
+                        } else {
+                            "恢复会话后可继续发送消息"
+                        },
+                        p,
+                    )
+                    .text_size(ui_text(12.)),
+                );
         }
         let input = self.bot_ui.composer.read(cx);
         let paste_owner = cx.weak_entity();
@@ -106,7 +119,7 @@ impl Workbench {
         } else {
             "停止本轮"
         };
-        let parsed = parse_message(&value, None, &self.bot_store.bots).ok();
+        let parsed = self.bot_store.project_message(thread, &value, None).ok();
         let selected_task = replying.and_then(|(room, task, _)| {
             self.bot_store
                 .conversations
@@ -614,7 +627,11 @@ impl Workbench {
         let Some(task) = thread.task(task) else {
             return;
         };
-        let Some(bot) = self.bot_store.bots.iter().find(|bot| bot.id == task.bot_id) else {
+        let Some(bot) = self
+            .bot_store
+            .bots_in_project(&thread.project_id)
+            .find(|bot| bot.id == task.bot_id)
+        else {
             return;
         };
         let Some(run) = task
@@ -763,8 +780,7 @@ impl Workbench {
         let query = query.to_lowercase();
         let mut items: Vec<_> = self
             .bot_store
-            .bots
-            .iter()
+            .bots_in_project(room.map_or(&self.bot_store.active_project_id, |r| &r.project_id))
             .filter_map(|bot| {
                 let name = bot.name.to_lowercase();
                 let member = room.is_some_and(|room| room.members.contains(&bot.id));

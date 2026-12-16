@@ -237,12 +237,7 @@ fn room_preview(
 
 impl Workbench {
     fn group_avatar(&self, room: &BotConversation, sz: f32, p: Palette) -> Div {
-        let members: Vec<_> = room
-            .members
-            .iter()
-            .filter_map(|id| self.bot_store.bots.iter().find(|b| &b.id == id))
-            .take(4)
-            .collect();
+        let members: Vec<_> = self.bot_store.members(room).take(4).collect();
         let group = row()
             .size(px(sz))
             .flex_shrink_0()
@@ -618,8 +613,7 @@ impl Workbench {
             }
             let mut bots: Vec<_> = self
                 .bot_store
-                .bots
-                .iter()
+                .bots_in_project(&self.bot_store.active_project_id)
                 .filter(|b| {
                     b.hidden == hidden
                         && (matches(&b.name)
@@ -892,7 +886,21 @@ impl Workbench {
         let name = b.name.clone();
         let hidden = b.hidden;
         let to_mention = name.clone();
-        let archived = room.is_some_and(|room| room.archived);
+        let group = room.filter(|room| !room.archived && room.direct_bot_id.is_none());
+        let can_mention = group.is_some();
+        let joined = group.is_some_and(|room| room.has_member(b));
+        let pinned = self.settings.bot_layout.pinned_bots.contains(&id);
+        let profile_id = b.profile_id.clone();
+        let ssh = !crate::bot::on_device(&profile_id);
+        let connected = ssh && self.bot_online(&b.profile_id);
+        let connecting = ssh && self.bot_connecting(&b.profile_id);
+        let scope = b.visible_project_id.as_deref().map(|project_id| {
+            let name = self
+                .bot_store
+                .project(project_id)
+                .map_or("默认项目", |p| p.name.as_str());
+            format!("仅「{name}」可见")
+        });
         let selected = room.and_then(|r| r.direct_bot_id.as_deref()) == Some(id.as_str());
         let surface = if selected { p.tint } else { p.panel };
         let profile = b.clone();
@@ -934,6 +942,9 @@ impl Workbench {
                                     .child(navigation_text(profile.role.clone(), p.muted, 12.)),
                             ),
                     )
+                    .when_some(scope.clone(), |card, label| {
+                        card.child(navigation_text(label, p.accent, 12.))
+                    })
                     .child(navigation_text(status_text.clone(), status_color, 12.))
                     .child(navigation_text(path.clone(), p.muted, 12.))
                     .child(navigation_text(profile.working_dir.clone(), p.dim, 11.5))
@@ -978,7 +989,14 @@ impl Workbench {
                     col()
                         .min_w_0()
                         .flex_1()
-                        .child(navigation_text(name.clone(), p.ink, 13.))
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .child(navigation_text(name.clone(), p.ink, 13.))
+                                .when(b.visible_project_id.is_some(), |line| {
+                                    line.child(icon(IconName::Folder, 12., p.accent))
+                                }),
+                        )
                         .child(navigation_text(
                             presence.text.clone(),
                             presence.text_color(p),
@@ -986,7 +1004,7 @@ impl Workbench {
                         )),
                 )
             })
-            .when(!rail && !archived, |r| {
+            .when(!rail && can_mention, |r| {
                 r.child(
                     div()
                         .absolute()
@@ -1023,99 +1041,140 @@ impl Workbench {
                 let mention = name.clone();
                 let dir = id.clone();
                 let pin = id.clone();
-                let connect = id.clone();
-                m.item(copy_text_item("复制助手名称", name.clone()))
-                    .item(menu_action("私聊", &weak, move |v, w, c| {
-                        v.open_bot_dm(&id, w, c)
-                    }))
+                let profile = profile_id.clone();
+                let delete_view = weak.clone();
+                m.min_w(px(188.))
                     .item(
-                        menu_action("@ 提及", &weak, move |v, w, c| {
+                        menu_action("私聊", &weak, move |v, w, c| v.open_bot_dm(&id, w, c))
+                            .icon(IconName::MessageSquare),
+                    )
+                    .item(
+                        menu_action("提及", &weak, move |v, w, c| {
                             v.insert_bot_mention(&mention, w, c)
                         })
-                        .disabled(archived),
+                        .icon(IconName::AtSign)
+                        .disabled(!can_mention),
                     )
                     .item(
-                        menu_action("邀请到当前会话", &weak, move |v, _, c| {
-                            v.invite_bot_to_active(&invite, c)
-                        })
-                        .disabled(archived),
+                        menu_action(
+                            if joined {
+                                "已在当前会话"
+                            } else {
+                                "邀请到当前会话"
+                            },
+                            &weak,
+                            move |v, _, c| v.invite_bot_to_active(&invite, c),
+                        )
+                        .icon(IconName::UserPlus)
+                        .disabled(!can_mention || joined),
                     )
-                    .item(menu_action(
-                        "在终端中打开目录",
-                        &weak,
-                        move |v, w, c| {
+                    .separator()
+                    .item(
+                        menu_action("编辑助手", &weak, move |v, w, c| {
+                            v.open_bot_form(Some(&edit), w, c)
+                        })
+                        .icon(IconName::SquarePen),
+                    )
+                    .item(
+                        menu_action("从助手目录生成简介", &weak, move |v, w, c| {
+                            v.retry_bot_summary(&summarize, w, c)
+                        })
+                        .icon(IconName::Sparkle),
+                    )
+                    .item(copy_text_item("复制助手名称", name.clone()))
+                    .separator()
+                    .item(
+                        menu_action("在终端中打开目录", &weak, move |v, w, c| {
                             let room = v.active_bot_conversation().map(|room| room.id.clone());
                             if let Err(e) =
                                 v.open_bot_directory_in_room(&dir, room.as_deref(), w, c)
                             {
                                 v.show_bot_ui_error(e, c);
                             }
-                        },
-                    ))
-                    .item(menu_action(
-                        "连接 / 断开主机",
-                        &weak,
-                        move |v, w, c| {
-                            if let Some(profile) = v
-                                .bot_store
-                                .bots
-                                .iter()
-                                .find(|b| b.id == connect)
-                                .map(|b| b.profile_id.clone())
-                            {
-                                if !crate::bot::on_device(&profile) {
+                        })
+                        .icon(IconName::SquareTerminal),
+                    )
+                    .when(ssh, |menu| {
+                        let label = if connected {
+                            "断开主机"
+                        } else if connecting {
+                            "正在连接…"
+                        } else {
+                            "连接主机"
+                        };
+                        menu.item(
+                            menu_action(label, &weak, move |v, w, c| {
+                                if connected {
                                     if let Some(link) =
                                         v.bot_tab(&profile).and_then(|t| t.connection.clone())
                                     {
                                         v.disconnect(link);
-                                    } else {
-                                        v.connect_bot_host(&profile, w, c);
                                     }
+                                } else if !v.bot_online(&profile) && !v.bot_connecting(&profile) {
+                                    v.connect_bot_host(&profile, w, c);
                                 }
-                            }
-                        },
-                    ))
-                    .item(menu_action(
-                        "置顶 / 取消置顶",
-                        &weak,
-                        move |v, _, c| {
-                            let list = &mut v.settings.bot_layout.pinned_bots;
-                            if list.contains(&pin) {
-                                list.retain(|id| id != &pin);
-                            } else {
-                                list.push(pin.clone());
-                            }
-                            v.schedule_bot_layout_save(c);
-                        },
-                    ))
-                    .item(menu_action("编辑助手", &weak, move |v, w, c| {
-                        v.open_bot_form(Some(&edit), w, c)
-                    }))
-                    .item(menu_action(
-                        "从助手目录生成简介",
-                        &weak,
-                        move |v, w, c| v.retry_bot_summary(&summarize, w, c),
-                    ))
-                    .item(menu_action(
-                        if hidden { "取消隐藏" } else { "隐藏" },
-                        &weak,
-                        move |v, _, c| {
-                            if let Err(e) = v.change_bot_store(
-                                |s| {
-                                    if let Some(b) = s.bots.iter_mut().find(|b| b.id == hide) {
-                                        b.hidden = !hidden;
-                                    }
-                                    Ok(())
-                                },
-                                c,
-                            ) {
-                                v.show_bot_ui_error(e, c);
-                            }
-                        },
-                    ))
-                    .item(menu_action("删除助手", &weak, move |v, w, c| {
-                        v.confirm_bot_removal(&remove, Removal::Bot, w, c)
-                    }))
+                            })
+                            .icon(IconName::Plug)
+                            .disabled(connecting),
+                        )
+                    })
+                    .separator()
+                    .item(
+                        menu_action(
+                            if pinned { "取消置顶" } else { "置顶" },
+                            &weak,
+                            move |v, _, c| {
+                                let list = &mut v.settings.bot_layout.pinned_bots;
+                                if pinned {
+                                    list.retain(|id| id != &pin);
+                                } else if !list.contains(&pin) {
+                                    list.push(pin.clone());
+                                }
+                                v.schedule_bot_layout_save(c);
+                            },
+                        )
+                        .icon(if pinned {
+                            IconName::PinOff
+                        } else {
+                            IconName::Pin
+                        }),
+                    )
+                    .item(
+                        menu_action(
+                            if hidden { "取消隐藏" } else { "隐藏" },
+                            &weak,
+                            move |v, _, c| {
+                                if let Err(e) = v.change_bot_store(
+                                    |s| {
+                                        if let Some(b) = s.bots.iter_mut().find(|b| b.id == hide) {
+                                            b.hidden = !hidden;
+                                        }
+                                        Ok(())
+                                    },
+                                    c,
+                                ) {
+                                    v.show_bot_ui_error(e, c);
+                                }
+                            },
+                        )
+                        .icon(if hidden {
+                            IconName::Eye
+                        } else {
+                            IconName::EyeOff
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::element(move |_, _| {
+                            div().text_color(p.danger).child("删除助手")
+                        })
+                        .icon(icon(IconName::Trash, 14., p.danger))
+                        .on_click(move |_, w, c| {
+                            let _ = delete_view.update(c, |v, c| {
+                                v.confirm_bot_removal(&remove, Removal::Bot, w, c)
+                            });
+                        }),
+                    )
             })
     }
 }

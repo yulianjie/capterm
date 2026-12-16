@@ -168,6 +168,55 @@ pub(crate) struct AddressedMessage {
     pub everyone: bool,
 }
 
+impl super::BotStore {
+    pub(crate) fn project_message(
+        &self,
+        room: Option<&BotConversation>,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<AddressedMessage> {
+        let project = room.map_or(&self.active_project_id, |r| &r.project_id);
+        // Resolve the longest name first. A scoped-out name must not redirect
+        // to a shorter global name or fall through to automatic dispatch.
+        let message = parse_message(prompt, model, &self.bots)?;
+        for id in &message.assistants {
+            ensure!(
+                self.bots_in_project(project).any(|bot| &bot.id == id),
+                "当前项目中找不到提及的助手，请从助手列表选择。"
+            );
+        }
+        Ok(message)
+    }
+
+    pub(crate) fn addressed_message(
+        &self,
+        room: &BotConversation,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<AddressedMessage> {
+        let mut message = self.project_message(Some(room), prompt, model)?;
+        if room.direct_bot_id.is_some() {
+            let bot = self
+                .direct_bot(room)
+                .context("此助手在当前项目中不可用。")?;
+            ensure!(
+                message.assistants.is_empty() || message.assistants == [bot.id.clone()],
+                "私聊只能发送给当前助手。"
+            );
+            message.assistants = vec![bot.id.clone()];
+        } else if message.everyone {
+            let mut members = self.members(room).peekable();
+            ensure!(members.peek().is_some(), "请先邀请助手加入会话。");
+            for bot in members {
+                if !message.assistants.contains(&bot.id) {
+                    message.assistants.push(bot.id.clone());
+                }
+            }
+        }
+        Ok(message)
+    }
+}
+
 pub(crate) fn mention(name: &str) -> String {
     if name
         .chars()
@@ -849,6 +898,7 @@ mod tests {
             role: String::new(),
             color: String::new(),
             hidden: false,
+            visible_project_id: None,
             profile_id: "test".into(),
             description: "review".into(),
             default_model: String::new(),

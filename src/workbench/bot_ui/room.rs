@@ -13,6 +13,14 @@ impl Workbench {
         c: &mut Context<Self>,
     ) {
         let project_id = self.bot_store.active_project_id.clone();
+        if !self
+            .bot_store
+            .bots_in_project(&project_id)
+            .any(|bot| bot.id == bot_id)
+        {
+            self.show_bot_ui_error("此助手在当前项目中不可用。", c);
+            return;
+        }
         let id = self
             .bot_store
             .conversations
@@ -25,10 +33,9 @@ impl Workbench {
             self.change_bot_store(
                 |s| {
                     let name = s
-                        .bots
-                        .iter()
+                        .bots_in_project(&project_id)
                         .find(|b| b.id == bot_id)
-                        .context("助手已不存在")?
+                        .context("此助手在当前项目中不可用。")?
                         .name
                         .clone();
                     let id = s.create_conversation_in_project(&project_id, &name)?;
@@ -80,12 +87,12 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == id)
                     .context("会话已不存在")?;
-                ensure!(r.direct_bot_id.is_none(), "请先打开协作会话");
-                ensure!(!r.archived, "请先取消归档。");
-                if !r.members.iter().any(|b| b == bot) {
-                    r.members.push(bot.into());
-                }
-                Ok(())
+                r.invite(
+                    s.bots
+                        .iter()
+                        .find(|b| b.id == bot)
+                        .context("助手已不存在")?,
+                )
             },
             cx,
         ) {

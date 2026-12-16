@@ -127,7 +127,7 @@ impl LaunchSpec {
             .context("助手已不存在")?;
         let shared_read = task
             .shared_read()
-            .map(|request| request.resolve(room, &task.bot_id))
+            .map(|request| request.resolve(store, room, &task.bot_id))
             .transpose()?;
         if shared_read.is_some() {
             ensure!(
@@ -593,6 +593,7 @@ pub(crate) fn queue_stamp(
         .iter()
         .find(|r| r.id == room)
         .context("会话已不存在")?;
+    bot.check_project(&room.project_id)?;
     if room.project_id == super::DEFAULT_PROJECT_ID
         && room.working_dir.is_empty()
         && !bot.coordinates_only()
