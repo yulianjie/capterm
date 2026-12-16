@@ -40,6 +40,7 @@ pub(crate) enum TurnEventKind {
     CoordinatorResolved,
     ProjectRules,
     RulesChanged,
+    ScopeRejected,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,13 +84,20 @@ impl MainTurn {
         self.pending_changes().any(|e| {
             matches!(
                 e.kind,
-                TurnEventKind::Steering | TurnEventKind::RulesChanged
+                TurnEventKind::Steering
+                    | TurnEventKind::RulesChanged
+                    | TurnEventKind::ScopeRejected
             )
         })
     }
 
     pub(crate) fn revision_pending(&self) -> bool {
         self.user_revision_pending() || self.pending_handoff_conflicts().next().is_some()
+    }
+
+    pub(crate) fn rejected_scope(&self) -> Option<&TurnEvent> {
+        self.pending_changes()
+            .find(|event| event.kind == TurnEventKind::ScopeRejected)
     }
 
     pub(crate) fn request_version(&self) -> usize {

@@ -592,7 +592,7 @@ impl Workbench {
             flow_link(format!("{id}-resume"), label, IconName::RotateCcw, p).on_click(cx.listener(
                 move |view, _, window, cx| {
                     if let Err(error) = view.resume_bot_schedule(&key, window, cx) {
-                        view.show_bot_ui_error(format!("恢复失败 · {error:#}"), cx);
+                        view.show_bot_ui_error(BotUiError::action("恢复失败", error), cx);
                     }
                 },
             ))
@@ -1764,12 +1764,37 @@ impl Workbench {
                     row.child(
                         flow_link(
                             format!("retry-system-{task_id}"),
-                            "重新运行",
+                            if room.needs_exit_check(task) {
+                                "核实中断任务"
+                            } else if task.restorable() {
+                                "恢复队列"
+                            } else {
+                                "重新运行"
+                            },
                             IconName::RotateCcw,
                             p,
                         )
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
+                                if let Some(bot) = view
+                                    .bot_store
+                                    .conversations
+                                    .iter()
+                                    .find(|r| r.id == room_id)
+                                    .and_then(|r| {
+                                        r.task(&task_id).filter(|t| r.needs_exit_check(t))
+                                    })
+                                    .map(|t| t.bot_id.clone())
+                                {
+                                    view.open_bot_inspector(
+                                        &bot,
+                                        Some(&room_id),
+                                        Some(&task_id),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 if let Err(error) =
                                     view.retry_bot_task(&room_id, &task_id, window, cx)
                                 {
@@ -1839,9 +1864,11 @@ impl Workbench {
                                     })
                                     .child(flow_task_status(TaskStatus::from(run.status), true, p))
                                     .child(muted(
-                                        format!(
-                                            "用时 {}",
-                                            flow_long_elapsed(run.started_at, run.finished_at)
+                                        run_seconds(run).map_or_else(
+                                            || "用时未知".to_owned(),
+                                            |seconds| {
+                                                format!("用时 {}", flow_long_duration(seconds))
+                                            },
                                         ),
                                         p,
                                     ))
@@ -1858,6 +1885,7 @@ impl Workbench {
                                     &activity_key,
                                     activity.collect(),
                                     true,
+                                    run.status.is_running(),
                                     p,
                                     cx,
                                 ))

@@ -371,6 +371,7 @@ struct Workbench {
     bot_ui: bot_ui::BotWorkspaceUi,
     bot_problem: Option<String>,
     bot_runs: HashMap<String, bots::ActiveRun>,
+    bot_workspace_revisions: bot_chat::WorkspaceRevisions,
     bot_takeovers: HashMap<String, bots::BotResume>,
     bot_handoffs: HashMap<String, u64>,
     main_turns: HashMap<bot_chat::TurnKey, bot_chat::LiveTurn>,
@@ -490,6 +491,7 @@ impl Workbench {
             bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
             bot_problem: None,
             bot_runs: HashMap::new(),
+            bot_workspace_revisions: Default::default(),
             bot_takeovers: HashMap::new(),
             bot_handoffs: HashMap::new(),
             main_turns: HashMap::new(),
@@ -622,7 +624,12 @@ impl Workbench {
                     != settings.monitor_pause_in_background;
                 let ui_font_size = settings.ui_font_size();
                 let ui_font_size_changed = self.settings.ui_font_size() != ui_font_size;
+                let markdown_images_changed =
+                    self.settings.markdown_remote_images != settings.markdown_remote_images;
                 self.settings = settings;
+                if markdown_images_changed {
+                    self.reload_markdown_images(cx);
+                }
                 if ui_font_size_changed {
                     Theme::update(cx, |theme| theme.font_size = px(ui_font_size));
                 }

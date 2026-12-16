@@ -182,7 +182,7 @@ pub(super) struct FileLink {
     pub name: String,
 }
 
-fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileLink> {
+pub(super) fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileLink> {
     let destination = destination.split('#').next()?;
     if destination.is_empty()
         || destination.starts_with("//")

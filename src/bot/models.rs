@@ -294,6 +294,7 @@ fn make_remote_invocation(executable: &str, args: &[&str]) -> NativeInvocation {
         dsh_model_patch: None,
         permission_env: None,
         custom_model: None,
+        disable_python_bytecode: false,
     }
 }
 

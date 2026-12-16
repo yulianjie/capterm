@@ -309,6 +309,7 @@ impl BotCli {
             dsh_model_patch,
             custom_model: model.filter(|_| self == Self::Custom).map(str::to_owned),
             permission_env: self.bypass_env().filter(|_| bypass),
+            disable_python_bytecode: false,
         })
     }
 }
@@ -320,6 +321,7 @@ pub(crate) struct NativeInvocation {
     pub(crate) dsh_model_patch: Option<String>,
     pub(crate) custom_model: Option<String>,
     pub(crate) permission_env: Option<(&'static str, &'static str)>,
+    pub(crate) disable_python_bytecode: bool,
 }
 
 impl NativeInvocation {
@@ -327,6 +329,9 @@ impl NativeInvocation {
         let directory = shell_path(working_dir, true);
         let executable = shell_path(&self.executable, false);
         let mut command = format!("CDPATH= cd {directory} && ");
+        if self.disable_python_bytecode {
+            command.push_str("PYTHONDONTWRITEBYTECODE=1 && export PYTHONDONTWRITEBYTECODE && ");
+        }
         if let Some((bin_dir, _)) = self.executable.rsplit_once('/')
             && !bin_dir.contains(':')
         {
@@ -406,6 +411,21 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "48f2c42d-2b55-4aef-bf00-ca621a880490";
+
+    #[test]
+    fn remote_worker_inherits_the_optional_python_bytecode_policy() -> Result<()> {
+        let mut run = BotCli::Codex.invocation("codex", None, None, false, Vec::new())?;
+        assert!(
+            !run.remote_command("/project")
+                .contains("PYTHONDONTWRITEBYTECODE")
+        );
+        run.disable_python_bytecode = true;
+        assert!(
+            run.remote_command("/project")
+                .contains("PYTHONDONTWRITEBYTECODE=1 && export PYTHONDONTWRITEBYTECODE")
+        );
+        Ok(())
+    }
 
     #[test]
     fn codex_file_sandbox_is_explicit_for_start_and_resume() -> Result<()> {

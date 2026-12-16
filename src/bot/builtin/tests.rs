@@ -3,6 +3,8 @@ use crate::bot::board::{TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect
 use crate::ssh::{Connection, TaskExit, TaskOutput};
 use tokio::sync::oneshot;
 
+mod live_venv;
+
 fn open_workbench(directory: &Path) -> Result<(BotStore, File)> {
     let (mut store, lease) = BotStore::open_in(directory)?;
     store.ensure_capterm_bot()?;

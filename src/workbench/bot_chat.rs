@@ -27,6 +27,36 @@ mod workspace_check;
 
 const MAX_IN_FLIGHT_ASSIGNMENTS: usize = 16;
 
+#[derive(Default)]
+pub(super) struct WorkspaceRevisions(HashMap<String, u64>);
+
+impl WorkspaceRevisions {
+    pub(super) fn get(&self, profile: &str) -> u64 {
+        self.0.get(profile).copied().unwrap_or(0)
+    }
+
+    pub(super) fn changed(&mut self, profile: &str) {
+        let revision = self.0.entry(profile.to_owned()).or_default();
+        *revision = revision.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod workspace_revision_tests {
+    use super::WorkspaceRevisions;
+
+    #[test]
+    fn worker_start_and_exit_invalidate_inflight_scans_only_on_the_same_host() {
+        let mut revisions = WorkspaceRevisions::default();
+        let scan = revisions.get("ssh-a");
+        revisions.changed("ssh-b");
+        assert_eq!(scan, revisions.get("ssh-a"));
+        revisions.changed("ssh-a"); // worker starts
+        revisions.changed("ssh-a"); // worker exits before the scan returns
+        assert_ne!(scan, revisions.get("ssh-a"));
+    }
+}
+
 fn coordinator_turn_model<'a>(
     prompt: &str,
     model: Option<&'a str>,
@@ -2160,6 +2190,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if let Some(task) = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|r| r.id == room)
+            .and_then(|r| r.task(task_id))
+            .filter(|t| t.restorable())
+        {
+            return self.resume_bot_schedule(&TurnKey::new(room, &task.turn_id), window, cx);
+        }
         let system = self
             .bot_store
             .conversations

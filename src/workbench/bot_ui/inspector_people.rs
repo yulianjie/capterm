@@ -672,11 +672,7 @@ impl Workbench {
             HistoryKind::Legacy(run) => (
                 run.status.into(),
                 preview(&run.prompt, 100),
-                panel_duration(
-                    run.finished_at
-                        .unwrap_or_else(crate::config::sync_time)
-                        .saturating_sub(run.started_at),
-                ),
+                run_seconds(run).map(panel_duration).unwrap_or_default(),
                 run.bot_id.clone(),
             ),
         };

@@ -76,6 +76,9 @@ where
         None
     };
     command.args(&invocation.args);
+    if invocation.disable_python_bytecode {
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+    }
     if let Some((key, value)) = invocation.permission_env {
         command.env(key, value);
     }
@@ -664,6 +667,7 @@ mod tests {
     #[test]
     fn fixture_worker() -> Result<()> {
         if env::var("CAPTERM_BOT_MODEL").as_deref() == Ok("fixture-direct-model") {
+            assert_eq!(env::var("PYTHONDONTWRITEBYTECODE").as_deref(), Ok("1"));
             assert_eq!(
                 env::var("CAPTERM_BOT_BYPASS_PERMISSIONS").as_deref(),
                 Ok("1")
@@ -733,6 +737,7 @@ mod tests {
             dsh_model_patch: None,
             custom_model: Some("fixture-direct-model".into()),
             permission_env: BotCli::Custom.bypass_env(),
+            disable_python_bytecode: true,
         };
         let (_hold, signal) = oneshot::channel();
         let mut stdout = Vec::new();

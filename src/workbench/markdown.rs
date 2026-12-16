@@ -184,7 +184,7 @@ impl RenderOnce for BotDocument {
     }
 }
 
-fn activate_link(event: &ClickEvent) -> bool {
+pub(super) fn activate_link(event: &ClickEvent) -> bool {
     match event {
         ClickEvent::Mouse(click) => {
             matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
@@ -227,8 +227,103 @@ fn math_extensions() -> MarkdownExtensions {
             MarkdownExtensions::default()
                 .plugin(MathPlugin(false))
                 .plugin(MathPlugin(true))
+                .plugin(MermaidPlugin)
         })
         .clone()
+}
+
+struct MermaidDiagram {
+    image: std::sync::Arc<gpui_kit::Image>,
+    width: f32,
+    height: f32,
+}
+
+fn render_mermaid(source: &str) -> Option<MermaidDiagram> {
+    if source.is_empty() || source.len() > 4096 || source.lines().count() > 100 {
+        return None;
+    }
+    std::panic::catch_unwind(|| {
+        let parsed = mermaid_rs_renderer::parse_mermaid(source).ok()?;
+        let theme = mermaid_rs_renderer::Theme::modern();
+        let config = mermaid_rs_renderer::LayoutConfig::default();
+        let layout = mermaid_rs_renderer::compute_layout(&parsed.graph, &theme, &config);
+        let size = mermaid_rs_renderer::measure_svg_dimensions(&layout, &config, None);
+        if !size.width.is_finite()
+            || !size.height.is_finite()
+            || size.width <= 0.
+            || size.height <= 0.
+            || size.width > 4096.
+            || size.height > 4096.
+        {
+            return None;
+        }
+        let svg = mermaid_rs_renderer::render_svg(&layout, &theme, &config);
+        if svg.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        let scale = (720. / size.width).min(1.);
+        Some(MermaidDiagram {
+            image: std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                svg.into_bytes(),
+            )),
+            width: size.width * scale,
+            height: size.height * scale,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+struct MermaidPlugin;
+impl MarkdownPlugin for MermaidPlugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &str {
+        "capterm-mermaid"
+    }
+    fn parse(
+        &self,
+        node: &::markdown::mdast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let ::markdown::mdast::Node::Code(code) = node else {
+            return None;
+        };
+        if !code
+            .lang
+            .as_deref()
+            .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+        {
+            return None;
+        }
+        let diagram = render_mermaid(&code.value)?;
+        let source = cx.node_source(node)?;
+        Some(
+            MarkdownNode::new(self.name().to_owned(), diagram)
+                .text(source.to_owned())
+                .markdown(source.to_owned()),
+        )
+    }
+    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let Some(diagram) = node.data::<MermaidDiagram>() else {
+            return div().child(node.as_text().to_owned()).into_any_element();
+        };
+        div()
+            .id((
+                "mermaid-block",
+                node.source_range().map_or(0, |range| range.start),
+            ))
+            .overflow_x_scroll()
+            .child(
+                img(diagram.image.clone())
+                    .w(gpui_kit::px(diagram.width))
+                    .h(gpui_kit::px(diagram.height))
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
+    }
 }
 
 struct MathPlugin(bool);
@@ -333,7 +428,7 @@ fn color_bytes(color: Rgba) -> [u8; 3] {
     [color.r, color.g, color.b].map(|component| (component.clamp(0., 1.) * 255.).round() as u8)
 }
 
-fn web_link(destination: &str) -> Option<Url> {
+pub(super) fn web_link(destination: &str) -> Option<Url> {
     let (scheme, _) = destination.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
@@ -344,7 +439,15 @@ fn web_link(destination: &str) -> Option<Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::web_link;
+    use super::{render_mermaid, web_link};
+
+    #[test]
+    fn mermaid_renders_offline_and_rejects_oversized_sources() {
+        let diagram = render_mermaid("flowchart LR\nA[Start] --> B[Done]").unwrap();
+        assert!(diagram.width > 0. && diagram.height > 0.);
+        assert!(diagram.image.bytes.starts_with(b"<svg"));
+        assert!(render_mermaid(&"x".repeat(4097)).is_none());
+    }
 
     #[test]
     fn only_explicit_web_links_are_opened() {

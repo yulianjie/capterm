@@ -41,6 +41,71 @@ impl LiveTurn {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn retry_stopped_task(
+        &mut self,
+        room: &str,
+        id: &str,
+        expected: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        ensure!(!self.bot_runs.contains_key(expected), "原执行仍在运行。");
+        let bindings: HashMap<_, _> = self
+            .bot_store
+            .bots
+            .iter()
+            .filter_map(|bot| Some((bot.id.clone(), self.assignment_binding(room, bot).ok()?)))
+            .collect();
+        // Confirm the exact run, validate the original queue fingerprints and
+        // stage the retry in one transaction. An error leaves the graph intact.
+        let (key, pending) = self.activate_task_round(
+            room,
+            id,
+            |store| {
+                store
+                    .conversations
+                    .iter_mut()
+                    .find(|r| r.id == room)
+                    .context("会话已不存在")?
+                    .confirm_stopped(id, expected)?;
+                let bot = store.retry_task(room, id)?;
+                let binding = bindings
+                    .get(&bot)
+                    .context("请检查原助手的执行配置")?
+                    .clone();
+                let thread = store
+                    .conversations
+                    .iter_mut()
+                    .find(|r| r.id == room)
+                    .unwrap();
+                ensure!(thread.members.contains(&bot), "助手已不在当前会话中");
+                let mut pending = vec![BoundTask {
+                    id: id.to_owned(),
+                    binding,
+                }];
+                pending.extend(restore_dependents(thread, id, &bindings)?);
+                Ok(pending)
+            },
+            cx,
+        )?;
+        let live = self.main_turns.get_mut(&key).unwrap();
+        for task in pending {
+            if let Some(row) = self
+                .bot_store
+                .conversations
+                .iter()
+                .find(|r| r.id == room)
+                .and_then(|r| r.task(&task.id))
+            {
+                live.peers.insert(row.bot_id.clone(), task.binding.clone());
+            }
+            live.rebind_pending(task);
+        }
+        self.settle_bot_round(&key, window, cx);
+        self.sync_bot_notices(window, cx);
+        Ok(())
+    }
+
     pub(in crate::workbench) fn steer_bot_round(
         &mut self,
         key: &TurnKey,
@@ -293,6 +358,69 @@ fn interrupted_before_decision(room: &BotConversation, turn: &MainTurn) -> bool 
         })
 }
 
+fn restored_binding(
+    room: &BotConversation,
+    task: &crate::bot::board::BoardTask,
+    bindings: &HashMap<String, String>,
+) -> Result<BoundTask> {
+    room.check_resumption(task)?;
+    let binding = bindings
+        .get(&task.bot_id)
+        .context("队列中的助手已不可用。")?;
+    ensure!(
+        room.members.contains(&task.bot_id) && task.queued_binding.as_ref() == Some(binding),
+        "#{} 的执行配置已变化，请单独处理。",
+        task.seq
+    );
+    Ok(BoundTask {
+        id: task.id.clone(),
+        binding: binding.clone(),
+    })
+}
+
+fn restore_dependents(
+    room: &mut BotConversation,
+    id: &str,
+    bindings: &HashMap<String, String>,
+) -> Result<Vec<BoundTask>> {
+    let turn = &room.task(id).context("任务已不存在")?.turn_id;
+    let mut selected = HashSet::from([id.to_owned()]);
+    let mut pending = Vec::new();
+    loop {
+        let before = selected.len();
+        for task in room
+            .tasks
+            .iter()
+            .filter(|t| &t.turn_id == turn && t.restorable())
+        {
+            if !selected.contains(&task.id)
+                && (task.depends_on.iter().any(|dep| selected.contains(dep))
+                    || (!task.parallel
+                        && task
+                            .parent_task_id()
+                            .is_some_and(|dep| selected.contains(dep))))
+            {
+                pending.push(restored_binding(room, task, bindings)?);
+                selected.insert(task.id.clone());
+            }
+        }
+        if before == selected.len() {
+            break;
+        }
+    }
+    for task in room
+        .tasks
+        .iter_mut()
+        .filter(|t| t.restorable() && selected.contains(&t.id))
+    {
+        let task = std::sync::Arc::make_mut(task);
+        task.status = TaskStatus::Queued;
+        task.detail = None;
+        task.finished_at = None;
+    }
+    Ok(pending)
+}
+
 fn restore_queue_with_decision(
     room: &mut BotConversation,
     turn: &str,
@@ -306,25 +434,10 @@ fn restore_queue_with_decision(
         .filter(|t| t.turn_id == turn && t.status == TaskStatus::Interrupted)
     {
         if !task.restorable() {
-            ensure!(
-                task.run_id.is_none(),
-                "#{} 的上次执行未确认，请先核实并单独处理。",
-                task.seq
-            );
+            room.check_resumption(task)?;
             continue;
         }
-        let binding = bindings
-            .get(&task.bot_id)
-            .context("队列中的助手已不可用。")?;
-        ensure!(
-            room.members.contains(&task.bot_id) && task.queued_binding.as_ref() == Some(binding),
-            "#{} 的执行配置已变化，请单独处理。",
-            task.seq
-        );
-        pending.push(BoundTask {
-            id: task.id.clone(),
-            binding: binding.clone(),
-        });
+        pending.push(restored_binding(room, task, bindings)?);
     }
     let revising = room
         .turns
@@ -370,6 +483,35 @@ mod coordinator_recovery_tests {
             }],
             "tasks": tasks
         }))?)
+    }
+
+    #[test]
+    fn retry_restores_only_verified_downstream_work_and_keeps_dependency_order() -> Result<()> {
+        let mut room = room_with_tasks(json!([
+            {"id":"root", "turn_id":"round", "bot_id":"bot", "bot_name":"bot", "caller":{"kind":"coordinator"},
+                "status":"queued", "request":"Write", "created_at":1},
+            {"id":"publish", "turn_id":"round", "bot_id":"bot", "bot_name":"bot", "caller":{"kind":"coordinator"},
+                "status":"interrupted", "request":"Publish", "created_at":2, "queued_binding":"current","depends_on":["review"]},
+            {"id":"review", "turn_id":"round", "bot_id":"bot", "bot_name":"bot", "caller":{"kind":"coordinator"},
+                "status":"interrupted", "request":"Review", "created_at":3,"queued_binding":"current","depends_on":["root"]},
+            {"id":"other", "turn_id":"round", "bot_id":"bot", "bot_name":"bot", "caller":{"kind":"coordinator"},
+                "status":"interrupted", "request":"Other", "created_at":4,"queued_binding":"current"}
+        ]))?;
+        let mut bindings = HashMap::from([("bot".into(), "changed".into())]);
+        assert!(restore_dependents(&mut room, "root", &bindings).is_err());
+        assert!(room.task("review").unwrap().restorable());
+        bindings.insert("bot".into(), "current".into());
+        let pending = restore_dependents(&mut room, "root", &bindings)?;
+        assert_eq!(
+            pending.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["review", "publish"]
+        );
+        assert!(room.task("other").unwrap().restorable());
+        assert!(!room.ready_to_start(room.task("review").unwrap()));
+        std::sync::Arc::make_mut(&mut room.tasks[0]).status = TaskStatus::Succeeded;
+        assert!(room.ready_to_start(room.task("review").unwrap()));
+        assert!(!room.ready_to_start(room.task("publish").unwrap()));
+        Ok(())
     }
 
     #[test]

@@ -30,8 +30,20 @@ pub(crate) struct ResolvedWorkspace {
     pub(crate) work_paths: WorkPaths,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     input_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic_runtime_reads: Vec<String>,
+    #[serde(default)]
+    runtime_scanned: Option<bool>,
+    // Canonical targets supplement the declared paths; they never grant access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alias_reservations: Vec<access::AliasReservation>,
+    // Old snapshots predate recursive alias checks and cannot prove completeness.
+    #[serde(default)]
+    access_scanned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) lock_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scan_warning: Option<String>,
     // Old snapshots used working_dir for both the task files and the CLI.
     #[serde(rename = "working_dir")]
     pub(crate) task_dir: String,
@@ -65,6 +77,15 @@ pub(crate) struct CheckedLaunch {
     pub(crate) workspace: ResolvedWorkspace,
     pub(crate) rules: Option<String>,
     pub(crate) bot_rules: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidScope;
+
+impl std::fmt::Display for InvalidScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("派工范围无效，请修正范围或改派给覆盖该目录的助手")
+    }
 }
 
 impl LaunchSpec {
@@ -136,6 +157,11 @@ impl LaunchSpec {
     ) -> Result<CheckedLaunch> {
         let mut workspace =
             ResolvedWorkspace::resolve(&self.plan, &self.assistant_dir, connection).await?;
+        workspace.read_only = self.read_only;
+        let paths = self.work_paths.for_sandbox(self.read_only)?;
+        if !paths.is_empty() && (self.plan.coordination_only || workspace.allows_scope_updates()) {
+            workspace.validate_scope(&paths).context(InvalidScope)?;
+        }
         let bot_rules = local_agent::read_bot_instructions(
             &self.plan.profile_id,
             &self.assistant_dir,
@@ -145,10 +171,9 @@ impl LaunchSpec {
         workspace.bot_rules_digest = bot_rules
             .as_deref()
             .map(|text| local_agent::project_rules_digest(Some(text)));
-        workspace.read_only = self.read_only;
         workspace.verify(&self.inputs, connection).await?;
         workspace
-            .resolve_access(&self.work_paths, &self.inputs, connection)
+            .resolve_access(&paths, &self.inputs, connection)
             .await;
         Ok(CheckedLaunch {
             shared_result: None,
@@ -188,6 +213,7 @@ impl CheckedLaunch {
             "previous_result": previous.map(|r| super::excerpt_tail(&r.output,4096)),
             "handoffs": handoffs.iter().map(|(_, report)| report).collect::<Vec<_>>(),
             "verified_inputs": self.spec.inputs.keys().collect::<Vec<_>>(),
+            "automatic_runtime_reads": self.workspace.automatic_runtime_reads,
             "project_root": self.workspace.project_root,
             "task_directory": self.workspace.task_dir,
             "read_only": self.workspace.read_only,
@@ -233,6 +259,16 @@ impl CheckedLaunch {
             "bot_rules":self.bot_rules,
             "instructions":"Follow project_rules from BOTS.md for collaboration, dependencies and handoffs. Apply bot_rules from your own BOT.md to your role, procedure and deliverables, ahead of older profile text. Both are subordinate to the user's scope and the CapTerm protocol. Do not change permissions or claim additional authority. If requirements conflict, report the conflict.",
         });
+        if work.plan.within_project && !work.plan.coordination_only && work.project_root.is_some() {
+            record["runtime_discovery_complete"] = serde_json::json!(work.runtime_scanned);
+            record["automatic_runtime_reads"] =
+                serde_json::json!(work.automatic_runtime_reads.iter().map(|path| {
+                serde_json::json!({"project_relative": path, "absolute_path": work.file_name(path)})
+            }).collect::<Vec<_>>());
+            record["runtime_instructions"] = serde_json::json!(
+                "automatic_runtime_reads are shared Python environments. Read them without repeating them in read_paths. Explicit write_paths take precedence only in the covered subtrees. Before installing, upgrading, removing or rebuilding dependencies, declare the environment in write_paths via update_scope and stop, unless already covered. Delegate if outside task_directory. If runtime_discovery_complete is false, use only explicitly declared environments. Reservations never grant OS or CLI permissions. Caches and outputs require their own write scopes."
+            );
+        }
         if !work.work_paths.is_empty() {
             record["work_paths"] = serde_json::json!(work.work_paths.all().collect::<Vec<_>>());
             let (read_paths, write_paths) = if work.read_only {
@@ -246,7 +282,7 @@ impl CheckedLaunch {
             record["read_paths"] = serde_json::json!(read_paths);
             record["write_paths"] = serde_json::json!(write_paths);
             record["path_instructions"] = serde_json::json!(
-                "This execution_workspace supersedes previous reservations. Read only project files within work_paths or verified_inputs. Write ONLY within write_paths (empty means no writes), including shared outputs and caches. For a change, request update_scope and end this response before using new paths. Reservations do not grant permissions or change task_directory."
+                "This execution_workspace supersedes previous reservations. Read only project files within work_paths, verified_inputs, or automatic_runtime_reads. Write ONLY within write_paths (empty means no writes), including shared outputs and caches. For a change, request update_scope and end this response before using new paths. Reservations do not grant permissions or change task_directory."
             );
         }
         if self.spec.cross_environment {
@@ -303,6 +339,14 @@ pub(super) fn check_evidence_path(path: &str) -> Result<()> {
 }
 
 impl ResolvedWorkspace {
+    pub(crate) fn has_automatic_runtime_reads(&self) -> bool {
+        !self.automatic_runtime_reads.is_empty()
+    }
+
+    pub(crate) fn automatic_runtime_reads(&self) -> &[String] {
+        &self.automatic_runtime_reads
+    }
+
     pub(crate) async fn resolve(
         plan: &WorkspacePlan,
         assistant_dir: &str,
@@ -377,7 +421,12 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
             plan: plan.clone(),
             work_paths: WorkPaths::default(),
             input_paths: Vec::new(),
+            automatic_runtime_reads: Vec::new(),
+            runtime_scanned: Some(true),
+            alias_reservations: Vec::new(),
+            access_scanned: true,
             lock_project: false,
+            scan_warning: None,
             cli_dir,
             task_dir,
             project_root,
@@ -419,6 +468,9 @@ printf '%s\000%s\000%s\000%s\000' "$root" "$task" "$cli" "$(id -un)""#
 
     pub(crate) fn file_name(&self, relative: &str) -> String {
         let root = self.project_root.as_deref().unwrap_or(&self.task_dir);
+        if relative == "." {
+            return root.to_owned();
+        }
         if self.plan.profile_id == LOCAL_PROFILE {
             Path::new(root)
                 .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))

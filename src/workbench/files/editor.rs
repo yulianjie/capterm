@@ -48,6 +48,7 @@ pub(in crate::workbench) struct FileEditor {
     error: Option<String>,
     diff: Option<Entity<DiffState>>,
     markdown_preview: Option<MarkdownPreview>,
+    markdown_split: bool,
     gutter: GutterDecorationCollection,
     follow: Option<LogFollow>,
     _change: Subscription,
@@ -246,6 +247,7 @@ impl Workbench {
                 preview.update(&value, cx);
             }
             editor.gutter.set(decorations, cx);
+            this.refresh_markdown_images(id, cx);
             cx.notify();
         });
         let cursor = cx.observe(&state, move |this, state, cx| {
@@ -259,6 +261,9 @@ impl Workbench {
                 cx.notify();
             }
         });
+        let markdown_preview = (language.1 == MARKDOWN_LANGUAGE
+            && self.settings.markdown_auto_preview)
+            .then(|| MarkdownPreview::new(&state, cx));
         let editor = FileEditor {
             id,
             terminal,
@@ -277,7 +282,8 @@ impl Workbench {
             conflict: None,
             error: None,
             diff: None,
-            markdown_preview: None,
+            markdown_preview,
+            markdown_split: false,
             gutter,
             follow: None,
             _change: change,
@@ -286,8 +292,106 @@ impl Workbench {
         // A later click can finish loading before an earlier one.
         let index = self.file_editors.partition_point(|editor| editor.id < id);
         self.file_editors.insert(index, editor);
+        self.refresh_markdown_images(id, cx);
         if self.active == Some(terminal) && self.file_editor_to_activate == Some(id) {
             self.activate_file_editor(id, window, cx);
+        }
+    }
+
+    pub(in crate::workbench) fn reload_markdown_images(&mut self, cx: &mut Context<Self>) {
+        let mut ids = Vec::new();
+        for editor in &mut self.file_editors {
+            if let Some(preview) = &mut editor.markdown_preview {
+                preview.reset_images(cx);
+                ids.push(editor.id);
+            }
+        }
+        for id in ids {
+            self.refresh_markdown_images(id, cx);
+        }
+    }
+
+    fn refresh_markdown_images(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(editor) = self.file_editors.iter().find(|editor| editor.id == id) else {
+            return;
+        };
+        let Some(preview) = &editor.markdown_preview else {
+            return;
+        };
+        let generation = preview.image_generation;
+        if preview.image_loading.is_some() || preview.image_paths.is_empty() {
+            return;
+        }
+        let Some(source) = self.editor_source(editor) else {
+            return;
+        };
+        let Some(directory) = file_parent(&editor.entry.path, editor.local) else {
+            return;
+        };
+        let paths = preview.image_paths.clone();
+        let identity = preview.image_identity.clone();
+        let task = self.runtime.spawn(preview::load_images(
+            source,
+            directory,
+            self.settings.markdown_remote_images,
+            paths,
+        ));
+        self.file_editors
+            .iter_mut()
+            .find(|editor| editor.id == id)
+            .unwrap()
+            .markdown_preview
+            .as_mut()
+            .unwrap()
+            .image_loading = Some(task.abort_handle());
+        cx.spawn(async move |view, cx| {
+            let Ok(images) = task.await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                let Some(preview) = view
+                    .file_editors
+                    .iter_mut()
+                    .find(|editor| editor.id == id)
+                    .and_then(|editor| editor.markdown_preview.as_mut())
+                else {
+                    return;
+                };
+                if preview.image_generation == generation
+                    && Arc::ptr_eq(&preview.image_identity, &identity)
+                {
+                    preview.images = Arc::new(images);
+                    preview.invalidate_images(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_editor_markdown_link(&mut self, id: u64, destination: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.file_editors.iter().find(|editor| editor.id == id) else {
+            return;
+        };
+        let terminal = editor.terminal;
+        let local = editor.local;
+        let Some(directory) = file_parent(&editor.entry.path, local) else {
+            self.announce("无法确定 Markdown 文件所在目录。", cx);
+            return;
+        };
+        let Some(file) = crate::workbench::bot_links::resolve(destination, &directory, !local)
+        else {
+            self.announce("无法识别文件链接。", cx);
+            return;
+        };
+        self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
+        let generation = self.bot_link_generation;
+        // Editor paths for WSL are already mapped to Windows paths by the file browser.
+        self.list(terminal, file.directory, cx);
+        if let Some(tab) = self.tab_mut(terminal) {
+            tab.files.link_to_open = Some((generation, file.name));
+            tab.files.ignore_initial_prompt =
+                !tab.files.osc_directory && tab.files.terminal_directory.is_none();
         }
     }
 
@@ -458,6 +562,7 @@ impl Workbench {
         };
         editor.replace_original(current, window, cx);
         editor.focus_content(window, cx);
+        self.refresh_markdown_images(id, cx);
         cx.notify();
     }
 
@@ -530,6 +635,10 @@ impl Workbench {
                 match result {
                     Ok(Some(current)) if editor.state.read(cx).text() == &expected => {
                         editor.replace_original(current, window, cx);
+                        if let Some(preview) = &mut editor.markdown_preview {
+                            preview.reset_images(cx);
+                            this.refresh_markdown_images(id, cx);
+                        }
                     }
                     Ok(Some(_)) => {
                         editor.error = Some("刷新期间有新的修改，已保留编辑内容。".into())
@@ -668,7 +777,30 @@ impl Workbench {
         if editor.markdown_preview.take().is_none() {
             editor.markdown_preview = Some(MarkdownPreview::new(&editor.state, cx));
         }
+        editor.markdown_split = false;
         editor.focus_content(window, cx);
+        self.refresh_markdown_images(id, cx);
+        cx.notify();
+    }
+
+    fn toggle_markdown_split(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.file_editors.iter_mut().find(|editor| editor.id == id) else {
+            return;
+        };
+        if editor.language.1 != MARKDOWN_LANGUAGE
+            || editor.follow.is_some()
+            || editor.diff.is_some()
+        {
+            return;
+        }
+        if editor.markdown_preview.is_none() {
+            editor.markdown_preview = Some(MarkdownPreview::new(&editor.state, cx));
+            editor.markdown_split = true;
+        } else {
+            editor.markdown_split = !editor.markdown_split;
+        }
+        editor.focus_content(window, cx);
+        self.refresh_markdown_images(id, cx);
         cx.notify();
     }
 
@@ -957,6 +1089,24 @@ impl Workbench {
                 }))
                 .into_any_element()
             });
+        let split = (editor.language.1 == MARKDOWN_LANGUAGE).then(|| {
+            button(
+                ("editor-markdown-split", id),
+                if editor.markdown_split {
+                    "仅预览"
+                } else {
+                    "并排预览"
+                },
+                palette,
+            )
+            .h(px(24.))
+            .flex_shrink_0()
+            .disabled(following || editor.diff.is_some())
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.toggle_markdown_split(id, window, cx)),
+            )
+            .into_any_element()
+        });
         row()
             .h(px(34.))
             .flex_shrink_0()
@@ -1026,6 +1176,7 @@ impl Workbench {
             )
             .child(div().w(px(1.)).h(px(16.)).bg(palette.line))
             .children(preview)
+            .children(split)
             .child(refresh)
             .child(follow)
             .when(!local, |toolbar| toolbar.child(download_button))
@@ -1232,22 +1383,13 @@ impl Workbench {
                 .child(small_icon(IconName::TriangleAlert, palette.danger))
                 .child(error.clone())
         }));
-        let content = if let Some(diff) = &editor.diff {
-            Diff::new(diff)
-                .line_number(true)
-                .size_full()
-                .into_any_element()
-        } else if let Some(preview) = &editor.markdown_preview {
-            preview
-                .render(id, &editor.entry.name, palette)
-                .into_any_element()
-        } else {
+        let source = || {
             Editor::new(editor.visible_state())
                 .h(relative(1.))
                 .w_full()
                 .bordered(false)
                 .appearance(false)
-                .font_family(mono)
+                .font_family(mono.clone())
                 .text_size(px(13.))
                 .line_height(px(20.))
                 .readonly(readonly || refreshing || following)
@@ -1256,7 +1398,40 @@ impl Workbench {
                 } else {
                     format!("编辑器：{}", editor.entry.name)
                 })
+        };
+        let content = if let Some(diff) = &editor.diff {
+            Diff::new(diff)
+                .line_number(true)
+                .size_full()
                 .into_any_element()
+        } else if let Some(preview) = &editor.markdown_preview {
+            let rendered = preview.render(id, &editor.entry.name, palette, cx.weak_entity());
+            if editor.markdown_split {
+                row()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(source()),
+                    )
+                    .child(div().w(px(1.)).h_full().bg(palette.line))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(rendered),
+                    )
+                    .into_any_element()
+            } else {
+                rendered.into_any_element()
+            }
+        } else {
+            source().into_any_element()
         };
         panel
             .child(div().flex_1().min_h_0().overflow_hidden().child(content))

@@ -110,7 +110,14 @@ impl Workbench {
                     .child(header),
             )
             .when(!visible.is_empty(), |body| {
-                body.child(flow_activity_lines(&key, visible, open, p, cx))
+                body.child(flow_activity_lines(
+                    &key,
+                    visible,
+                    open,
+                    run.status.is_running(),
+                    p,
+                    cx,
+                ))
             })
             .when(open, |body| {
                 body.child(
@@ -440,16 +447,6 @@ impl Workbench {
             .map(|event| event.text.as_str())
             .collect::<std::collections::HashSet<_>>()
             .len();
-        let started = run.map_or(task.created_at, |run| run.started_at);
-        let elapsed = if live {
-            flow_task_elapsed(task, run)
-        } else {
-            flow_long_elapsed(
-                started,
-                task.finished_at
-                    .or_else(|| run.and_then(|run| run.finished_at)),
-            )
-        };
         let detail = task
             .detail
             .as_deref()
@@ -461,7 +458,14 @@ impl Workbench {
         });
         let card_id = format!("work-card-{}", task.id);
         if !live {
-            let mut summary = vec![format!("用时 {elapsed}")];
+            let mut summary = Vec::new();
+            if let Some(seconds) = task_seconds(task, run) {
+                summary.push(format!("用时 {}", flow_long_duration(seconds)));
+            } else if cancelled_before_start(task) {
+                summary.push("未启动".to_owned());
+            } else if task.status == TaskStatus::Interrupted && !task.restorable() {
+                summary.push("用时未知".to_owned());
+            }
             if commands > 0 {
                 summary.push(format!("{commands} 条命令"));
             }
@@ -513,6 +517,7 @@ impl Workbench {
                         &card_id,
                         entries.collect(),
                         true,
+                        false,
                         p,
                         cx,
                     ))
@@ -603,13 +608,14 @@ impl Workbench {
                                 }),
                         )
                     })
-                    .child(muted(elapsed, p).flex_shrink_0()),
+                    .child(muted(flow_task_elapsed(task, run), p).flex_shrink_0()),
             )
             .when(last.is_some(), |card| {
                 card.child(flow_activity_lines(
                     &card_id,
                     flow_work_entries(entries, show_all),
                     show_all,
+                    running && run.is_some_and(|r| r.status.is_running()),
                     p,
                     cx,
                 ))
@@ -732,6 +738,36 @@ impl Workbench {
         let terminal_task = task.id.clone();
         let system = question.system;
         let archived = room.archived;
+        let blocker = system
+            .then(|| {
+                let mut matches = self.bot_store.conversations.iter().flat_map(|other| {
+                    other
+                        .tasks
+                        .iter()
+                        .filter(|candidate| {
+                            other.needs_exit_check(candidate)
+                                && question.blocking_run.as_ref().map_or_else(
+                                    || {
+                                        question.question.contains(&format!(
+                                            "会话「{}」中任务 #{} 的进程退出状态未知",
+                                            other.title, candidate.seq
+                                        ))
+                                    },
+                                    |id| candidate.run_id.as_ref() == Some(id),
+                                )
+                        })
+                        .map(|candidate| {
+                            (
+                                other.id.clone(),
+                                candidate.id.clone(),
+                                candidate.bot_id.clone(),
+                            )
+                        })
+                });
+                let found = matches.next()?;
+                matches.next().is_none().then_some(found)
+            })
+            .flatten();
         let id = format!("ask-{}", task.id);
         let recent = run.and_then(|run| {
             visible_run_activity(run, self.settings.bot_stream_replies).next_back()
@@ -860,6 +896,16 @@ impl Workbench {
                         .font_weight(FontWeight::SEMIBOLD)
                 },
             ))
+            .when_some(blocker, |card, (room, task, bot)| {
+                card.child(
+                    flow_link(format!("{id}-blocker"), "查看阻塞任务", IconName::Info, p)
+                        .mx(px(12.))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.jump_bot_task(&room, &task, window, cx);
+                            view.open_bot_inspector(&bot, Some(&room), Some(&task), window, cx);
+                        })),
+                )
+            })
             .when_some(context, |card, text| {
                 card.child(div().mx(px(12.)).mt(px(4.)).child(self.bot_markdown(
                     format!("{id}-context"),
@@ -1317,6 +1363,7 @@ pub(super) fn flow_activity_lines(
     id: &str,
     entries: Vec<&BotActivity>,
     timeline: bool,
+    live: bool,
     p: Palette,
     cx: &Context<Workbench>,
 ) -> Div {
@@ -1327,7 +1374,7 @@ pub(super) fn flow_activity_lines(
         .py(px(3.))
         .children(entries.into_iter().enumerate().map(|(index, event)| {
             let kind = flow_activity_kind(event);
-            let running = event.running == Some(true);
+            let running = live && event.running == Some(true);
             let icon_name = if running {
                 IconName::LoaderCircle
             } else {

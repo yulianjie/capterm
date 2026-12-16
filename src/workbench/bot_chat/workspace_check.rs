@@ -10,6 +10,48 @@ pub(in crate::workbench) struct PreparedWorker {
     reviewed: Option<crate::bot::workspace::WorkPaths>,
     connection: Option<Arc<Connection>>,
     read_connection: Option<Arc<Connection>>,
+    workspace_revision: u64,
+}
+
+// One correction per round. A second invalid plan needs user input, never
+// a wider implicit scope or an endless cycle of coordinator requests.
+fn request_scope_revision(
+    room: &mut crate::bot::BotConversation,
+    key: &TurnKey,
+    id: &str,
+    reason: &str,
+) -> bool {
+    let Some(task) = room.task(id) else {
+        return false;
+    };
+    if room.id != key.room
+        || room.direct_bot_id.is_some()
+        || task.turn_id != key.turn
+        || task.status != TaskStatus::Queued
+        || task.run_id.is_some()
+        || matches!(task.caller, TaskCaller::User)
+    {
+        return false;
+    }
+    let seq = task.seq;
+    let Some(turn) = room.turn_mut(&key.turn) else {
+        return false;
+    };
+    if turn
+        .events
+        .iter()
+        .any(|event| event.kind == TurnEventKind::ScopeRejected)
+    {
+        return false;
+    }
+    turn.events.push(TurnEvent {
+        proposal_id: None,
+        kind: TurnEventKind::ScopeRejected,
+        at: crate::config::sync_time(),
+        message: format!("任务 #{seq} 未启动，已退回主助手重新规划。{reason}"),
+        task_id: Some(id.to_owned()),
+    });
+    true
 }
 
 impl Workbench {
@@ -81,6 +123,7 @@ impl Workbench {
                     let read_connection = self.shared_read_connection(&spec)?;
                     Ok((spec, connection, source, read_connection))
                 });
+        let workspace_revision = self.bot_workspace_revisions.get(profile);
         let ticket = self.new_id();
         let live = self.main_turns.get_mut(key).unwrap();
         live.connecting.insert(
@@ -107,6 +150,7 @@ impl Workbench {
                     reviewed: None,
                     connection,
                     read_connection,
+                    workspace_revision,
                 }))
             }
             .await;
@@ -166,14 +210,32 @@ impl Workbench {
                 format!("任务未启动，请核对执行环境、项目目录和交接材料后重试。{error:#}")
             };
             let message = crate::bot::launch::short_problem(&reason);
+            let invalid_scope = error.is::<crate::bot::launch::InvalidScope>();
             let saved = self.change_bot_store(
-                |store| store.system_question(&key.room, &task.id, &message, vec!["重试".into()]),
+                |store| {
+                    if invalid_scope
+                        && let Some(room) =
+                            store.conversations.iter_mut().find(|r| r.id == key.room)
+                        && request_scope_revision(room, key, &task.id, &format!("{error:#}"))
+                    {
+                        return Ok(true);
+                    }
+                    store.system_question(&key.room, &task.id, &message, vec!["重试".into()])?;
+                    Ok(false)
+                },
                 cx,
             );
-            if let Err(error) = saved {
-                self.record_dispatch_problem(key, &task.id, None, &format!("{error:#}"), cx);
-            } else {
-                self.set_chat_progress(key, message, cx);
+            match saved {
+                Err(error) => {
+                    self.record_dispatch_problem(key, &task.id, None, &format!("{error:#}"), cx)
+                }
+                Ok(true) => self
+                    .main_turns
+                    .get_mut(key)
+                    .unwrap()
+                    .pending
+                    .push_front(task),
+                Ok(false) => self.set_chat_progress(key, message, cx),
             }
         }
         self.settle_bot_round(key, window, cx);
@@ -186,6 +248,15 @@ impl Workbench {
         prepared: PreparedWorker,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        let profile = &prepared.checked.workspace.plan.profile_id;
+        if self.bot_workspace_revisions.get(profile) != prepared.workspace_revision {
+            self.main_turns
+                .get_mut(key)
+                .unwrap()
+                .pending
+                .push_front(task.clone());
+            return Ok(());
+        }
         let checked = &prepared.checked;
         let current = self.shared_read_connection(&checked.spec)?;
         ensure!(
@@ -349,11 +420,11 @@ impl Workbench {
         // Recalled wait tickets and delayed checks can outlive a writer.
         // Consult the durable task state as well as the local active map.
         for other in &self.bot_store.conversations {
-            for interrupted in other.tasks.iter().filter(|other_task| {
-                other_task.id != task.id
-                    && other_task.status == TaskStatus::Interrupted
-                    && !other_task.restorable()
-            }) {
+            for interrupted in other
+                .tasks
+                .iter()
+                .filter(|other_task| other_task.id != task.id && other.needs_exit_check(other_task))
+            {
                 if let Some(run) = other
                     .runs
                     .iter()
@@ -365,10 +436,10 @@ impl Workbench {
                         .as_ref()
                         .is_some_and(|work| checked.workspace.conflicts_with(work))
                 {
-                    anyhow::bail!(
-                        "会话「{}」中任务 #{} 的进程退出状态未知。请先核实并处理该任务。",
-                        other.title,
-                        interrupted.seq
+                    let run = run.id.clone();
+                    return self.change_bot_store(
+                        |store| store.workspace_blocked_question(&key.room, &task.id, &run),
+                        cx,
                     );
                 }
             }
@@ -473,14 +544,7 @@ impl Workbench {
         for (key, unknown) in affected {
             for task in unknown {
                 if let Err(error) = self.change_bot_store(
-                    |store| {
-                        store.system_question(
-                            &key.room,
-                            &task,
-                            "同一工作目录中的其他执行退出状态未知，请核实后重试。",
-                            vec!["重试".into()],
-                        )
-                    },
+                    |store| store.workspace_blocked_question(&key.room, &task, id),
                     cx,
                 ) {
                     self.record_dispatch_problem(&key, &task, None, &format!("{error:#}"), cx);
@@ -488,5 +552,49 @@ impl Workbench {
             }
             self.settle_bot_round(&key, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_new_cooperative_work_requests_one_scope_correction() -> Result<()> {
+        let mut room: crate::bot::BotConversation = serde_json::from_value(json!({
+            "id":"room", "title":"scope", "members":["bot"], "turns":[
+                {"id":"round", "prompt":"Work", "status":"running", "started_at":1}
+            ],
+            "tasks":[
+                {"id":"first","turn_id":"round","bot_id":"bot","bot_name":"bot","caller":{"kind":"coordinator"},
+                 "created_at":1,"status":"queued","request":"Work"},
+                {"id":"direct","turn_id":"round","bot_id":"bot","bot_name":"bot","caller":{"kind":"user"},
+                 "created_at":1,"status":"queued","request":"Work"}
+            ]
+        }))?;
+        let key = TurnKey::new("room", "round");
+        assert!(!request_scope_revision(
+            &mut room, &key, "direct", "invalid"
+        ));
+        assert!(request_scope_revision(&mut room, &key, "first", "invalid"));
+        assert!(room.dispatch_paused("round"));
+        let turn = room.turn_mut("round").unwrap();
+        assert_eq!(
+            turn.rejected_scope().unwrap().task_id.as_deref(),
+            Some("first")
+        );
+        assert_eq!(turn.request_version(), 0);
+        turn.events.push(TurnEvent {
+            kind: TurnEventKind::Revision,
+            at: 2,
+            task_id: None,
+            proposal_id: None,
+            message: "Rechecked".into(),
+        });
+        assert!(turn.rejected_scope().is_none());
+        assert!(!request_scope_revision(&mut room, &key, "first", "invalid"));
+        assert!(!room.dispatch_paused("round"));
+        Ok(())
     }
 }

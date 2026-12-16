@@ -72,12 +72,7 @@ fn task_elapsed(room: &BotConversation, task: &BoardTask) -> String {
         room,
         kind: HistoryKind::Task(task),
     };
-    let started = record.run().map_or(task.created_at, |run| run.started_at);
-    panel_duration(
-        task.finished_at
-            .unwrap_or_else(crate::config::sync_time)
-            .saturating_sub(started),
-    )
+    task_seconds(task,record.run()).map(panel_duration).unwrap_or_default()
 }
 
 fn panel_duration(seconds: u64) -> String {
@@ -836,6 +831,7 @@ impl Workbench {
                     )
                     .when(
                         !room.archived
+                            && !room.needs_exit_check(task)
                             && matches!(
                                 status,
                                 TaskStatus::Failed
@@ -843,12 +839,13 @@ impl Workbench {
                                     | TaskStatus::Interrupted
                             ),
                         |el| {
+                            let retry_label = if task.restorable() { "恢复队列" } else { "重试任务" };
                             let (room, task) = (room_id.clone(), id.clone());
                             el.child(
                                 panel_icon(
                                     format!("bot-task-retry-{id}"),
                                     IconName::RotateCcw,
-                                    "重试任务",
+                                    retry_label,
                                     14.,
                                     22.,
                                     p,
@@ -907,7 +904,8 @@ impl Workbench {
         } else {
             Vec::new()
         };
-        let acknowledge = (!room.archived && task.status == TaskStatus::Interrupted
+        let retry = task.run_id.clone().filter(|_| !room.archived && task.withdrawn.is_none() && room.needs_exit_check(task));
+        let acknowledge = (!room.archived && task.status == TaskStatus::Interrupted && !task.restorable()
             && room.turns.iter().any(|t| t.id == task.turn_id && t.allows_acknowledgement()))
             .then(|| task.run_id.clone());
         let selected_avatar = task.avatar.clone();
@@ -945,10 +943,19 @@ impl Workbench {
             let menu = menu.submenu("更换任务头像", window, cx, move |menu, _, _| {
                 super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
             });
+            let menu = if let Some(run_id) = retry.clone() {
+                let room = destination_room.clone();
+                let task = destination_task.clone();
+                menu.item(menu_action("已核实停止，保留依赖并重试", &weak, move |view, window, cx| {
+                    if let Err(error) = view.retry_stopped_task(&room, &task, &run_id, window, cx) {
+                        view.show_bot_ui_error(error, cx);
+                    }
+                }))
+            } else { menu };
             let menu = if let Some(run_id) = acknowledge.clone() {
                 let room = destination_room.clone();
                 let task = destination_task.clone();
-                menu.item(menu_action("已核实未在运行，撤下此项及后续依赖", &weak, move |view, _, cx| {
+                menu.item(menu_action("已核实停止，放弃任务及依赖", &weak, move |view, _, cx| {
                     let result = view.change_bot_store(|store| {
                         let thread = store.conversations.iter_mut().find(|r| r.id == room)
                             .context("会话已不存在。")?;

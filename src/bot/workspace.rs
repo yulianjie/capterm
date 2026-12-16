@@ -31,7 +31,7 @@ enum PathDeclaration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Option<PathDeclaration>")]
+#[serde(try_from = "Option<PathDeclaration>")]
 pub(crate) struct WorkPaths(PathDeclaration);
 
 impl Default for WorkPaths {
@@ -40,22 +40,20 @@ impl Default for WorkPaths {
     }
 }
 
-impl From<Option<PathDeclaration>> for WorkPaths {
-    fn from(value: Option<PathDeclaration>) -> Self {
+impl TryFrom<Option<PathDeclaration>> for WorkPaths {
+    type Error = anyhow::Error;
+    fn try_from(value: Option<PathDeclaration>) -> Result<Self> {
         match value {
-            Some(PathDeclaration::Legacy(paths)) => Self::from(Some(paths)),
+            Some(PathDeclaration::Legacy(paths)) => {
+                let checked = Self::split(Vec::new(), paths)?;
+                Ok(Self(PathDeclaration::Legacy(checked.writes().to_vec())))
+            }
             Some(PathDeclaration::Split {
                 read_paths,
                 write_paths,
-            }) => Self::split(read_paths, write_paths).unwrap_or_default(),
-            None => Self::default(),
+            }) => Self::split(read_paths, write_paths),
+            None => Ok(Self::default()),
         }
-    }
-}
-
-impl From<Option<Vec<String>>> for WorkPaths {
-    fn from(paths: Option<Vec<String>>) -> Self {
-        Self::split(Vec::new(), paths.unwrap_or_default()).unwrap_or_default()
     }
 }
 
@@ -82,7 +80,7 @@ impl WorkPaths {
             paths.dedup();
         }
         read_paths.retain(|p| write_paths.binary_search(p).is_err());
-        Ok(Self(if read_paths.is_empty() {
+        Ok(Self(if read_paths.is_empty() && write_paths.is_empty() {
             PathDeclaration::Legacy(write_paths)
         } else {
             PathDeclaration::Split {
@@ -90,6 +88,14 @@ impl WorkPaths {
                 write_paths,
             }
         }))
+    }
+
+    // Old arrays carry no access mode. Only these inherit the sandbox's mode.
+    pub(super) fn for_sandbox(&self, read_only: bool) -> Result<Self> {
+        if read_only && let PathDeclaration::Legacy(paths) = &self.0 {
+            return Self::split(paths.clone(), Vec::new());
+        }
+        Ok(self.clone())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -133,14 +139,16 @@ impl WorkPaths {
 
     // Direct mentions bypass the planner. Only an explicit last-line
     // directive can narrow a user task, never a path mentioned in prose.
-    pub(super) fn direct(request: &str) -> Self {
+    pub(super) fn direct(request: &str) -> Result<Self> {
         request
             .trim_end()
             .lines()
             .next_back()
             .and_then(|line| line.trim().strip_prefix("work_paths="))
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("work_paths 格式或路径无效，请修正后重新派工")
+            .map(Option::unwrap_or_default)
     }
 }
 

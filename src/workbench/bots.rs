@@ -552,12 +552,16 @@ impl Workbench {
                 cancel: Some(cancel),
             },
         );
+        self.bot_workspace_revisions
+            .changed(&checked.workspace.plan.profile_id);
         let events = self.events.clone();
         let run_id = id.clone();
+        let disable_python_bytecode = checked.workspace.has_automatic_runtime_reads();
         self.runtime.spawn(async move {
             let output = |bytes| relay_bot_output(&id, &events, bytes);
             let result = async {
                 let mut native = invocation.native;
+                native.disable_python_bytecode = disable_python_bytecode;
                 let input = std::str::from_utf8(&native.input)?;
                 let (input, images) = crate::bot::attachments::PreparedImages::prepare(
                     input,
@@ -639,8 +643,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if let Some(&tab) = self.bot_handoffs.get(task_id) {
-            self.select_tab(tab, window, cx);
             self.set_bot_mode(false, window, cx);
+            self.select_tab(tab, window, cx);
             return Ok(());
         }
         if let Some(run) = self.bot_takeovers.iter().find_map(|(id, resume)| {
@@ -1035,8 +1039,8 @@ impl Workbench {
         if let Some(origin) = &resume {
             self.bot_handoffs.insert(origin.task.clone(), id);
         }
-        self.select_tab(id, window, cx);
         self.set_bot_mode(false, window, cx);
+        self.select_tab(id, window, cx);
         cx.spawn_in(window, async move |view, cx| {
             let mut result = Err("等待终端连接超时。");
             for _ in 0..240 {
@@ -1296,6 +1300,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let profile = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|room| room.id == key.room)
+            .and_then(|room| room.runs.iter().find(|run| run.id == id))
+            .and_then(|run| run.workspace.as_ref())
+            .map(|workspace| workspace.plan.profile_id.clone());
+        if let Some(profile) = profile {
+            self.bot_workspace_revisions.changed(&profile);
+        }
         self.bot_store.finish_run(&key.room, id, status, detail);
         let was_live = self.main_turns.contains_key(key);
         self.worker_finished(key, id, window, cx);

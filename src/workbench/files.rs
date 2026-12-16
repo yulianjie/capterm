@@ -30,6 +30,7 @@ pub(super) fn max_transfer_list_height(viewport_height: Pixels) -> Pixels {
     (viewport_height - px(230.)).max(px(48.))
 }
 
+#[derive(Clone)]
 enum FileSource {
     Ssh(Arc<Connection>),
     Local,

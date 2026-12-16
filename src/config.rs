@@ -498,6 +498,8 @@ pub struct Settings {
     pub transfer_conflict: TransferConflictPreference,
     pub transfer_preserve_metadata: bool,
     pub file_edit_limit_mb: u64,
+    pub markdown_auto_preview: bool,
+    pub markdown_remote_images: bool,
 }
 
 impl Default for Settings {
@@ -556,6 +558,8 @@ impl Default for Settings {
             transfer_conflict: TransferConflictPreference::Ask,
             transfer_preserve_metadata: true,
             file_edit_limit_mb: 5,
+            markdown_auto_preview: false,
+            markdown_remote_images: false,
         }
     }
 }

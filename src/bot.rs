@@ -464,6 +464,17 @@ impl BotActivity {
 }
 
 impl BotRun {
+    // Ending observation does not imply that the remote process exited.
+    // Do not infer a command duration or an exit time from a restart.
+    fn stop_activity(&mut self) {
+        for event in &mut self.activity {
+            if event.running == Some(true) {
+                event.running = Some(false);
+            }
+            event.source_id = None;
+        }
+    }
+
     pub(crate) fn cli_issue(&self) -> Option<&'static str> {
         if self.status != BotRunStatus::Failed {
             return None;
@@ -1270,6 +1281,10 @@ impl BotStore {
             let mut task_runs: HashMap<_, Vec<_>> = HashMap::new();
             for run in &mut room.runs {
                 let run = Arc::make_mut(run);
+                // Clear stale flags before moving old notes into a later run.
+                if !run.status.is_running() {
+                    run.stop_activity();
+                }
                 if let Some(id) = run.task_id.as_deref()
                     && !preserved_tasks.contains(id)
                 {
@@ -1317,6 +1332,7 @@ impl BotStore {
             let run = Arc::make_mut(run);
             if run.status.is_running() {
                 run.status = BotRunStatus::Interrupted;
+                run.stop_activity();
                 run.detail = Some(detail.to_owned());
                 changed = true;
             }
@@ -2338,12 +2354,7 @@ impl BotStore {
             return false;
         }
         run.status = status;
-        for entry in &mut run.activity {
-            if entry.running == Some(true) {
-                entry.running = Some(false);
-            }
-            entry.source_id = None;
-        }
+        run.stop_activity();
         run.detail = detail.map(|detail| excerpt_head(&detail, MAX_DIAGNOSTICS_BYTES).into_owned());
         run.finished_at = Some(config::sync_time());
         if let Some(id) = run.task_id.clone() {

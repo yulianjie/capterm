@@ -590,6 +590,14 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
     let id = store.save_definition(definition(BotCli::Codex))?;
     let active = store.begin_run_on_profile(&room, &id, "still running", &profile())?;
     store.run_mut(&room, &active.run_id).unwrap().output = "partial answer".into();
+    let mut command = BotActivity::observed(ActivityKind::Command, "unfinished command".into());
+    command.running = Some(true);
+    command.source_id = Some("old-source".into());
+    store
+        .run_mut(&room, &active.run_id)
+        .unwrap()
+        .activity
+        .push(command);
     store.conversations[0]
         .turns
         .push(Arc::new(conversation::MainTurn {
@@ -612,6 +620,10 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
     assert_eq!(run.status, BotRunStatus::Interrupted);
     assert!(run.detail.is_some());
     assert_eq!(run.output, "partial answer");
+    assert_eq!(run.activity[0].running, Some(false));
+    assert_eq!(run.activity[0].source_id, None);
+    assert_eq!(run.activity[0].duration_seconds, None);
+    assert_eq!(run.finished_at, None);
     assert_eq!(
         loaded.conversations[0].turns[0].status,
         BotRunStatus::Interrupted
@@ -621,6 +633,10 @@ fn loads_previous_state_without_restarting_interrupted_run() -> Result<()> {
     assert_eq!(
         another.run_mut(&room, &active.run_id).unwrap().status,
         BotRunStatus::Interrupted
+    );
+    assert_eq!(
+        another.run_mut(&room, &active.run_id).unwrap().activity[0].running,
+        Some(false)
     );
     assert_eq!(
         another.conversations[0].turns[0].status,
@@ -1627,7 +1643,7 @@ fn retry_without_a_native_session_starts_fresh() -> Result<()> {
     let bot = local_bot(&mut store, "Alpha")?;
     let id = store.enqueue_task(&room, &turn, &bot, "Build", None, TaskCaller::User)?;
     let first = store.begin_task(&room, &id, None)?;
-    store.finish_run(&room, &first.run_id, BotRunStatus::Interrupted, None);
+    store.finish_run(&room, &first.run_id, BotRunStatus::Failed, None);
     store.retry_task(&room, &id)?;
     let resumed = store.begin_task(&room, &id, None)?.native;
     assert!(!resumed.args.iter().any(|arg| arg == "resume"));
@@ -1880,6 +1896,13 @@ fn coordinator_retry_rejects_unsafe_statuses_other_turns_and_ended_turns() -> Re
                 .is_err()
         );
         store.finish_run(&room, &run.run_id, status, None);
+        if status == BotRunStatus::Interrupted {
+            assert!(store.retry_task(&room, &id).is_err());
+            assert_eq!(
+                store.conversations[0].task(&id).unwrap().status,
+                TaskStatus::Interrupted
+            );
+        }
         assert!(
             store
                 .retry_task_by_coordinator(&room, &turn, &id, "Not safe")
@@ -2486,6 +2509,7 @@ fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Res
     let second = store.begin_task(&room, &task, None)?;
     let command = |name: &str| BotActivity {
         reply_offset: Some(0),
+        running: Some(true),
         ..BotActivity::observed(ActivityKind::Command, name.into())
     };
     // Older files can have task-level history left on a previous run.
@@ -2504,6 +2528,8 @@ fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Res
     let runs = &loaded.conversations[0].runs;
     assert_eq!(runs[0].activity.len(), 1);
     assert_eq!(runs[0].activity[0].text, "first");
+    assert_eq!(runs[0].activity[0].running, Some(false));
+    assert_eq!(runs[1].activity[1].running, Some(true));
     assert_eq!(
         runs[1]
             .activity
@@ -2517,6 +2543,35 @@ fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Res
         serde_json::to_value(BotStore::load_from(&path, false)?)?,
         serde_json::to_value(&loaded)?
     );
+    Ok(())
+}
+
+#[test]
+fn withdrawing_the_last_interrupted_branch_settles_the_turn_without_changing_the_run() -> Result<()>
+{
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Withdraw")?;
+    let bot = local_bot(&mut store, "Runner")?;
+    let (task, run) = start_local_task(&mut store, &room, &bot, "First")?;
+    let turn = store.conversations[0].task(&task).unwrap().turn_id.clone();
+    let child = store.enqueue_task(&room, &turn, &bot, "Next", None, TaskCaller::Coordinator)?;
+    store.set_task_dependencies(&room, &child, vec![task.clone()])?;
+    store.conversations[0].bind_queued(&child, "binding")?;
+    store.recover_interrupted();
+    let thread = &mut store.conversations[0];
+    thread.acknowledge_interruption(&task, Some(&run.run_id))?;
+    assert_eq!(thread.task(&child).unwrap().status, TaskStatus::Cancelled);
+    assert_eq!(thread.turns[0].status, BotRunStatus::Cancelled);
+    assert!(thread.turns[0].finished_at.is_some());
+    assert_eq!(thread.runs[0].status, BotRunStatus::Interrupted);
+    assert!(thread.runs[0].finished_at.is_none());
+    let expected = serde_json::to_value(&thread.turns[0])?;
+    let old = thread.turn_mut(&turn).unwrap();
+    old.status = BotRunStatus::Interrupted;
+    old.detail = "旧的中断提示".into();
+    old.finished_at = None;
+    thread.migrate_tasks();
+    assert_eq!(serde_json::to_value(&thread.turns[0])?, expected);
     Ok(())
 }
 
@@ -3766,6 +3821,8 @@ fn steering_is_durable_blocks_old_authority_and_never_replays_an_unconfirmed_sto
         BotRunStatus::Interrupted
     );
     assert!(thread.task(&extra).unwrap().restorable());
+    assert_eq!(thread.turns[0].status, BotRunStatus::Interrupted);
+    assert!(thread.turns[0].detail.contains("恢复队列"));
     Ok(())
 }
 

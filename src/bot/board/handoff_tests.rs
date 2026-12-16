@@ -120,7 +120,7 @@ fn accepting_a_conflict_rebinds_the_original_task_and_preserves_its_edges() -> R
     else {
         unreachable!()
     };
-    *work_paths = WorkPaths::from(Some(vec!["review/Gamma".into()]));
+    *work_paths = WorkPaths::split(Vec::new(), vec!["review/Gamma".into()])?;
     evidence_files.push("design/current.md".into());
     assert_eq!(
         store.apply_worker_action(&room, &run.run_id, &replacement)?,

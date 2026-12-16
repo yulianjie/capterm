@@ -202,6 +202,7 @@ impl Workbench {
                         "主助手 · 决策暂停"
                     }
                     TurnEventKind::RulesChanged => "系统 · 项目规则变化",
+                    TurnEventKind::ScopeRejected => "系统 · 派工范围无效",
                     TurnEventKind::System
                     | TurnEventKind::Stop
                     | TurnEventKind::CoordinatorPending

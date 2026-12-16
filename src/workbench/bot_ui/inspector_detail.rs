@@ -66,9 +66,7 @@ impl Workbench {
         } else if task.status == TaskStatus::Queued && task.scope_reviewed {
             Some("整个任务目录（未确认更小范围）".to_owned())
         } else if let Some(work) = run.and_then(|r| r.workspace.as_ref()) {
-            if work.lock_project {
-                Some("整个项目（路径核验未通过）".to_owned())
-            } else if !work.work_paths.is_empty() {
+            if !work.work_paths.is_empty() {
                 Some(work.work_paths.label(work.read_only))
             } else if work.allows_scope_updates() {
                 Some(if work.read_only {"只读 · 整个任务目录"} else {"读写 · 整个任务目录"}.to_owned())
@@ -78,6 +76,24 @@ impl Workbench {
         } else {
             None
         };
+        let scope = scope.map(|mut scope| {
+            if task.status != TaskStatus::Queued && let Some(work) = run.and_then(|run| run.workspace.as_ref()) {
+                for path in work.automatic_runtime_reads() {
+                    let label = if work.runtime_has_partial_write(path) {
+                        "自动共享读取（已声明的写入子路径除外）"
+                    } else {
+                        "自动共享只读"
+                    };
+                    scope.push_str(&format!("\n{label} · {path}"));
+                }
+                if let Some(reason) = work.incomplete_scan() {
+                    scope.push_str(&format!("\n同环境读写互斥 · {reason}"));
+                } else if let Some(reason) = &work.scan_warning {
+                    scope.push_str(&format!("\n{reason}"));
+                }
+            }
+            scope
+        });
         let cli_path = run
             .map(|r| r.working_dir.as_str())
             .or_else(|| bot.map(|b| b.working_dir.as_str()))
@@ -97,24 +113,24 @@ impl Workbench {
             (None, Some(model)) => model.to_owned(),
             (None, None) => "默认模型".to_owned(),
         };
-        let timing = if task.status == TaskStatus::Queued {
+        let timing = if cancelled_before_start(task) {
+            "未启动".to_owned()
+        } else if task.status == TaskStatus::Queued || task.restorable() {
             panel_waiting_dependencies(room, task).map_or_else(
                 || "尚未开始".to_owned(),
                 |deps| format!("尚未开始 · {deps}"),
             )
         } else {
             let started = run.map_or(task.created_at, |run| run.started_at);
-            let duration = panel_duration(
-                task.finished_at
-                    .unwrap_or_else(crate::config::sync_time)
-                    .saturating_sub(started),
-            );
-            let label = if task.finished_at.is_some() {
-                "用时"
-            } else {
-                "已用"
-            };
-            format!("{} 开始 · {label} {duration}", panel_timestamp(started))
+            let elapsed = task_seconds(task, run).map_or_else(|| "用时未知".to_owned(), |seconds| {
+                let label = if matches!(task.status, TaskStatus::Running | TaskStatus::WaitingUser) {
+                    "已用"
+                } else {
+                    "用时"
+                };
+                format!("{label} {}", panel_duration(seconds))
+            });
+            format!("{} 开始 · {elapsed}", panel_timestamp(started))
         };
         let (retry_room, retry_task) = (room.id.clone(), task.id.clone());
         let stop =
@@ -180,6 +196,7 @@ impl Workbench {
                     })
                     .when(
                         !room.archived
+                            && !room.needs_exit_check(task)
                             && matches!(
                                 task.status,
                                 TaskStatus::Failed
@@ -191,7 +208,7 @@ impl Workbench {
                                 panel_icon(
                                     "bot-detail-retry",
                                     IconName::RotateCcw,
-                                    "重试任务",
+                                    if task.restorable() { "恢复队列" } else { "重试任务" },
                                     15.,
                                     25.,
                                     p,
@@ -548,6 +565,11 @@ impl Workbench {
         let copy_id = task.id.clone();
         let (take_room, take_id) = (room.id.clone(), task.id.clone());
         let (dir_room, dir_id) = (room.id.clone(), task.id.clone());
+        let retry = (!room.archived && task.withdrawn.is_none() && room.needs_exit_check(task))
+            .then(|| (room.id.clone(), task.id.clone(), task.run_id.clone().unwrap()));
+        let acknowledge = (!room.archived && task.status == TaskStatus::Interrupted && !task.restorable()
+            && room.turns.iter().any(|turn| turn.id == task.turn_id && turn.allows_acknowledgement()))
+            .then(|| (room.id.clone(), task.id.clone(), task.run_id.clone()));
         row()
             .flex_shrink_0()
             .gap(px(5.))
@@ -556,6 +578,31 @@ impl Workbench {
             .flex_wrap()
             .border_t_1()
             .border_color(p.line)
+            .when_some(retry, |footer, (room, task, run)| {
+                footer.child(panel_action("bot-detail-resume-stopped", IconName::RotateCcw,
+                    "已核实停止，保留依赖并重试", true, p)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Err(error) = view.retry_stopped_task(&room, &task, &run, window, cx) {
+                            view.show_bot_ui_error(error,cx);
+                        }
+                    })))
+            })
+            .when_some(acknowledge, |footer, (room, task, run)| {
+                footer.child(panel_action(
+                    "bot-detail-acknowledge",
+                    IconName::CircleCheck,
+                    "已核实停止，放弃任务及依赖",
+                    true,
+                    p,
+                ).on_click(cx.listener(move |view, _, _, cx| {
+                    let result = view.change_bot_store(|store| {
+                        let thread = store.conversations.iter_mut().find(|thread| thread.id == room)
+                            .context("会话已不存在。")?;
+                        thread.acknowledge_interruption(&task, run.as_deref())
+                    }, cx);
+                    if let Err(error) = result { view.show_bot_ui_error(error, cx); }
+                })))
+            })
             .child(
                 panel_action(
                     "bot-detail-takeover",

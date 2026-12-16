@@ -272,10 +272,11 @@ async fn verified_reads_block_writers_but_can_be_shared_by_independent_tasks() -
 
 #[test]
 fn work_paths_require_a_complete_explicit_declaration() -> Result<()> {
-    assert!(WorkPaths::direct("edit .rsi/op1, see .rsi/op2").is_empty());
-    assert!(WorkPaths::direct("work_paths=[\"only\"]\nmore text").is_empty());
+    assert!(WorkPaths::direct("edit .rsi/op1, see .rsi/op2")?.is_empty());
+    assert!(WorkPaths::direct("work_paths=[\"only\"]\nmore text")?.is_empty());
+    assert!(WorkPaths::direct("work_paths=not-json").is_err());
     assert_eq!(
-        WorkPaths::direct("@bot edit\nwork_paths=[\"op/a/\",\"op/a\"]").writes(),
+        WorkPaths::direct("@bot edit\nwork_paths=[\"op/a/\",\"op/a\"]")?.writes(),
         ["op/a"]
     );
     for invalid in [
@@ -291,11 +292,12 @@ fn work_paths_require_a_complete_explicit_declaration() -> Result<()> {
         "d/..",
         "file\nname",
     ] {
-        let paths: WorkPaths = serde_json::from_value(json!(["valid", invalid]))?;
-        assert!(paths.is_empty(), "{invalid}");
+        assert!(
+            serde_json::from_value::<WorkPaths>(json!(["valid", invalid])).is_err(),
+            "{invalid}"
+        );
     }
-    let paths: WorkPaths = serde_json::from_value(json!(vec!["a"; 17]))?;
-    assert!(paths.is_empty());
+    assert!(serde_json::from_value::<WorkPaths>(json!(vec!["a"; 17])).is_err());
     Ok(())
 }
 
@@ -494,7 +496,7 @@ async fn guest_workspace_paths_and_cross_environment_digests() -> Result<()> {
     alias
         .resolve_access(&indirect, &FileDigests::new(), None)
         .await;
-    assert!(alias.lock_project && alias.work_paths == indirect);
+    assert!(!alias.lock_project && alias.work_paths == indirect);
     let paths = serde_json::from_value(json!([file, format!("{dir}/out/new")]))?;
     guest
         .resolve_access(&paths, &FileDigests::new(), None)
@@ -502,6 +504,56 @@ async fn guest_workspace_paths_and_cross_environment_digests() -> Result<()> {
     assert_eq!(guest.work_paths, paths);
     assert!(!guest.lock_project);
     assert!(guest.conflicts_with(&alias));
+    // Both tasks can read the same interpreter, including through a link
+    // outside the project, while writing to separate output trees.
+    wsl::query(&distro, &format!("mkdir -p {root}/.venv/bin; printf 'home = /usr/bin\\n' > {root}/.venv/pyvenv.cfg; ln -s /usr/bin/python3 {root}/.venv/bin/python; ln -s /usr/bin/python3 {root}/python-alias; ln -s missing-target {root}/dangling", root = shell_quote(&scratch.linux)), 4096).await?;
+    let mut root_plan = plan.clone();
+    root_plan.task_dir = scratch.linux.clone();
+    let base = ResolvedWorkspace::resolve(&root_plan, &assistant_dir, None).await?;
+    let mut reader = base.clone();
+    let mut alias_reader = base.clone();
+    let mut writer = base.clone();
+    let mut dangling = base;
+    reader
+        .resolve_access(
+            &serde_json::from_value(json!({"read_paths":[],"write_paths":["out/a"]}))?,
+            &FileDigests::new(),
+            None,
+        )
+        .await;
+    alias_reader
+        .resolve_access(
+            &serde_json::from_value(json!({"read_paths":[],"write_paths":["out/b"]}))?,
+            &FileDigests::new(),
+            None,
+        )
+        .await;
+    writer
+        .resolve_access(
+            &serde_json::from_value(json!({"read_paths":[],"write_paths":["python-alias"]}))?,
+            &FileDigests::new(),
+            None,
+        )
+        .await;
+    dangling
+        .resolve_access(
+            &serde_json::from_value(json!({"read_paths":["dangling"],"write_paths":["out/c"]}))?,
+            &FileDigests::new(),
+            None,
+        )
+        .await;
+    assert!(!reader.lock_project && !alias_reader.lock_project && !writer.lock_project);
+    assert_eq!(reader.automatic_runtime_reads(), [".venv"]);
+    assert!(!reader.conflicts_with(&alias_reader));
+    assert!(alias_reader.conflicts_with(&writer));
+    assert!(
+        reader.conflicts_with(&writer),
+        "a directory reservation must include links below it"
+    );
+    assert!(dangling.lock_project && dangling.conflicts_with(&reader));
+    assert!(dangling.incomplete_scan().unwrap().contains("悬空"));
+    let saved: ResolvedWorkspace = serde_json::from_slice(&serde_json::to_vec(&alias_reader)?)?;
+    assert!(saved.conflicts_with(&writer));
     assert_eq!(guest.cli_dir, assistant_dir);
     let mut cli =
         crate::bot::BotCli::Custom.invocation("/bin/sh", None, None, false, Vec::new())?;

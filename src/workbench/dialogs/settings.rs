@@ -1637,6 +1637,28 @@ fn transfer_settings(
             palette,
         ))
         .child(setting_line(
+            "打开 Markdown 时自动预览",
+            "可在文件工具栏切换预览和源码。",
+            toggle_setting(
+                "set-markdown-auto-preview",
+                settings.markdown_auto_preview,
+                view,
+                |settings, checked| settings.markdown_auto_preview = checked,
+            ),
+            palette,
+        ))
+        .child(setting_line(
+            "加载 Markdown 网络图片",
+            "开启后，本机会请求文档中的 HTTP 和 HTTPS 图片。关闭时取消加载并清除网络图片。",
+            toggle_setting(
+                "set-markdown-remote-images",
+                settings.markdown_remote_images,
+                view,
+                |settings, checked| settings.markdown_remote_images = checked,
+            ),
+            palette,
+        ))
+        .child(setting_line(
             "保存方式",
             "远程文件先写入同目录的临时文件。",
             setting_note("原子替换", palette),

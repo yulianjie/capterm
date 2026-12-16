@@ -57,6 +57,42 @@ fn visible_run_reply(run: &BotRun, streaming: bool) -> &str {
     }
 }
 
+// Only a live observation can use the current clock. A missing end time on
+// a historical record means the elapsed time is unknown.
+fn observed_seconds(start: u64, end: Option<u64>, live: bool, now: u64) -> Option<u64> {
+    end.or_else(|| live.then_some(now))
+        .map(|end| end.saturating_sub(start))
+}
+
+fn cancelled_before_start(task: &crate::bot::board::BoardTask) -> bool {
+    task.status == TaskStatus::Cancelled && task.run_id.is_none()
+}
+
+fn task_seconds(task: &crate::bot::board::BoardTask, run: Option<&BotRun>) -> Option<u64> {
+    if task.status == TaskStatus::Queued || task.restorable() || cancelled_before_start(task) {
+        return None;
+    }
+    let started = run.map_or(task.created_at, |run| run.started_at);
+    let live = matches!(task.status, TaskStatus::Running | TaskStatus::WaitingUser);
+    let end = if let Some(run) = run.filter(|r| r.status == BotRunStatus::Interrupted) {
+        // A later acknowledgement is not the end time of the interrupted run.
+        run.finished_at
+    } else {
+        task.finished_at
+            .or_else(|| run.filter(|_| !live).and_then(|r| r.finished_at))
+    };
+    observed_seconds(started, end, live, crate::config::sync_time())
+}
+
+fn run_seconds(run: &BotRun) -> Option<u64> {
+    observed_seconds(
+        run.started_at,
+        run.finished_at,
+        run.status.is_running(),
+        crate::config::sync_time(),
+    )
+}
+
 fn visible_run_activity(
     run: &BotRun,
     streaming: bool,
@@ -77,6 +113,54 @@ fn inline_activity_offset(run: &BotRun, activity: &BotActivity, streaming: bool)
         .filter(|offset| run.output.is_char_boundary(*offset))
 }
 
+struct BotUiError {
+    message: String,
+    blocked_on: Option<crate::bot::board::UnconfirmedExit>,
+}
+
+impl BotUiError {
+    fn action(prefix: &str, error: anyhow::Error) -> Self {
+        Self {
+            message: format!("{prefix} · {error:#}"),
+            blocked_on: error.downcast().ok(),
+        }
+    }
+
+    fn visible_in(&self, room: Option<&BotConversation>) -> bool {
+        self.blocked_on.as_ref().is_none_or(|blocked| {
+            room.is_some_and(|room| {
+                room.task(&blocked.task_id).is_some_and(|task| {
+                    task.run_id.as_ref() == Some(&blocked.run_id) && room.needs_exit_check(task)
+                })
+            })
+        })
+    }
+}
+
+impl From<anyhow::Error> for BotUiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            blocked_on: error.downcast().ok(),
+        }
+    }
+}
+
+impl From<String> for BotUiError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            blocked_on: None,
+        }
+    }
+}
+
+impl From<&str> for BotUiError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 pub(super) struct BotWorkspaceUi {
     active: Option<String>,
     composer: Entity<TextareaState>,
@@ -95,7 +179,7 @@ pub(super) struct BotWorkspaceUi {
     transcript_layout: flow::TranscriptLayout,
     markdown: markdown::BotMarkdownCache,
     scroll_extent: Rc<Cell<Pixels>>,
-    error: Option<String>,
+    error: Option<BotUiError>,
     _input_events: [Subscription; 2],
 }
 
@@ -415,8 +499,8 @@ impl Workbench {
         cx.notify();
     }
 
-    fn show_bot_ui_error(&mut self, error: impl std::fmt::Display, cx: &mut Context<Self>) {
-        self.bot_ui.error = Some(error.to_string());
+    fn show_bot_ui_error(&mut self, error: impl Into<BotUiError>, cx: &mut Context<Self>) {
+        self.bot_ui.error = Some(error.into());
         cx.notify();
     }
 
@@ -457,7 +541,7 @@ impl Workbench {
                     self.focus_bot_composer(window, cx);
                     cx.notify();
                 }
-                Err(error) => self.show_bot_ui_error(format!("发送失败 · {error:#}"), cx),
+                Err(error) => self.show_bot_ui_error(BotUiError::action("发送失败", error), cx),
             }
             return;
         }
@@ -887,4 +971,65 @@ fn dialog_buttons(p: Palette) -> Div {
 
 fn cancel_button(p: Palette) -> Button {
     button("cancel-bot-dialog", "取消", p).on_click(|_, window, cx| window.close_dialog(cx))
+}
+
+#[cfg(test)]
+mod interrupted_ui_tests {
+    use super::{Arc, BotConversation, BotUiError, observed_seconds, run_seconds, task_seconds};
+
+    fn interrupted() -> BotConversation {
+        serde_json::from_value(serde_json::json!({
+            "id":"r", "title":"recovery", "members":["b"],
+            "turns":[{"id":"round", "started_at":10, "prompt":"work", "status":"interrupted"}],
+            "tasks":[{"id":"t","seq":1,"turn_id":"round","bot_id":"b","bot_name":"Runner",
+            "run_id":"one","request":"work","created_at":11,"caller":{"kind":"user"},"status":"interrupted"}],
+            "runs":[{"id":"one","bot_id":"b","bot_name":"Runner","task_id":"t","turn_id":"round",
+            "started_at":12,"prompt":"work","status":"interrupted"}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn recovery_notice_tracks_only_the_affected_execution() {
+        let mut room = interrupted();
+        let error = room.check_resumption(&room.tasks[0]).unwrap_err();
+        let notice = BotUiError::action("发送失败", error);
+        let unrelated = BotUiError::from(notice.message.clone());
+        assert!(notice.visible_in(Some(&room)));
+        let mut later = room.clone();
+        Arc::make_mut(&mut later.tasks[0]).run_id = Some("later".into());
+        assert!(!notice.visible_in(Some(&later)));
+        let mut abandoned = room.clone();
+        abandoned
+            .acknowledge_interruption("t", Some("one"))
+            .unwrap();
+        assert!(!notice.visible_in(Some(&abandoned)));
+        room.confirm_stopped("t", "one").unwrap();
+        assert!(!notice.visible_in(Some(&room)));
+        assert!(unrelated.visible_in(Some(&room)));
+    }
+
+    #[test]
+    fn cancelled_dependencies_do_not_count_queue_time_as_runtime() {
+        let mut room = interrupted();
+        let child = Arc::make_mut(&mut room.tasks[0]);
+        child.run_id = None;
+        child.status = super::TaskStatus::Cancelled;
+        child.finished_at = Some(500);
+        assert!(super::cancelled_before_start(child));
+        assert_eq!(task_seconds(child, None), None);
+    }
+
+    #[test]
+    fn interrupted_timers_do_not_use_the_current_time_or_acknowledgement_time() {
+        let mut room = interrupted();
+        assert_eq!(observed_seconds(12, None, true, 20), Some(8));
+        assert_eq!(observed_seconds(12, None, false, 999), None);
+        assert_eq!(observed_seconds(12, Some(19), false, 999), Some(7));
+        assert_eq!(run_seconds(&room.runs[0]), None);
+        assert_eq!(task_seconds(&room.tasks[0], Some(&room.runs[0])), None);
+        room.acknowledge_interruption("t", Some("one")).unwrap();
+        assert_eq!(task_seconds(&room.tasks[0], Some(&room.runs[0])), None);
+        Arc::make_mut(&mut room.runs[0]).finished_at = Some(19);
+        assert_eq!(task_seconds(&room.tasks[0], Some(&room.runs[0])), Some(7));
+    }
 }

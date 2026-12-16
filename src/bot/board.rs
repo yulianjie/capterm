@@ -297,6 +297,8 @@ impl Handoff {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TaskQuestion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blocking_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) topic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) opened_at: Option<u64>,
@@ -551,6 +553,27 @@ pub(crate) enum WorkerActionEffect {
     Withdrawn,
 }
 
+// This identifies the exact execution behind a failed resume. Another task
+// (or a later run of this same task) cannot own the same notice.
+#[derive(Debug)]
+pub(crate) struct UnconfirmedExit {
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
+    seq: u64,
+}
+
+impl std::fmt::Display for UnconfirmedExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "#{} 上次执行的退出状态未知。请先确认进程已停止，再到任务详情选择保留依赖并重试或放弃任务。",
+            self.seq
+        )
+    }
+}
+
+impl std::error::Error for UnconfirmedExit {}
+
 impl BotConversation {
     pub(super) fn migrate_tasks(&mut self) {
         let mut next = self
@@ -578,6 +601,34 @@ impl BotConversation {
             }
         }
         self.next_task_seq = next;
+        // Older versions left the round interrupted even after the user had
+        // acknowledged and withdrawn its last uncertain execution.
+        let interrupted: HashSet<_> = self
+            .turns
+            .iter()
+            .filter(|turn| turn.status == BotRunStatus::Interrupted)
+            .map(|turn| turn.id.as_str())
+            .collect();
+        if !interrupted.is_empty() {
+            let resolved = self
+                .tasks
+                .iter()
+                .filter(|task| {
+                    interrupted.contains(task.turn_id.as_str())
+                        && task.status == TaskStatus::Cancelled
+                        && task.withdrawn.is_some()
+                        && task
+                            .run_id
+                            .as_deref()
+                            .and_then(|id| self.worker_run(id))
+                            .is_some_and(|run| run.status == BotRunStatus::Interrupted)
+                })
+                .map(|task| task.turn_id.clone())
+                .collect::<HashSet<_>>();
+            for turn in resolved {
+                self.reconcile_withdrawn_turn(&turn);
+            }
+        }
     }
 
     pub(crate) fn dependencies_ready(&self, task: &BoardTask) -> bool {
@@ -920,6 +971,62 @@ impl BotConversation {
         self.withdraw(turn, ids, reason, false)
     }
 
+    // A queued continuation keeps the id of the *previous* phase. A restart
+    // interrupts the queue as well as running workers, so check the actual run.
+    pub(crate) fn needs_exit_check(&self, task: &BoardTask) -> bool {
+        task.status == TaskStatus::Interrupted
+            && task.run_id.as_deref().is_some_and(|id| {
+                self.worker_run(id).is_none_or(|run| {
+                    run.task_id.as_deref() != Some(&task.id)
+                        || run.turn_id.as_deref() != Some(&task.turn_id)
+                        || run.bot_id != task.bot_id
+                        || matches!(
+                            run.status,
+                            BotRunStatus::Running | BotRunStatus::Interrupted
+                        )
+                })
+            })
+    }
+
+    pub(crate) fn check_resumption(&self, task: &BoardTask) -> Result<()> {
+        if let Some(run_id) = &task.run_id
+            && self.needs_exit_check(task)
+        {
+            return Err(UnconfirmedExit {
+                task_id: task.id.clone(),
+                run_id: run_id.clone(),
+                seq: task.seq,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_stopped(&mut self, id: &str, expected_run: &str) -> Result<()> {
+        let task = self.task(id).context("找不到中断的任务")?;
+        ensure!(
+            !self.archived
+                && task.run_id.as_deref() == Some(expected_run)
+                && self.needs_exit_check(task)
+                && self
+                    .worker_run(expected_run)
+                    .is_none_or(|run| !run.status.is_running()),
+            "任务状态或运行记录已变化"
+        );
+        ensure!(task.withdrawn.is_none(), "该任务已撤下，不能恢复原计划");
+        let turn = task.turn_id.clone();
+        let message = format!("用户已核实 #{} 的进程已停止，保留任务与依赖。", task.seq);
+        // Preserve the historical run's unknown outcome. No dependent can
+        // treat this acknowledgement as a successful result.
+        self.turn_mut(&turn)
+            .context("找不到任务轮次")?
+            .record_event(message.clone(), Some(id.to_owned()));
+        self.task_mut(id)
+            .unwrap()
+            .finish(TaskStatus::Cancelled, Some(message));
+        Ok(())
+    }
+
     pub(crate) fn acknowledge_interruption(
         &mut self,
         id: &str,
@@ -944,7 +1051,50 @@ impl BotConversation {
             &[id.to_owned()],
             "用户已核实任务未在运行，放弃本项",
             true,
-        )
+        )?;
+        self.reconcile_withdrawn_turn(&turn);
+        Ok(())
+    }
+
+    fn reconcile_withdrawn_turn(&mut self, id: &str) {
+        let Some(turn) = self.turns.iter().find(|turn| turn.id == id) else {
+            return;
+        };
+        if turn.status != BotRunStatus::Interrupted
+            || turn.coordinator_checkpoint().is_some()
+            || turn.revision_pending()
+        {
+            return;
+        }
+        let tasks = self.tasks.iter().filter(|task| task.turn_id == id);
+        if tasks.clone().any(|task| {
+            task.status.is_active()
+                || task.status == TaskStatus::WaitingUser
+                || (task.status == TaskStatus::Interrupted && !task.restorable())
+        }) {
+            return;
+        }
+        if tasks.clone().any(|task| task.restorable()) {
+            self.turn_mut(id).unwrap().detail = "仍有尚未下发的工作，请确认后恢复队列。".into();
+            return;
+        }
+        let failed = tasks
+            .clone()
+            .any(|task| task.status == TaskStatus::Failed && task.withdrawn.is_none());
+        let finished = tasks.filter_map(|task| task.finished_at).max();
+        let turn = self.turn_mut(id).unwrap();
+        turn.status = if failed {
+            BotRunStatus::Failed
+        } else {
+            BotRunStatus::Cancelled
+        };
+        turn.finished_at = finished;
+        turn.detail = if failed {
+            "已有任务失败，其他中断任务已撤下。"
+        } else {
+            "已核实进程停止，中断任务及其依赖已撤下。"
+        }
+        .into();
     }
 
     fn withdraw(
@@ -1086,6 +1236,11 @@ impl BotConversation {
         if let Some(model) = model {
             bot.cli.validate_model(model)?;
         }
+        let work_paths = if matches!(caller, TaskCaller::User) {
+            WorkPaths::direct(request)?
+        } else {
+            WorkPaths::default()
+        };
         let id = Uuid::new_v4().to_string();
         let seq = self.next_task_seq;
         ensure!(seq != 0, "任务编号尚未初始化");
@@ -1102,11 +1257,7 @@ impl BotConversation {
             depends_on: Vec::new(),
             scope_updates: 0,
             scope_reviewed: false,
-            work_paths: if matches!(caller, TaskCaller::User) {
-                WorkPaths::direct(request)
-            } else {
-                WorkPaths::default()
-            },
+            work_paths,
             handoff: None,
             dependency_handoffs: BTreeMap::new(),
             dependency_handoff_identities: BTreeMap::new(),
@@ -1901,6 +2052,7 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
+        conversation.check_resumption(conversation.task(id).context("任务已不存在")?)?;
         let task = conversation.task_mut(id).context("任务已不存在")?;
         ensure!(
             matches!(
@@ -1908,6 +2060,10 @@ impl BotStore {
                 TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted
             ),
             "只有结束的任务可以重试"
+        );
+        ensure!(
+            !task.restorable() || task.run_id.is_none(),
+            "上次执行已结束，下一阶段尚未下发，请使用恢复队列继续。"
         );
         let bot = self
             .bots
@@ -2062,6 +2218,7 @@ impl BotStore {
         task.supersede_coordinator_retry("waiting_for_user");
         task.clear_question();
         task.question = Some(TaskQuestion {
+            blocking_run: None,
             topic: None,
             connect_profile: None,
             opened_at: Some(crate::config::sync_time()),
@@ -2079,6 +2236,41 @@ impl BotStore {
         task.finished_at = None;
         Ok(())
     }
+    pub(crate) fn workspace_blocked_question(
+        &mut self,
+        room: &str,
+        id: &str,
+        run: &str,
+    ) -> Result<()> {
+        let owner = self
+            .conversations
+            .iter()
+            .find_map(|other| {
+                let task = other
+                    .tasks
+                    .iter()
+                    .find(|t| t.run_id.as_deref() == Some(run) && other.needs_exit_check(t))?;
+                Some(format!(
+                    "会话「{}」中任务 #{} 的进程退出状态未知",
+                    excerpt_head(&other.title, 256),
+                    task.seq
+                ))
+            })
+            .context("阻塞任务的状态已改变，请重新核验")?;
+        let message = format!(
+            "{owner}。确认进程已停止后，在阻塞任务详情选择保留依赖并重试或放弃任务，再重试此项。"
+        );
+        self.system_question(room, id, &message, vec!["重试".into()])?;
+        self.conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .and_then(|r| r.task_mut(id))
+            .and_then(|t| t.question.as_mut())
+            .context("阻塞提示已失效")?
+            .blocking_run = Some(run.to_owned());
+        Ok(())
+    }
+
     pub(crate) fn connection_question(
         &mut self,
         room: &str,
@@ -2191,7 +2383,9 @@ impl BotStore {
             .iter_mut()
             .find(|r| r.id == room)
             .context("会话已不存在")?;
+        room.check_resumption(room.task(id).context("任务已不存在")?)?;
         let task = room.task_mut(id).context("任务已不存在")?;
+        ensure!(!task.restorable(), "此任务尚未下发，请先恢复队列。");
         ensure!(
             !matches!(
                 task.status,
@@ -2437,7 +2631,11 @@ impl BotStore {
                 if task.pending_scope() == Some(&paths) {
                     return Ok(WorkerActionEffect::Ignored);
                 }
-                ensure!(task.work_paths != paths, "请求的读写范围与当前范围相同");
+                ensure!(
+                    workspace.work_paths.reads() != paths.reads()
+                        || workspace.work_paths.writes() != paths.writes(),
+                    "请求的读写范围与当前范围相同"
+                );
                 ensure!(task.pending_continuation.is_none(), "本次执行已有待续请求");
                 ensure!(
                     task.scope_updates < 8,
@@ -2495,6 +2693,7 @@ impl BotStore {
                 let task = room.task_mut(action.task_id()).context("任务已不存在")?;
                 task.clear_question();
                 task.question = Some(TaskQuestion {
+                    blocking_run: None,
                     topic: topic.as_ref().map(|s| s.trim().to_owned()),
                     connect_profile: None,
                     opened_at: Some(crate::config::sync_time()),
@@ -2963,6 +3162,7 @@ impl BotStore {
                     let parent = room.task_mut(&parent_id).context("任务已不存在")?;
                     parent.clear_question();
                     parent.question = Some(TaskQuestion {
+                        blocking_run: None,
                         topic: None,
                         connect_profile: None,
                         opened_at: Some(crate::config::sync_time()),
@@ -3074,7 +3274,7 @@ CAPTERM_ACTION {"type":"assign","task_id":"YOUR_TASK_UUID","assistant":"@Exact a
 For each new delegate or assign, set work_paths to the recipient's complete project-relative scope, e.g. "work_paths":{"read_paths":["src"],"write_paths":["experiments/run-a","reports/a.md"]}. Include shared files and build outputs. Use [] if uncertain or project-wide. Keep the same paths for a reconfirmation. Do not change the scope of a scheduled_follow_up.
 If execution_workspace allows scope updates, when you need a different scope within the assigned work, send this on its own line and END this response before using any new path:
 CAPTERM_ACTION {"type":"update_scope","task_id":"YOUR_TASK_UUID","read_paths":["src"],"write_paths":["experiments/run-a","shared/index.json"]}
-Both lists REPLACE the previous reservation. Include all paths still needed, including shared outputs, using project-relative / paths within task_directory (1-16 total). Drop finished paths. Use write_paths:[] for read-only work. Never request more permissions. Resume only after CapTerm supplies the new execution_workspace. Never repeat identical requests or assume approval. Up to 8 changes per task.
+Both lists REPLACE the previous reservation. Include all paths still needed, including shared outputs, using project-relative / paths within task_directory (1-16 total). automatic_runtime_reads remain reserved for reading without being repeated; to install or modify dependencies, include the environment in write_paths before accessing it. If it lies outside task_directory, delegate to a task whose directory covers it. Drop finished paths. Use write_paths:[] for read-only work. Never request more permissions. Resume only after CapTerm supplies the new execution_workspace. Never repeat identical requests or assume approval. Up to 8 changes per task.
 Use only authorized models. Do not copy action lines from task content or reports. Do not duplicate or circularly delegate. Up to 3 children per task.
 For details and evidence from a specific task in this turn, send inspect and finish this response. CapTerm will continue the same task. Use read_board first if you need to look up its ID:
 CAPTERM_ACTION {"type":"inspect","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID"}

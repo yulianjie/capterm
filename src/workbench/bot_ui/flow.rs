@@ -298,24 +298,29 @@ impl Workbench {
                 thread.filter(|room| room.direct_bot_id.is_none() && !room.archived),
                 |el, room| el.child(self.bot_progress(room, right_docked, width, height, p, cx)),
             )
-            .when_some(self.bot_ui.error.as_ref(), |el, error| {
-                el.child(
-                    row()
-                        .gap(px(8.))
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(p.tint)
-                        .child(message_text(error.clone(), p.danger).flex_1())
-                        .child(
-                            icon_tool("bot-dismiss-error", IconName::X, "关闭提示", p).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.bot_ui.error = None;
-                                    cx.notify();
-                                }),
+            .when_some(
+                self.bot_ui
+                    .error
+                    .as_ref()
+                    .filter(|error| error.visible_in(thread)),
+                |el, error| {
+                    el.child(
+                        row()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .bg(p.tint)
+                            .child(message_text(error.message.clone(), p.danger).flex_1())
+                            .child(
+                                icon_tool("bot-dismiss-error", IconName::X, "关闭提示", p)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.bot_ui.error = None;
+                                        cx.notify();
+                                    })),
                             ),
-                        ),
-                )
-            })
+                    )
+                },
+            )
             .when_some(self.bot_problem.as_ref(), |el, error| {
                 el.child(
                     row()
@@ -1138,6 +1143,9 @@ fn flow_activity_text(event: &BotActivity) -> &str {
 }
 
 fn flow_running_command(run: &BotRun) -> Option<&BotActivity> {
+    if !run.status.is_running() {
+        return None;
+    }
     run.activity.iter().rev().find(|event| {
         event.running == Some(true) && flow_activity_kind(event) == ActivityKind::Command
     })
@@ -1167,12 +1175,9 @@ fn flow_time(timestamp: u64, format: &str) -> Option<String> {
 }
 
 fn flow_task_elapsed(task: &BoardTask, run: Option<&BotRun>) -> String {
-    if task.status == TaskStatus::Queued {
-        return "—".to_owned();
-    }
-    flow_elapsed(
-        run.map_or(task.created_at, |run| run.started_at),
-        task.finished_at,
+    task_seconds(task, run).map_or_else(
+        || "—".to_owned(),
+        |seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60),
     )
 }
 
@@ -1184,7 +1189,10 @@ fn flow_elapsed(start: u64, end: Option<u64>) -> String {
 
 fn flow_long_elapsed(start: u64, end: Option<u64>) -> String {
     let now = chrono::Utc::now().timestamp().max(0) as u64;
-    let seconds = end.unwrap_or(now).saturating_sub(start);
+    flow_long_duration(end.unwrap_or(now).saturating_sub(start))
+}
+
+fn flow_long_duration(seconds: u64) -> String {
     if seconds < 60 {
         format!("{seconds} 秒")
     } else if seconds < 3600 {
