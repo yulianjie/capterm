@@ -1,5 +1,5 @@
 use super::*;
-use crate::bot::{HistoryUsage, ModelContextUsage};
+use crate::bot::{HistoryUsage, ModelContextUsage, conversation::ModelRecipient};
 use crate::workbench::bot_chat::TurnKey;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
@@ -172,19 +172,10 @@ impl Workbench {
                         .tooltip(bot_text_tooltip(suffix)),
                 )
         };
-        let model_value = self.bot_ui.model.read(cx).value();
-        let model_bot = direct.cloned().or_else(|| {
-            parsed.as_ref().and_then(|message| {
-                (message.assistants.len() == 1 && !message.everyone)
-                    .then(|| message.assistants[0].clone())
-            })
-        });
-        let coordinator_model = replying.is_none()
-            && direct.is_none()
-            && (value.trim().is_empty()
-                || parsed
-                    .as_ref()
-                    .is_some_and(|message| !message.everyone && message.assistants.is_empty()));
+        let recipient = ModelRecipient::for_message(thread, parsed.as_ref());
+        let selected_model = thread.and_then(|thread| thread.selected_model(&recipient));
+        let model_label = selected_model
+            .map_or_else(|| "模型：默认".to_owned(), |model| format!("模型：{model}"));
         let context = thread.map(|thread| {
             if replying.is_some() {
                 let run = selected_task
@@ -214,12 +205,14 @@ impl Workbench {
                     .is_none_or(|message| !message.everyone && message.assistants.is_empty())
             {
                 let snapshot = thread.last_coordinator_usage.as_ref();
-                let requested = model_value.trim();
+                let requested = parsed
+                    .as_ref()
+                    .and_then(|message| message.model.as_deref())
+                    .or(selected_model);
                 let usage = snapshot
                     .filter(|s| {
                         !matches!(s.cli, BotCli::OpenCode | BotCli::Dsh)
-                            || (requested.is_empty()
-                                || s.requested_model.as_deref() == Some(requested))
+                            || (requested.is_none() || s.requested_model.as_deref() == requested)
                                 && thread
                                     .turns
                                     .iter()
@@ -388,15 +381,6 @@ impl Workbench {
                                     cx,
                                 )))
                             })
-                            .when(self.bot_ui.show_model && replying.is_none(), |box_| {
-                                box_.child(self.bot_composer_model_field(
-                                    model_bot,
-                                    coordinator_model,
-                                    &model_value,
-                                    p,
-                                    cx,
-                                ))
-                            })
                             .child(
                                 div()
                                     .relative()
@@ -493,7 +477,7 @@ impl Workbench {
                                     .pb(px(6.))
                                     .when(minimal, |tools| {
                                         tools.child(self.bot_compact_composer_tools(
-                                            replying.is_none(),
+                                            replying.is_none().then(|| model_label.clone()),
                                             p,
                                             cx,
                                         ))
@@ -514,23 +498,17 @@ impl Workbench {
                                             .when(replying.is_none(), |tools| {
                                                 tools.child(
                                                     composer_tool(
-                                                        "bot-model-toggle",
+                                                        "bot-composer-model-picker",
                                                         IconName::Sparkles,
-                                                        if model_value.is_empty() {
-                                                            "模型：默认".to_owned()
-                                                        } else {
-                                                            format!("模型：{model_value}")
-                                                        },
+                                                        model_label.clone(),
                                                         p,
                                                     )
                                                     .dropdown_caret(true)
-                                                    .max_w(px(160.))
+                                                    .max_w(px(190.))
                                                     .min_w_0()
-                                                    .when(self.bot_ui.show_model, |tool| {
-                                                        tool.bg(p.hover)
-                                                    })
+                                                    .tooltip(model_label.clone())
                                                     .on_click(cx.listener(|view, _, window, cx| {
-                                                        view.toggle_composer_model(window, cx)
+                                                        view.open_composer_model_picker(window, cx)
                                                     })),
                                                 )
                                             })
@@ -693,7 +671,7 @@ impl Workbench {
 
     fn bot_compact_composer_tools(
         &self,
-        show_model: bool,
+        model_label: Option<String>,
         p: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -703,9 +681,9 @@ impl Workbench {
                 menu.item(menu_action("@ 成员", &weak, |view, window, cx| {
                     view.open_composer_mentions(window, cx)
                 }))
-                .when(show_model, |menu| {
-                    menu.item(menu_action("模型…", &weak, |view, window, cx| {
-                        view.toggle_composer_model(window, cx)
+                .when_some(model_label.clone(), |menu, label| {
+                    menu.item(menu_action(label, &weak, |view, window, cx| {
+                        view.open_composer_model_picker(window, cx)
                     }))
                 })
                 .item(menu_action("附件…", &weak, |view, window, cx| {
@@ -713,58 +691,6 @@ impl Workbench {
                 }))
             },
         )
-    }
-
-    fn bot_composer_model_field(
-        &self,
-        bot: Option<String>,
-        coordinator: bool,
-        value: &str,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let label = if coordinator {
-            "主助手模型"
-        } else {
-            "本轮任务模型"
-        };
-        row()
-            .gap(px(6.))
-            .px(px(8.))
-            .pt(px(6.))
-            .min_w_0()
-            .child(muted(label, p).flex_shrink_0())
-            .child(input(&self.bot_ui.model, label, p).flex_1().min_w_0())
-            .when(bot.is_some() || coordinator, |row| {
-                row.child(
-                    composer_tool(
-                        "bot-turn-discover-models",
-                        IconName::ListChecks,
-                        "选择模型",
-                        p,
-                    )
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_composer_model_picker(bot.as_deref(), window, cx)
-                    })),
-                )
-            })
-            .when(!value.is_empty(), |row| {
-                row.child(
-                    icon_tool("clear-bot-model", IconName::RotateCcw, "恢复默认模型", p).on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.bot_ui
-                                .model
-                                .update(cx, |input, cx| input.clean(window, cx));
-                            view.focus_bot_composer(window, cx);
-                        }),
-                    ),
-                )
-            })
-            .child(
-                icon_tool("close-bot-model", IconName::X, "关闭模型输入", p).on_click(
-                    cx.listener(|view, _, window, cx| view.toggle_composer_model(window, cx)),
-                ),
-            )
     }
 
     fn composer_mentions(&self, room: Option<&BotConversation>, cx: &App) -> Vec<MentionOption> {
@@ -984,16 +910,6 @@ impl Workbench {
         });
         self.bot_ui.flow.mention_dismissed = None;
         self.focus_bot_composer(window, cx);
-        cx.notify();
-    }
-
-    fn toggle_composer_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bot_ui.show_model = !self.bot_ui.show_model;
-        if self.bot_ui.show_model {
-            self.bot_ui.model.focus_handle(cx).focus(window, cx);
-        } else {
-            self.focus_bot_composer(window, cx);
-        }
         cx.notify();
     }
 

@@ -805,6 +805,25 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     for (const b of availableBots()) if (!b.coordinator && text.includes('@' + b.name)) out.push(b.id);
     return out;
   }
+  const replyingToTask = () => ['low', 'unknown', 'loading'].includes(P.get('context'));
+  function modelRecipient(text) {
+    if (SCENE === 'dm') return 'opsdev';
+    const recipients = mentions(text);
+    if (recipients.includes('all') || recipients.length > 1) return 'multiple';
+    return recipients[0] || 'coord';
+  }
+  function modelStorageKey(recipient) {
+    return `capterm.bot.model.${S.project}.${SCENE === 'dm' ? 'dm' : S.room}.${recipient}`;
+  }
+  function composerModel(recipient) {
+    if (STATIC) return P.get('dialog') === 'composer-model' && recipient === 'coord' ? 'gpt-6.3-astra' : '';
+    return localStorage.getItem(modelStorageKey(recipient)) || '';
+  }
+  const modelLabel = (text) => `模型：${composerModel(modelRecipient(text)) || '默认'}`;
+  function modelTool(text) {
+    const label = modelLabel(text);
+    return `<button id="cmp-model" class="btn ghost" data-act="composer-model" aria-haspopup="dialog" title="${esc(label)}">${ic('sparkles', 'sm')}<span>${esc(label)}</span>${ic('chevron-down', 'xs')}</button>`;
+  }
   function cmpContext(text) {
     const usage = P.get('context');
     const history = SCENE === 'dm' || mentions(text).length > 0
@@ -824,10 +843,9 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       </span>`;
   }
   function cmpTo(text) {
-    const usage = P.get('context');
     const hint = `<span class="sp"></span><span class="hint">Enter 发送 · Shift+Enter 换行</span>`;
     const destination = (label, recipients, who, suffix = '') => `<div class="cmp-destination"><span>${label}</span><span class="cmp-recipients" ${preview(recipients)}>${who}</span>${suffix ? `<span class="cmp-route" ${preview(suffix)}>${suffix}</span>` : ''}</div>${hint}`;
-    if (['low', 'unknown', 'loading'].includes(usage)) return destination('回复', `${bots.verify.name} · #26`, `<span class="rc">${av('verify', 16)}<b>${esc(bots.verify.name)} · #26</b></span>`);
+    if (replyingToTask()) return destination('回复', `${bots.verify.name} · #26`, `<span class="rc">${av('verify', 16)}<b>${esc(bots.verify.name)} · #26</b></span>`);
     if (SCENE === 'dm') return destination('发送给', '@ops-dev', `<span class="rc">${av('opsdev', 16)}<b>@ops-dev</b></span>`, '（直接执行，不经过主助手）');
     const m = mentions(text);
     if (m.length) {
@@ -839,6 +857,11 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function updateComposerRouting(text) {
     $('#cmp-to').innerHTML = cmpTo(text);
     $('#cmp-context-slot').innerHTML = cmpContext(text);
+    const tool = $('#cmp-model');
+    if (tool) {
+      tool.title = modelLabel(text);
+      $('span', tool).textContent = tool.title;
+    }
   }
   function imageAttachments(images = [], draft = false) {
     if (!images.length) return '';
@@ -868,7 +891,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
         <div class="cmp-box">${imageAttachments(S.draftImages.get(S.room), true)}<textarea id="cmp-input" rows="1" placeholder="${SCENE === 'dm' ? '给 ops-dev 派活…' : '输入消息，@ 指定负责人…'}" aria-label="消息">${esc(val)}</textarea><button class="icon-btn sm expand" data-act="cmp-big" title="${S.cmpBig ? '收起编辑器' : '展开编辑器'}">${ic(S.cmpBig ? 'minimize-2' : 'maximize-2', 'sm')}</button>
         <div class="cmp-tools">
           ${xs ? `<button class="icon-btn" data-act="plus-menu" title="@ 成员、模型、附件">${ic('plus')}</button>`
-            : `<button class="btn ghost" data-act="at-menu">${ic('at-sign', 'sm')}成员</button><button class="btn ghost">${ic('sparkles', 'sm')}模型：默认${ic('chevron-down', 'xs')}</button><button class="btn ghost">${ic('paperclip', 'sm')}附件</button>`}
+            : `<button class="btn ghost" data-act="at-menu">${ic('at-sign', 'sm')}成员</button>${replyingToTask() ? '' : modelTool(val)}<button class="btn ghost">${ic('paperclip', 'sm')}附件</button>`}
           <div class="cmp-actions">
             <span id="cmp-context-slot">${cmpContext(val)}</span>
             ${running ? (xs ? `<button class="icon-btn halt-ic" title="停止本轮">${ic('circle-stop')}</button>` : `<button class="btn halt">${ic('circle-stop', 'sm')}停止本轮</button>`) : ''}
@@ -1593,7 +1616,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       layer.dataset.form = S.dlg;
       layer.className = 'layer open';
       const dialog = S.dlg === 'settings' ? settingsDialog : S.dlg === 'assistant' ? assistantFormDialog
-        : S.dlg === 'project' ? projectDialog : S.dlg === 'mapping' ? mappingDialog : newDialog;
+        : S.dlg === 'project' ? projectDialog : S.dlg === 'mapping' ? mappingDialog
+        : S.dlg === 'composer-model' ? composerModelDialog : newDialog;
       layer.innerHTML = dialog();
       return;
     }
@@ -1601,6 +1625,48 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (S.pzoom) { layer.className = 'layer open'; layer.innerHTML = zoomDialog(); $$('.gbody', layer).forEach(drawGraph); return; }
     layer.className = 'layer';
     layer.innerHTML = '';
+  }
+
+  function composerModelDialog() {
+    const recipient = S.modelRecipient;
+    const shared = recipient === 'multiple';
+    const label = shared ? '多位助手' : recipient === 'coord' ? '主助手' : bots[recipient].name;
+    const selected = composerModel(recipient);
+    const catalog = shared ? [] : ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-sol-mini', 'gpt-6.1'];
+    const models = selected ? [selected, ...catalog.filter((model) => model !== selected)] : catalog;
+    const item = (model, label) => `<button class="model-option" data-act="model-select" data-model="${esc(model)}" aria-pressed="${model === selected}">${model === selected ? ic('check', 'sm') : '<span></span>'}${esc(label)}</button>`;
+    return `<section class="dialog model-dialog" role="dialog" aria-modal="true" aria-labelledby="model-title">
+      <div class="dlg-head"><div class="tt"><div class="dlg-title" id="model-title">选择模型</div><div class="dlg-desc">${esc(label)} · 当前会话</div></div><button class="icon-btn" data-act="model-close" aria-label="关闭">${ic('x')}</button></div>
+      <div class="dlg-body model-options">
+        ${shared ? '' : `<div class="model-search"><input id="model-query" aria-label="搜索模型" placeholder="搜索模型名称"><button class="btn" data-act="model-refresh">刷新</button></div><div class="model-source">Codex 模型目录</div>`}
+        ${item('', '使用默认模型')}
+        <div class="model-catalog">${models.map((model) => item(model, model)).join('')}</div>
+        <div class="model-source" id="model-empty" hidden>没有匹配的模型</div>
+        <form class="model-manual" hidden><input id="model-manual" aria-label="模型标识" placeholder="输入 CLI 接受的模型标识"><button class="btn primary" type="submit">使用</button></form>
+      </div>
+      <div class="dlg-foot"><span class="sp"></span><button class="btn" data-act="model-manual">手动输入…</button></div>
+    </section>`;
+  }
+  function openComposerModel() {
+    closeMenu();
+    const draft = $('#cmp-input');
+    if (!draft || replyingToTask()) return;
+    S.modelRecipient = modelRecipient(draft.value);
+    S.dlg = 'composer-model';
+    renderLayer();
+    if (!STATIC) ($('#model-query') || $('[data-act="model-manual"]')).focus();
+  }
+  function closeComposerModel() {
+    S.dlg = null;
+    renderLayer();
+    $('#cmp-input').focus();
+  }
+  function selectComposerModel(model) {
+    const key = modelStorageKey(S.modelRecipient);
+    if (model) localStorage.setItem(key, model);
+    else localStorage.removeItem(key);
+    updateComposerRouting($('#cmp-input').value);
+    closeComposerModel();
   }
 
   /* ============ 菜单、提示 ============ */
@@ -1740,6 +1806,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   function closeTop() {
     if (S.menu) closeMenu();
     else if ($('.room-picker-layer')) closeRoomDirectoryPicker();
+    else if (S.dlg === 'composer-model') closeComposerModel();
     else if (S.dlg) closeForm();
     else if (S.pzoom) { S.pzoom = false; renderLayer(); }
     else if (S.gfull) { S.gfull = false; renderGfull(); }
@@ -1844,7 +1911,12 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'pzoom-close': () => { S.pzoom = false; renderLayer(); },
     'cmp-big': () => { S.cmpBig = !S.cmpBig; renderComposer(); },
     'at-menu': (a) => atMenu(a),
-    'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button><button>${ic('sparkles', 'sm')}模型：默认<span class="sub">指定…</span></button><button>${ic('paperclip', 'sm')}附件</button>`),
+    'plus-menu': (a) => openMenu(a, `<button data-act="at-menu-from-plus">${ic('at-sign', 'sm')}@ 成员</button>${replyingToTask() ? '' : `<button data-act="composer-model">${ic('sparkles', 'sm')}${esc(modelLabel($('#cmp-input').value))}</button>`}<button>${ic('paperclip', 'sm')}附件</button>`),
+    'composer-model': openComposerModel,
+    'model-close': closeComposerModel,
+    'model-select': (a) => selectComposerModel(a.dataset.model),
+    'model-refresh': () => toast('已刷新模型目录'),
+    'model-manual': (a) => { a.hidden = true; $('.model-manual').hidden = false; $('#model-manual').focus(); },
     'at-menu-from-plus': () => atMenu($('[data-act="plus-menu"]')),
     'new-menu': (a) => openMenu(a, `<button data-act="new">${ic('messages-square', 'sm')}新建协作会话<span class="sub">Ctrl+Shift+N</span></button><button data-act="assistant-new">${ic('user-plus', 'sm')}新建助手</button><button>${ic('message-square', 'sm')}私聊…</button>`),
     'head-menu': (a) => openMenu(a, `<button>${ic('pencil', 'sm')}重命名</button>${copyRoomAction(room())}<button data-act="fold-all">${ic('chevrons-down-up', 'sm')}全部折叠 / 展开轮次</button><button>${ic('file-text', 'sm')}导出为 Markdown</button><div class="sep"></div>${archiveAction(room())}<button class="danger-text">${ic('trash', 'sm')}删除</button>`),
@@ -2059,6 +2131,12 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       : archiveAction(conversation)));
   });
   document.addEventListener('input', (e) => {
+    if (e.target.id === 'model-query') {
+      const query = e.target.value.trim().toLowerCase();
+      const options = $$('.model-catalog .model-option');
+      options.forEach((option) => { option.hidden = !option.dataset.model.toLowerCase().includes(query); });
+      $('#model-empty').hidden = options.some((option) => !option.hidden);
+    }
     const answerField = e.target.closest('.ask-reply input');
     if (answerField) {
       $('[data-act="answer-text"]', answerField.closest('.ask-reply')).disabled = !answerField.value.trim();
@@ -2094,6 +2172,19 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     sizeTextarea();
     const v = e.target.value, p = e.target.selectionStart;
     if (v[p - 1] === '@') atMenu(e.target);
+  });
+  document.addEventListener('submit', (e) => {
+    if (!e.target.matches('.model-manual')) return;
+    e.preventDefault();
+    const input = $('#model-manual');
+    const model = input.value.trim();
+    if (!/^(?!-)[^\s\x00-\x1f\x7f]{1,256}$/.test(model)) {
+      input.setCustomValidity('请输入 CLI 接受的模型标识。');
+      input.reportValidity();
+      input.setCustomValidity('');
+      return;
+    }
+    selectComposerModel(model);
   });
   document.addEventListener('change', (e) => {
     if (e.target.id === 'room-environment') {
@@ -2310,6 +2401,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (FL === 'open' && (S.tier === 's' || S.tier === 'xs')) S.navOverlay = true;
     $('#scrim').dataset.act = 'scrim';
     renderAll();
+    if (P.get('dialog') === 'composer-model') openComposerModel();
     if (P.get('dialog') === 'new-assistant') openAssistantForm();
     if (P.get('dialog') === 'edit-assistant') openAssistantForm(bots[P.get('assistant')]?.id || 'opsdev', true);
     if (P.get('menu') === 'assistant') {

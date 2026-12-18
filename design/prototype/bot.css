@@ -567,9 +567,22 @@
 .cmp-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 6px 6px 6px; }
 .cmp-tools .btn.ghost { height: 26px; padding: 0 8px; font-weight: 400; color: var(--text-2); }
 .cmp-tools .btn.ghost .i { color: var(--muted); }
+#cmp-model { max-width: 190px; min-width: 0; }
+#cmp-model > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmp-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .cmp-tools .btn.primary { height: 28px; }
 .cmp-tools .btn.halt { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); background: transparent; }
+.model-dialog { width: 530px; max-width: calc(100vw - 28px); }
+.model-options { display: grid; gap: 6px; padding: 12px; }
+.model-search, .model-manual { display: flex; gap: 6px; }
+.model-search input, .model-manual input { flex: 1; min-width: 0; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--bg-input); }
+.model-source { color: var(--muted); font-size: 12px; }
+.model-catalog { display: grid; gap: 3px; max-height: min(340px, 45vh); overflow: auto; }
+.model-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0 9px; border-radius: var(--r-md); text-align: left; overflow-wrap: anywhere; }
+.model-option > :first-child { flex: 0 0 14px; }
+.model-option:hover { background: var(--bg-hover); }
+.model-option[aria-pressed="true"] { background: var(--bg-sel); color: var(--accent); }
+.model-dialog [hidden] { display: none; }
 
 /* ============ 右栏：协作面板 ============ */
 .panel { background: var(--bg-panel); min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; --ring: var(--bg-panel); }

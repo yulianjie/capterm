@@ -234,6 +234,67 @@ fn project_visibility_applies_to_explicit_mentions_broadcast_and_old_dms() -> Re
 }
 
 #[test]
+fn conversation_model_preferences_survive_reload_and_follow_message_routing() -> Result<()> {
+    use conversation::ModelRecipient;
+
+    let dir = tempfile::tempdir()?;
+    let (mut store, lease) = BotStore::open_in(dir.path())?;
+    let reviewer = local_bot(&mut store, "校对")?;
+    store.create_conversation("Group")?;
+    store.create_conversation("Other group")?;
+    store.create_conversation("Private")?;
+    let assistant = ModelRecipient::Assistant(reviewer.clone());
+    let room = &mut store.conversations[0];
+    room.set_selected_model(&ModelRecipient::Coordinator, Some("main/model".into()))?;
+    room.set_selected_model(&assistant, Some("review/model".into()))?;
+    room.set_selected_model(
+        &ModelRecipient::MultipleAssistants,
+        Some("shared/model".into()),
+    )?;
+    let private = &mut store.conversations[2];
+    private.direct_bot_id = Some(reviewer.clone());
+    private.members = vec![reviewer];
+    private.set_selected_model(&assistant, Some("private/model".into()))?;
+    store.save()?;
+    drop((store, lease));
+
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    let routed_model = |store: &BotStore, room: usize, message: &str| {
+        store
+            .addressed_message(&store.conversations[room], message, None)
+            .map(|addressed| addressed.model)
+    };
+    for (room, message, model) in [
+        (0, "先想一个方案", Some("main/model")),
+        (0, "[model=once/model] 写发布说明", Some("once/model")),
+        (0, "现在检查方案", Some("main/model")),
+        (0, "@校对 检查文案", Some("review/model")),
+        (
+            0,
+            "@校对 使用模型 once/review 检查文案",
+            Some("once/review"),
+        ),
+        (0, "@全体 复核", Some("shared/model")),
+        (1, "先想一个方案", None),
+        (1, "@校对 检查文案", None),
+        (2, "检查文案", Some("private/model")),
+    ] {
+        assert_eq!(routed_model(&store, room, message)?.as_deref(), model);
+    }
+
+    store.transaction(|store| {
+        store.conversations[0].set_selected_model(&ModelRecipient::Coordinator, None)
+    })?;
+    let (store, _lease) = BotStore::open_in(dir.path())?;
+    assert_eq!(routed_model(&store, 0, "复核默认模型")?, None);
+    assert_eq!(
+        routed_model(&store, 0, "@校对 检查文案")?.as_deref(),
+        Some("review/model")
+    );
+    Ok(())
+}
+
+#[test]
 fn project_visibility_is_rechecked_for_queued_work_retries_and_delegation() -> Result<()> {
     let mut store = BotStore::default();
     let shop = store.create_project("Shop", "host", "/shop", Default::default())?;

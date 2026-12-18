@@ -224,40 +224,43 @@ impl Workbench {
         &mut self,
         room: &str,
         prompt: &str,
-        model: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let thread = self
-            .bot_store
-            .conversations
-            .iter()
-            .find(|r| r.id == room)
-            .context("找不到该会话。")?;
-        ensure!(!thread.archived, "请先恢复已归档的会话。");
-        let addressed = self.bot_store.addressed_message(thread, prompt, model)?;
-        ensure!(
-            addressed.assistants.len() <= MAX_TASKS_PER_TURN,
-            "每轮最多向 {MAX_TASKS_PER_TURN} 位助手派工，请用 @ 指定本轮需要的助手。"
-        );
-        let mut turn = MainTurn {
-            id: Uuid::new_v4().to_string(),
-            prompt: prompt.trim().to_owned(),
-            model: addressed.model.clone(),
-            status: BotRunStatus::Running,
-            detail: "正在分析任务…".into(),
-            reply: String::new(),
-            events: Vec::new(),
-            finished_at: None,
-            started_at: crate::config::sync_time(),
-        };
-        if addressed.assistants.is_empty() {
-            turn.begin_coordinator_decision();
-        }
-        let key = TurnKey::new(room, &turn.id);
+        let key = TurnKey::new(room, &Uuid::new_v4().to_string());
         let owned_here = self.has_live_bot_round(room);
-        let native = self.change_bot_store(
+        let (native, addressed) = self.change_bot_store(
             |store| {
+                let thread = store
+                    .conversations
+                    .iter()
+                    .find(|r| r.id == room)
+                    .context("找不到该会话。")?;
+                ensure!(!thread.archived, "请先恢复已归档的会话。");
+                // The persisted execution lease belongs to one window per conversation.
+                ensure!(
+                    owned_here || !BotStore::room_is_running(thread),
+                    "该会话正在另一窗口运行。"
+                );
+                let addressed = store.addressed_message(thread, prompt, None)?;
+                ensure!(
+                    addressed.assistants.len() <= MAX_TASKS_PER_TURN,
+                    "每轮最多向 {MAX_TASKS_PER_TURN} 位助手派工，请用 @ 指定本轮需要的助手。"
+                );
+                let mut turn = MainTurn {
+                    id: key.turn.clone(),
+                    prompt: prompt.trim().to_owned(),
+                    model: addressed.model.clone(),
+                    status: BotRunStatus::Running,
+                    detail: "正在分析任务…".into(),
+                    reply: String::new(),
+                    events: Vec::new(),
+                    finished_at: None,
+                    started_at: crate::config::sync_time(),
+                };
+                if addressed.assistants.is_empty() {
+                    turn.begin_coordinator_decision();
+                }
                 let native = store.begin_native_coordinator(
                     room,
                     &turn.id,
@@ -268,12 +271,6 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == room)
                     .context("找不到该会话。")?;
-                ensure!(!thread.archived, "请先恢复已归档的会话。");
-                // The persisted execution lease belongs to one window per conversation.
-                ensure!(
-                    owned_here || !BotStore::room_is_running(thread),
-                    "该会话正在另一窗口运行。"
-                );
                 if thread.turns.is_empty() && thread.runs.is_empty() && thread.title == "新会话"
                 {
                     thread.title = crate::bot::attachments::message_label(&addressed.text)
@@ -298,7 +295,7 @@ impl Workbench {
                     }
                 }
                 thread.turns.push(turn.into());
-                Ok(native)
+                Ok((native, addressed))
             },
             cx,
         )?;

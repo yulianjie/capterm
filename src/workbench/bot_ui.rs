@@ -165,8 +165,6 @@ pub(super) struct BotWorkspaceUi {
     active: Option<String>,
     composer: Entity<TextareaState>,
     images: Vec<ImageAttachment>,
-    model: Entity<InputState>,
-    show_model: bool,
     drafts: HashMap<String, BotDraft>,
     history_page: usize,
     room_panels: HashMap<String, inspector::PanelUi>,
@@ -180,14 +178,13 @@ pub(super) struct BotWorkspaceUi {
     markdown: markdown::BotMarkdownCache,
     scroll_extent: Rc<Cell<Pixels>>,
     error: Option<BotUiError>,
-    _input_events: [Subscription; 2],
+    _composer_events: Subscription,
 }
 
 #[derive(Default)]
 struct BotDraft {
     message: String,
     images: Vec<ImageAttachment>,
-    model: String,
     reply: Option<(String, String, String)>,
 }
 
@@ -199,7 +196,6 @@ impl BotWorkspaceUi {
                 .submit_on_enter(true)
                 .placeholder("与主助手对话，输入 @ 指定助手…")
         });
-        let model = cx.new(|cx| InputState::new(window, cx).placeholder("留空时使用默认模型"));
         let composer_events =
             cx.subscribe_in(
                 &composer,
@@ -224,11 +220,6 @@ impl BotWorkspaceUi {
                     _ => {}
                 },
             );
-        let model_events = cx.subscribe(&model, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索项目、会话和助手"));
         let search_events = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
         Self {
@@ -240,8 +231,6 @@ impl BotWorkspaceUi {
             _search_events: search_events,
             composer,
             images: Vec::new(),
-            model,
-            show_model: false,
             drafts: HashMap::new(),
             history_page: 0,
             room_panels: HashMap::new(),
@@ -250,7 +239,7 @@ impl BotWorkspaceUi {
             markdown: Default::default(),
             scroll_extent: Rc::new(Cell::new(px(0.))),
             error: None,
-            _input_events: [composer_events, model_events],
+            _composer_events: composer_events,
         }
     }
 
@@ -431,14 +420,9 @@ impl Workbench {
                 reply: ui.flow.reply.take(),
                 message: ui.composer.read(cx).value().to_string(),
                 images: std::mem::take(&mut ui.images),
-                model: ui.model.read(cx).value().to_string(),
             };
             let previous_key = previous.unwrap_or_else(|| format!("project:{previous_project}"));
-            if draft.message.is_empty()
-                && draft.images.is_empty()
-                && draft.model.is_empty()
-                && draft.reply.is_none()
-            {
+            if draft.message.is_empty() && draft.images.is_empty() && draft.reply.is_none() {
                 ui.drafts.remove(&previous_key);
             } else {
                 ui.drafts.insert(previous_key, draft);
@@ -449,11 +433,8 @@ impl Workbench {
                 .unwrap_or_else(|| format!("project:{next_project}"));
             let draft = ui.drafts.remove(&next_key).unwrap_or_default();
             ui.images = draft.images;
-            ui.show_model = !draft.model.is_empty();
             ui.composer
                 .update(cx, |input, cx| input.set_value(draft.message, window, cx));
-            ui.model
-                .update(cx, |input, cx| input.set_value(draft.model, window, cx));
             ui.jump_to_latest();
             ui.error = None;
             ui.flow.reply = draft.reply;
@@ -562,15 +543,7 @@ impl Workbench {
                 }
             }
         };
-        let model = self.bot_ui.model.read(cx).value();
-        let model = model.trim();
-        match self.submit_main_turn(
-            &thread,
-            &prompt,
-            (!model.is_empty()).then_some(model),
-            window,
-            cx,
-        ) {
+        match self.submit_main_turn(&thread, &prompt, window, cx) {
             Ok(()) => {
                 self.select_graph_turn(None, cx);
                 self.bot_ui.error = None;
@@ -578,10 +551,6 @@ impl Workbench {
                 self.bot_ui
                     .composer
                     .update(cx, |input, cx| input.clean(window, cx));
-                self.bot_ui
-                    .model
-                    .update(cx, |input, cx| input.clean(window, cx));
-                self.bot_ui.show_model = false;
                 self.bot_ui.jump_to_latest();
                 self.focus_bot_composer(window, cx);
                 cx.notify();
@@ -873,10 +842,6 @@ impl Workbench {
                                 view.bot_ui
                                     .composer
                                     .update(cx, |input, cx| input.clean(window, cx));
-                                view.bot_ui
-                                    .model
-                                    .update(cx, |input, cx| input.clean(window, cx));
-                                view.bot_ui.show_model = false;
                                 if let Some(next) = view.latest_bot_project_thread() {
                                     view.select_bot_thread(next, window, cx);
                                 } else {
@@ -921,7 +886,7 @@ fn bot_dialog(dialog: Dialog, title: &'static str, window: &Window, p: Palette) 
 
 fn bot_dialog_with_close(
     dialog: Dialog,
-    title: &'static str,
+    title: impl IntoElement,
     window: &Window,
     p: Palette,
     close: impl Fn(&mut Window, &mut App) + 'static,

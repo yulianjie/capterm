@@ -1,5 +1,6 @@
 use crate::bot::{
     BotProject, LOCAL_PROFILE,
+    conversation::ModelRecipient,
     workspace::{self, WorkspaceMode},
 };
 
@@ -153,11 +154,64 @@ struct ModelTarget {
 }
 
 struct ModelPicker {
-    target: ModelTarget,
+    target: Option<ModelTarget>,
+    destination: ModelDestination,
     search: Entity<InputState>,
     catalog: Lookup<Catalog>,
     page: Rc<Cell<usize>>,
+    manual: Option<Entity<InputState>>,
+    manual_open: Cell<bool>,
+    selection_error: RefCell<Option<String>>,
     _search_change: Subscription,
+}
+
+enum ModelDestination {
+    AssistantForm(Entity<InputState>),
+    Conversation {
+        project: String,
+        room: Option<String>,
+        recipient: ModelRecipient,
+        label: String,
+        current: Option<String>,
+    },
+}
+
+impl ModelPicker {
+    fn select(
+        &self,
+        model: Option<String>,
+        owner: &WeakEntity<Workbench>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match &self.destination {
+            ModelDestination::AssistantForm(field) => {
+                field.update(cx, |input, cx| {
+                    input.set_value(model.unwrap_or_default(), window, cx)
+                });
+                self.catalog.close(window, cx);
+            }
+            ModelDestination::Conversation {
+                project,
+                room,
+                recipient,
+                ..
+            } => {
+                let _ = owner.update(cx, |view, cx| {
+                    match view.save_composer_model(project, room.as_deref(), recipient, model, cx) {
+                        Ok(()) => {
+                            self.catalog.close(window, cx);
+                            view.focus_bot_composer(window, cx);
+                        }
+                        Err(error) => {
+                            self.selection_error.replace(Some(format!("{error:#}")));
+                            window.refresh();
+                        }
+                    }
+                });
+            }
+        }
+    }
 }
 
 impl Workbench {
@@ -655,63 +709,143 @@ impl Workbench {
 
     pub(super) fn open_composer_model_picker(
         &mut self,
-        bot: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = if let Some(id) = bot {
-            let Some(bot) = self
-                .bot_store
-                .bots_in_project(&self.bot_store.active_project_id)
-                .find(|item| item.id == id)
-            else {
-                return;
-            };
-            let cwd = bot.working_dir.clone();
-            ModelTarget {
-                profile: bot.profile_id.clone(),
-                cli: Some(bot.cli),
-                executable: bot.executable.clone(),
-                cwd,
+        let room = self.active_bot_conversation();
+        let project_id = self.bot_store.active_project_id.clone();
+        let text = self.bot_ui.composer.read(cx).value();
+        let message = self.bot_store.project_message(room, &text, None).ok();
+        let recipient = ModelRecipient::for_message(room, message.as_ref());
+        let (target, label) = match &recipient {
+            ModelRecipient::Assistant(id) => {
+                let Some(bot) = self
+                    .bot_store
+                    .bots_in_project(&project_id)
+                    .find(|bot| &bot.id == id)
+                else {
+                    return;
+                };
+                (
+                    Some(ModelTarget {
+                        profile: bot.profile_id.clone(),
+                        cli: Some(bot.cli),
+                        executable: bot.executable.clone(),
+                        cwd: bot.working_dir.clone(),
+                    }),
+                    bot.name.clone(),
+                )
             }
-        } else {
-            let choice = self.selected_coordinator();
-            let project = self.active_bot_project();
-            ModelTarget {
-                profile: project.map_or_else(|| choice.profile_id(), |p| p.profile_id.clone()),
-                cli: choice.cli,
-                executable: choice.executable.clone(),
-                cwd: project.map_or_else(
-                    || {
-                        self.active_bot_conversation()
-                            .map(|room| room.working_dir.as_str())
-                            .filter(|cwd| !cwd.is_empty())
-                            .unwrap_or("~")
-                            .to_owned()
-                    },
-                    |p| p.working_dir.clone(),
-                ),
+            ModelRecipient::Coordinator => {
+                let choice = self.selected_coordinator();
+                let project = self.active_bot_project();
+                (
+                    Some(ModelTarget {
+                        profile: project
+                            .map_or_else(|| choice.profile_id(), |p| p.profile_id.clone()),
+                        cli: choice.cli,
+                        executable: choice.executable.clone(),
+                        cwd: project.map_or_else(
+                            || {
+                                room.map(|room| room.working_dir.as_str())
+                                    .filter(|cwd| !cwd.is_empty())
+                                    .unwrap_or("~")
+                                    .to_owned()
+                            },
+                            |p| p.working_dir.clone(),
+                        ),
+                    }),
+                    "主助手".into(),
+                )
             }
+            ModelRecipient::MultipleAssistants => (None, "多位助手".into()),
         };
-        let field = self.bot_ui.model.clone();
-        self.open_bot_model_picker(target, field, window, cx);
+        let current = room
+            .and_then(|room| room.selected_model(&recipient))
+            .map(str::to_owned);
+        self.open_bot_model_picker(
+            target,
+            ModelDestination::Conversation {
+                project: project_id,
+                room: room.map(|room| room.id.clone()),
+                recipient,
+                label: format!("{label} · 当前会话"),
+                current,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn save_composer_model(
+        &mut self,
+        project: &str,
+        room: Option<&str>,
+        recipient: &ModelRecipient,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.bot_store.active_project_id == project
+                && self.active_bot_conversation().map(|room| room.id.as_str()) == room,
+            "当前会话已切换，请重新选择模型。"
+        );
+        if room.is_none() && model.is_none() {
+            return Ok(());
+        }
+        let id = self.change_bot_store(
+            |store| {
+                if let ModelRecipient::Assistant(id) = recipient {
+                    anyhow::ensure!(
+                        store.bots_in_project(project).any(|bot| &bot.id == id),
+                        "此助手在当前项目中不可用。"
+                    );
+                }
+                let id = match room {
+                    Some(id) => id.to_owned(),
+                    None => store.create_conversation_in_project(project, "新会话")?,
+                };
+                let conversation = store
+                    .conversations
+                    .iter_mut()
+                    .find(|room| room.id == id && room.project_id == project)
+                    .context("该会话已不存在。")?;
+                conversation.set_selected_model(recipient, model)?;
+                Ok(id)
+            },
+            cx,
+        )?;
+        // A model can be chosen before the first message. Keep that message's draft in place.
+        if room.is_none() {
+            self.bot_ui.active = Some(id);
+            self.show_bot_project_archives(project, false, cx);
+        }
+        self.bot_ui.error = None;
+        Ok(())
     }
 
     fn open_bot_model_picker(
         &mut self,
-        target: ModelTarget,
-        field: Entity<InputState>,
+        target: Option<ModelTarget>,
+        destination: ModelDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模型名称"));
+        let manual = matches!(destination, ModelDestination::Conversation { .. }).then(|| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 CLI 接受的模型标识"))
+        });
         let page = Rc::new(Cell::new(0));
         let reset_page = page.clone();
         let picker = Rc::new(ModelPicker {
             target,
+            destination,
             search: search.clone(),
             catalog: Lookup::default(),
             page,
+            manual,
+            manual_open: Cell::new(false),
+            selection_error: RefCell::new(None),
             _search_change: window.subscribe(
                 &search,
                 cx,
@@ -732,22 +866,47 @@ impl Workbench {
             let header = picker.clone();
             let cancel = picker.clone();
             let manual = picker.clone();
-            let inherit = picker.clone();
-            let manual_field = field.clone();
-            let inherit_field = field.clone();
             let refresh = picker.clone();
             let refresh_view = weak.clone();
+            let inherit = picker.clone();
+            let inherit_view = weak.clone();
+            let (existing, scope) = match &picker.destination {
+                ModelDestination::AssistantForm(field) => (field.read(cx).value(), None),
+                ModelDestination::Conversation { current, label, .. } => (
+                    current.clone().unwrap_or_default().into(),
+                    Some(label.clone()),
+                ),
+            };
             let available = picker.catalog.value.borrow();
             let query = picker.search.read(cx).value().trim().to_lowercase();
-            let filtered = available
+            let current = scope
+                .is_some()
+                .then_some(existing.as_ref())
+                .filter(|model| !model.is_empty());
+            let catalog = available
                 .iter()
                 .flat_map(|catalog| catalog.models.iter())
+                .map(String::as_str);
+            let filtered = current
+                .into_iter()
+                .chain(catalog.filter(|model| Some(*model) != current))
                 .filter(|model| query.is_empty() || model.to_lowercase().contains(&query));
-            let pages = filtered.clone().count().div_ceil(15).max(1);
+            let matches = filtered.clone().count();
+            let pages = matches.div_ceil(15).max(1);
             let page = picker.page.get().min(pages - 1);
             let label = available.as_ref().map(|catalog| catalog.source.clone());
-            let existing = field.read(cx).value();
-            bot_dialog_with_close(dialog, "选择模型", window, p, move |window, cx| {
+            let composer = scope.is_some();
+            let default = model_option(
+                "bot-catalog-default",
+                "使用默认模型",
+                existing.is_empty(),
+                p,
+            )
+            .on_click(move |_, window, cx| inherit.select(None, &inherit_view, window, cx));
+            let title = col().gap(px(2.)).min_w_0().child("选择模型").children(
+                scope.map(|scope| muted(scope, p).font_weight(FontWeight::NORMAL).truncate()),
+            );
+            bot_dialog_with_close(dialog, title, window, p, move |window, cx| {
                 header.catalog.close(window, cx)
             })
             .w(px(530.).min(window.viewport_size().width - px(28.)))
@@ -756,22 +915,24 @@ impl Workbench {
                 col()
                     .gap(px(7.))
                     .p(px(12.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(input(&picker.search, "搜索模型", p).flex_1())
-                            .child(
-                                button("bot-model-catalog-refresh", "刷新", p)
-                                    .h(px(28.))
-                                    .disabled(picker.catalog.pending.get())
-                                    .on_click(move |_, window, cx| {
-                                        let picker = refresh.clone();
-                                        let _ = refresh_view.update(cx, |view, cx| {
-                                            view.load_bot_catalog(picker, true, window, cx)
-                                        });
-                                    }),
-                            ),
-                    )
+                    .when(picker.target.is_some(), |el| {
+                        el.child(
+                            row()
+                                .gap(px(6.))
+                                .child(input(&picker.search, "搜索模型", p).flex_1())
+                                .child(
+                                    button("bot-model-catalog-refresh", "刷新", p)
+                                        .h(px(28.))
+                                        .disabled(picker.catalog.pending.get())
+                                        .on_click(move |_, window, cx| {
+                                            let picker = refresh.clone();
+                                            let _ = refresh_view.update(cx, |view, cx| {
+                                                view.load_bot_catalog(picker, true, window, cx)
+                                            });
+                                        }),
+                                ),
+                        )
+                    })
                     .children(label.map(|label| muted(label, p).truncate()))
                     .when(picker.catalog.pending.get(), |el| {
                         el.child(muted("正在读取机器上的模型列表…", p))
@@ -790,6 +951,11 @@ impl Workbench {
                             .is_some_and(|catalog| catalog.models.is_empty()),
                         |el| el.child(muted("该 CLI 未返回可用模型。可以手动输入模型。", p)),
                     )
+                    .when(composer, |el| el.child(default))
+                    .when(
+                        matches == 0 && !query.is_empty() && !picker.catalog.pending.get(),
+                        |el| el.child(muted("没有匹配的模型", p)),
+                    )
                     .child(
                         col()
                             .min_h_0()
@@ -799,49 +965,95 @@ impl Workbench {
                             .id(("bot-model-catalog-list", page))
                             .children(filtered.skip(page * 15).take(15).enumerate().map(
                                 |(index, model)| {
-                                    let model = model.clone();
-                                    let field = field.clone();
+                                    let model = model.to_owned();
                                     let picker = picker.clone();
-                                    button(("bot-catalog-model", index), model.clone(), p)
-                                        .h(px(28.))
-                                        .w_full()
-                                        .justify_start()
-                                        .when(model.as_str() == existing.as_ref(), |el| {
-                                            el.bg(p.tint).text_color(p.accent)
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            field.update(cx, |input, cx| {
-                                                input.set_value(model.clone(), window, cx)
-                                            });
-                                            picker.catalog.close(window, cx);
-                                        })
+                                    let view = weak.clone();
+                                    model_option(
+                                        ("bot-catalog-model", index),
+                                        model.clone(),
+                                        model.as_str() == existing.as_ref(),
+                                        p,
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            picker.select(Some(model.clone()), &view, window, cx);
+                                        },
+                                    )
                                 },
                             )),
                     )
                     .when(pages > 1, |el| {
                         el.child(model_page_controls(&picker, page, pages, p))
-                    }),
+                    })
+                    .when(picker.manual_open.get(), |el| {
+                        let field = picker.manual.as_ref().expect("manual model field");
+                        let value = field.read(cx).value();
+                        let save = picker.clone();
+                        let owner = weak.clone();
+                        el.child(
+                            row()
+                                .gap(px(6.))
+                                .child(input(field, "模型标识", p).flex_1().min_w_0())
+                                .child(
+                                    primary("bot-apply-manual-model", "使用", p)
+                                        .disabled(value.trim().is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            let model = save
+                                                .manual
+                                                .as_ref()
+                                                .expect("manual model field")
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            save.select(Some(model), &owner, window, cx);
+                                        }),
+                                ),
+                        )
+                    })
+                    .children(
+                        picker
+                            .selection_error
+                            .borrow()
+                            .as_ref()
+                            .map(|error| muted(error.clone(), p).text_color(p.warn)),
+                    ),
             )
             .child(
                 dialog_buttons(p)
-                    .child(
-                        button("bot-catalog-cancel", "取消", p)
-                            .on_click(move |_, window, cx| cancel.catalog.close(window, cx)),
-                    )
-                    .child(button("bot-catalog-default", "使用默认", p).on_click(
-                        move |_, window, cx| {
-                            inherit_field.update(cx, |input, cx| input.clean(window, cx));
-                            inherit.catalog.close(window, cx);
-                        },
-                    ))
-                    .child(primary("bot-catalog-manual", "手动输入", p).on_click(
-                        move |_, window, cx| {
-                            manual.catalog.close(window, cx);
-                            manual_field.focus_handle(cx).focus(window, cx);
-                        },
-                    )),
+                    .when(!composer, |el| {
+                        let inherit = picker.clone();
+                        let view = weak.clone();
+                        el.child(
+                            button("bot-catalog-cancel", "取消", p)
+                                .on_click(move |_, window, cx| cancel.catalog.close(window, cx)),
+                        )
+                        .child(
+                            button("bot-catalog-default", "使用默认", p).on_click(
+                                move |_, window, cx| inherit.select(None, &view, window, cx),
+                            ),
+                        )
+                    })
+                    .when(!picker.manual_open.get(), |el| {
+                        el.child(button("bot-catalog-manual", "手动输入…", p).on_click(
+                            move |_, window, cx| {
+                                if let ModelDestination::AssistantForm(field) = &manual.destination
+                                {
+                                    manual.catalog.close(window, cx);
+                                    field.focus_handle(cx).focus(window, cx);
+                                } else if let Some(field) = &manual.manual {
+                                    manual.manual_open.set(true);
+                                    field.focus_handle(cx).focus(window, cx);
+                                    window.refresh();
+                                }
+                            },
+                        ))
+                    }),
             )
         });
+        if picker.target.is_some() {
+            search.focus_handle(cx).focus(window, cx);
+        }
         self.load_bot_catalog(picker, false, window, cx);
     }
 
@@ -852,8 +1064,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(target) = picker.target.clone() else {
+            return;
+        };
         let ticket = picker.catalog.start();
-        let target = picker.target.clone();
         self.discover_bot_models(
             &target.profile,
             target.cli,
@@ -870,6 +1084,32 @@ impl Workbench {
             },
         );
     }
+}
+
+fn model_option(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: Palette,
+) -> Button {
+    let label = label.into();
+    button(id, label.clone(), p)
+        .border_0()
+        .h(px(28.))
+        .w_full()
+        .justify_start()
+        .tooltip(label)
+        .toggled(selected)
+        .icon(icon(
+            IconName::Check,
+            14.,
+            if selected {
+                p.accent
+            } else {
+                transparent_black()
+            },
+        ))
+        .when(selected, |el| el.bg(p.tint).text_color(p.accent))
 }
 
 fn folder_navigation(
@@ -1287,7 +1527,7 @@ fn assistant_runtime(
                             let field = model_form.default_model.clone();
                             let _ = model_view.update(cx, |view, cx| {
                                 view.open_bot_model_picker(
-                                    target, field, window, cx,
+                                    Some(target), ModelDestination::AssistantForm(field), window, cx,
                                 )
                             });
                         }),

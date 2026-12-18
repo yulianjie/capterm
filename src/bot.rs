@@ -565,6 +565,8 @@ pub(crate) struct BotConversation {
     pub(crate) read_grants: Vec<shared_files::Grant>,
     #[serde(default)]
     pub(crate) direct_bot_id: Option<String>,
+    #[serde(skip_serializing_if = "conversation::ConversationModels::is_empty")]
+    models: conversation::ConversationModels,
     #[serde(default)]
     pub(crate) pinned: bool,
     #[serde(default)]
@@ -610,6 +612,8 @@ struct StoredBotConversation {
     #[serde(default)]
     direct_bot_id: Option<String>,
     #[serde(default)]
+    models: conversation::ConversationModels,
+    #[serde(default)]
     pinned: bool,
     #[serde(default)]
     archived: bool,
@@ -643,6 +647,7 @@ impl From<StoredBotConversation> for BotConversation {
             members: stored.members.unwrap_or_default(),
             read_grants: stored.read_grants,
             direct_bot_id: stored.direct_bot_id,
+            models: stored.models,
             pinned: stored.pinned,
             archived: stored.archived,
             next_task_seq: stored.next_task_seq,
@@ -1960,6 +1965,7 @@ impl BotStore {
             members: self.new_conversation_members(project_id, selected),
             read_grants: Vec::new(),
             direct_bot_id: None,
+            models: Default::default(),
             pinned: false,
             archived: false,
             next_task_seq: 1,

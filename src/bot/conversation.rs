@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +170,84 @@ pub(crate) struct AddressedMessage {
     pub everyone: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelRecipient {
+    Coordinator,
+    Assistant(String),
+    MultipleAssistants,
+}
+
+impl ModelRecipient {
+    pub(crate) fn for_message(
+        room: Option<&BotConversation>,
+        message: Option<&AddressedMessage>,
+    ) -> Self {
+        if let Some(id) = room.and_then(|room| room.direct_bot_id.as_ref()) {
+            return Self::Assistant(id.clone());
+        }
+        match message {
+            Some(message) if message.everyone => Self::MultipleAssistants,
+            Some(message) => match message.assistants.as_slice() {
+                [] => Self::Coordinator,
+                [id] => Self::Assistant(id.clone()),
+                _ => Self::MultipleAssistants,
+            },
+            None => Self::Coordinator,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct ConversationModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinator: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assistants: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    multiple_assistants: Option<String>,
+}
+
+impl ConversationModels {
+    pub(super) fn is_empty(&self) -> bool {
+        self.coordinator.is_none()
+            && self.assistants.is_empty()
+            && self.multiple_assistants.is_none()
+    }
+}
+
+impl BotConversation {
+    pub(crate) fn selected_model(&self, recipient: &ModelRecipient) -> Option<&str> {
+        match recipient {
+            ModelRecipient::Coordinator => self.models.coordinator.as_deref(),
+            ModelRecipient::Assistant(id) => self.models.assistants.get(id).map(String::as_str),
+            ModelRecipient::MultipleAssistants => self.models.multiple_assistants.as_deref(),
+        }
+    }
+
+    pub(crate) fn set_selected_model(
+        &mut self,
+        recipient: &ModelRecipient,
+        model: Option<String>,
+    ) -> Result<()> {
+        ensure!(!self.archived, "请先恢复已归档的会话。");
+        if let Some(model) = &model {
+            validate_model(model)?;
+        }
+        match recipient {
+            ModelRecipient::Coordinator => self.models.coordinator = model,
+            ModelRecipient::Assistant(id) => {
+                if let Some(model) = model {
+                    self.models.assistants.insert(id.clone(), model);
+                } else {
+                    self.models.assistants.remove(id);
+                }
+            }
+            ModelRecipient::MultipleAssistants => self.models.multiple_assistants = model,
+        }
+        Ok(())
+    }
+}
+
 impl super::BotStore {
     pub(crate) fn project_message(
         &self,
@@ -195,6 +275,10 @@ impl super::BotStore {
         model: Option<&str>,
     ) -> Result<AddressedMessage> {
         let mut message = self.project_message(Some(room), prompt, model)?;
+        if message.model.is_none() {
+            let recipient = ModelRecipient::for_message(Some(room), Some(&message));
+            message.model = room.selected_model(&recipient).map(str::to_owned);
+        }
         if room.direct_bot_id.is_some() {
             let bot = self
                 .direct_bot(room)
