@@ -279,6 +279,7 @@ impl Workbench {
         &self,
         left_hidden: bool,
         right_docked: bool,
+        flow_width: Pixels,
         p: Palette,
         window: &Window,
         cx: &Context<Self>,
@@ -339,7 +340,7 @@ impl Workbench {
                 )
             })
             .child(self.bot_transcript(thread, width, p, cx))
-            .child(self.bot_composer(thread, width < 640., height, p, window, cx))
+            .child(self.bot_composer(thread, flow_width, height, p, window, cx))
     }
 
     fn bot_thread_header(

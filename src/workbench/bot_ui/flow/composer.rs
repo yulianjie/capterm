@@ -44,7 +44,7 @@ impl Workbench {
     pub(super) fn bot_composer(
         &self,
         thread: Option<&BotConversation>,
-        minimal: bool,
+        flow_width: Pixels,
         height: f32,
         p: Palette,
         window: &Window,
@@ -80,33 +80,21 @@ impl Workbench {
         let value = input.value();
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
         let replying = self.bot_ui.flow.reply.as_ref();
-        let steerable = thread
+        let minimal = window.viewport_size().width < px(640.);
+        // Reserve room for the tools and a readable model name between the side panels.
+        let narrow = flow_width < px(300.) + window.rem_size() * 22.;
+        let steer = thread
             .filter(|_| direct.is_none() && replying.is_none())
-            .map(|room| {
-                room.turns
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, turn)| turn.status.is_running())
-                    .filter_map(|(i, turn)| {
-                        let key = TurnKey::new(&room.id, &turn.id);
-                        self.can_stop_bot_round(&key).then(|| {
-                            (
-                                key,
-                                format!(
-                                    "插入第 {} 轮 · {}",
-                                    i + 1,
-                                    preview(
-                                        &crate::bot::attachments::message_label(&turn.prompt),
-                                        32
-                                    )
-                                ),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            .and_then(|room| self.bot_steer_button(room, minimal || narrow, p, cx));
+        let can_steer = steer.is_some();
+        let compact_actions = minimal || (can_steer && narrow);
+        let tool = |id, glyph, label| {
+            if compact_actions {
+                icon_tool(id, glyph, label, p)
+            } else {
+                composer_tool(id, glyph, label, p)
+            }
+        };
         let running_rounds = thread.map_or(0, |room| {
             room.turns
                 .iter()
@@ -235,7 +223,7 @@ impl Workbench {
         };
         let mention_open = !suggestions.is_empty();
         let expanded = self.bot_ui.flow.expanded_editor;
-        let compact_images = minimal || height < 600. || window.viewport_size().width < px(640.);
+        let compact_images = minimal || height < 600.;
         let images = &self.bot_ui.images;
         let image_band = if images.is_empty() {
             0.
@@ -328,31 +316,6 @@ impl Workbench {
                                 )
                             })
                             .child(div().flex_1())
-                            .when(!steerable.is_empty(), |row| {
-                                let weak = cx.weak_entity();
-                                row.child(
-                                    button("bot-steer", "插话", p)
-                                        .h(px(22.))
-                                        .px(px(6.))
-                                        .flex_shrink_0()
-                                        .tooltip(
-                                            "选择轮次，发送草稿给该轮主助手调整计划，沿用原模型",
-                                        )
-                                        .dropdown_menu(move |mut menu, _, _| {
-                                            for (key, label) in &steerable {
-                                                let key = key.clone();
-                                                menu = menu.item(menu_action(
-                                                    label.clone(),
-                                                    &weak,
-                                                    move |view, window, cx| {
-                                                        view.send_bot_update(&key, window, cx);
-                                                    },
-                                                ));
-                                            }
-                                            menu
-                                        }),
-                                )
-                            })
                             .when(!minimal && height >= 600., |row| {
                                 row.child(
                                     muted("Enter 发送 · Shift+Enter 换行", p)
@@ -471,7 +434,7 @@ impl Workbench {
                                 row()
                                     .gap(px(4.))
                                     .min_w_0()
-                                    .flex_wrap()
+                                    .when(!can_steer, |tools| tools.flex_wrap())
                                     .px(px(6.))
                                     .pt(px(3.))
                                     .pb(px(6.))
@@ -485,15 +448,12 @@ impl Workbench {
                                     .when(!minimal, |tools| {
                                         tools
                                             .child(
-                                                composer_tool(
-                                                    "bot-mention",
-                                                    IconName::AtSign,
-                                                    "成员",
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.open_composer_mentions(window, cx)
-                                                })),
+                                                tool("bot-mention", IconName::AtSign, "成员")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.open_composer_mentions(window, cx)
+                                                        },
+                                                    )),
                                             )
                                             .when(replying.is_none(), |tools| {
                                                 tools.child(
@@ -505,6 +465,7 @@ impl Workbench {
                                                     )
                                                     .dropdown_caret(true)
                                                     .max_w(px(190.))
+                                                    .flex_shrink_1()
                                                     .min_w_0()
                                                     .tooltip(model_label.clone())
                                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -513,20 +474,17 @@ impl Workbench {
                                                 )
                                             })
                                             .child(
-                                                composer_tool(
-                                                    "bot-attachment",
-                                                    IconName::Paperclip,
-                                                    "附件",
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.pick_bot_attachment(window, cx)
-                                                })),
+                                                tool("bot-attachment", IconName::Paperclip, "附件")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.pick_bot_attachment(window, cx)
+                                                        },
+                                                    )),
                                             )
                                     })
                                     .child(
                                         row()
-                                            .gap(px(4.))
+                                            .gap(px(6.))
                                             .ml_auto()
                                             .flex_shrink_0()
                                             .when_some(context, |row, context| {
@@ -536,7 +494,7 @@ impl Workbench {
                                                 let room = thread
                                                     .map(|room| room.id.clone())
                                                     .unwrap_or_default();
-                                                let stop = if minimal {
+                                                let stop = if compact_actions {
                                                     Button::new("bot-stop-round")
                                                         .ghost()
                                                         .w(px(28.))
@@ -558,26 +516,34 @@ impl Workbench {
                                                         .text_color(p.danger)
                                                         .border_color(p.danger.opacity(0.45))
                                                 };
-                                                row.child(stop.h(px(28.)).on_click(cx.listener(
-                                                    move |view, _, _, cx| {
-                                                        view.stop_bot_rounds(&room, cx)
-                                                    },
-                                                )))
+                                                row.child(
+                                                    stop.h(px(28.))
+                                                        .when(can_steer, |b| b.mr(px(6.)))
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.stop_bot_rounds(&room, cx)
+                                                            },
+                                                        )),
+                                                )
                                             })
+                                            .children(steer)
                                             .child(
                                                 primary(
                                                     "send-bot-task",
-                                                    if minimal { "" } else { "发送" },
+                                                    if compact_actions { "" } else { "发送" },
                                                     p,
                                                 )
                                                 .icon(icon(
                                                     IconName::Send,
-                                                    if minimal { 15. } else { 13. },
+                                                    if compact_actions { 15. } else { 13. },
                                                     p.primary_text,
                                                 ))
                                                 .h(px(28.))
-                                                .when(minimal, |button| button.w(px(40.)))
+                                                .when(compact_actions, |button| button.w(px(40.)))
                                                 .accessibility_label("发送")
+                                                .when(can_steer, |b| {
+                                                    b.tooltip("发送并开启新一轮 (Enter)")
+                                                })
                                                 .flex_shrink_0()
                                                 .on_click(cx.listener(|view, _, window, cx| {
                                                     view.send_bot_composer(window, cx)
@@ -587,6 +553,106 @@ impl Workbench {
                             ),
                     ),
             )
+    }
+
+    fn bot_steer_button(
+        &self,
+        room: &BotConversation,
+        compact: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let rounds = room
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, turn)| turn.status.is_running())
+            .filter_map(|(i, turn)| {
+                let key = TurnKey::new(&room.id, &turn.id);
+                self.can_stop_bot_round(&key)
+                    .then(|| (key, i + 1, turn.clone()))
+            })
+            .collect::<Vec<_>>();
+        if rounds.is_empty() {
+            return None;
+        }
+        let weak = cx.weak_entity();
+        Some(
+            Button::new("bot-steer")
+                .ghost()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.accent.opacity(0.45))
+                .text_color(p.accent)
+                .flex_shrink_0()
+                .accessibility_label("插话，选择轮次")
+                .tooltip("将草稿发给选中轮次的主助手，沿用该轮模型")
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .text_size(ui_text(12.))
+                        .when(!compact, |r| {
+                            r.child(icon(IconName::MessageCirclePlus, 14., p.accent))
+                        })
+                        .child("插话")
+                        .child(icon(IconName::ChevronUp, 12., p.accent)),
+                )
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    let mut menu = menu
+                        .min_w(px(320.))
+                        .max_w(px(320.))
+                        .scrollable(true)
+                        .label("选择轮次后立即发送");
+                    for (key, index, turn) in &rounds {
+                        let key = key.clone();
+                        let weak = weak.clone();
+                        let number = SharedString::from(format!("第 {index} 轮"));
+                        let prompt = crate::bot::attachments::message_label(&turn.prompt);
+                        let summary = SharedString::from(
+                            excerpt(prompt.trim(), 80)
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                        let label = format!("{number} · {summary}");
+                        let index = *index;
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                row()
+                                    .id(("bot-steer-turn", index))
+                                    .aria_label(label.clone())
+                                    .tooltip(bot_text_tooltip(summary.clone()))
+                                    .flex_1()
+                                    .gap(px(8.))
+                                    .h(px(30.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(p.accent)
+                                            .child(number.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .max_w(px(222.))
+                                            .truncate()
+                                            .child(summary.clone()),
+                                    )
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak
+                                    .update(cx, |view, cx| view.send_bot_update(&key, window, cx));
+                            }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 
     pub(in crate::workbench) fn refresh_bot_reply_context(&mut self, cx: &mut Context<Self>) {
