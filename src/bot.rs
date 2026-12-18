@@ -41,6 +41,7 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_DIAGNOSTICS_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_BYTES: usize = 24 * 1024;
 const MAX_LOCAL_CONTEXT_BYTES: usize = 8 * 1024;
+const SSH_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 pub(crate) const LOCAL_PROFILE: &str = "local:";
 pub(crate) const DEFAULT_PROJECT_ID: &str = "default";
 
@@ -387,7 +388,15 @@ pub(crate) struct CoordinatorUsage {
     pub(crate) cli: BotCli,
     pub(crate) usage: Option<ModelContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage_error: Option<context_usage::ContextReadError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) requested_model: Option<String>,
+}
+
+impl CoordinatorUsage {
+    pub(crate) fn context_read(&self) -> context_usage::ContextRead {
+        self.usage_error.map_or(Ok(self.usage), Err)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

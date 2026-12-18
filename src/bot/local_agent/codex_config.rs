@@ -13,6 +13,7 @@ use super::{ConfigEnvironment, environment::ConfigPath};
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 pub(super) struct Settings {
+    pub(super) ssh_home: Option<String>,
     config: Table,
     profile: Option<Table>,
     guest_variables: Option<HashSet<String>>,
@@ -194,6 +195,10 @@ pub(super) async fn load(environment: &ConfigEnvironment<'_>) -> Result<Settings
         None
     };
     Ok(Settings {
+        ssh_home: match home {
+            ConfigPath::Remote(path) => Some(path),
+            ConfigPath::Native(_) => None,
+        },
         config,
         profile,
         guest_variables,
@@ -464,6 +469,7 @@ mod tests {
             workspace: workspace.path(),
         };
         let settings = Settings {
+            ssh_home: None,
             config: Table::new(),
             profile: None,
             guest_variables: Some(HashSet::new()),

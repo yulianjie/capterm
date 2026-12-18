@@ -1,5 +1,9 @@
 use super::*;
-use crate::bot::{HistoryUsage, ModelContextUsage, conversation::ModelRecipient};
+use crate::bot::{
+    HistoryUsage,
+    context_usage::{ContextRead, ContextReadError},
+    conversation::ModelRecipient,
+};
 use crate::workbench::bot_chat::TurnKey;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
@@ -169,22 +173,16 @@ impl Workbench {
                 let run = selected_task
                     .and_then(|task| task.run_id.as_deref())
                     .and_then(|id| thread.runs.iter().find(|run| run.id == id));
-                run.map_or(ContextIndicator::Model(None, None), |run| {
+                run.map_or(ContextIndicator::Model(Ok(None), None), |run| {
                     if let Some(usage) = run.context_usage {
-                        ContextIndicator::Model(Some(usage), None)
+                        ContextIndicator::Model(Ok(Some(usage)), None)
                     } else {
                         self.bot_ui
                             .flow
                             .reply_context
                             .as_ref()
                             .filter(|(id, _)| id == &run.id)
-                            .map_or(
-                                ContextIndicator::Model(None, None),
-                                |(_, usage)| match usage {
-                                    Some(usage) => ContextIndicator::Model(Some(*usage), None),
-                                    None => ContextIndicator::Loading,
-                                },
-                            )
+                            .map_or(ContextIndicator::Model(Ok(None), None), |(_, state)| *state)
                     }
                 })
             } else if direct.is_none()
@@ -208,7 +206,7 @@ impl Workbench {
                                     .find(|turn| turn.status.is_running())
                                     .is_none_or(|turn| turn.model == s.requested_model)
                     })
-                    .and_then(|s| s.usage);
+                    .map_or(Ok(None), |s| s.context_read());
                 ContextIndicator::Model(usage, snapshot.map(|s| s.cli))
             } else {
                 ContextIndicator::History(thread.worker_history_usage())
@@ -708,17 +706,18 @@ impl Workbench {
         let reply = self.bot_ui.flow.reply.clone();
         let id = run.id.clone();
         let session = session.to_owned();
-        self.bot_ui.flow.reply_context = Some((id.clone(), None));
+        self.bot_ui.flow.reply_context = Some((id.clone(), ContextIndicator::Loading));
         let usage = self.runtime.spawn(async move {
             crate::bot::context_usage::codex_usage(
                 &session,
                 distribution.as_deref(),
                 connection.as_deref(),
+                None,
             )
             .await
         });
         cx.spawn(async move |view, cx| {
-            let usage = usage.await.ok().flatten();
+            let usage = usage.await.unwrap_or(Err(ContextReadError::Failed));
             let _ = view.update(cx, |view, cx| {
                 let flow = &mut view.bot_ui.flow;
                 if flow.reply == reply
@@ -727,7 +726,7 @@ impl Workbench {
                         .as_ref()
                         .is_some_and(|(run, _)| run == &id)
                 {
-                    flow.reply_context = usage.map(|usage| (id, Some(usage)));
+                    flow.reply_context = Some((id, ContextIndicator::Model(usage, None)));
                     cx.notify();
                 }
             });
@@ -1029,9 +1028,10 @@ impl Workbench {
     }
 }
 
-enum ContextIndicator {
+#[derive(Clone, Copy)]
+pub(super) enum ContextIndicator {
     History(HistoryUsage),
-    Model(Option<ModelContextUsage>, Option<BotCli>),
+    Model(ContextRead, Option<BotCli>),
     Loading,
 }
 
@@ -1053,7 +1053,7 @@ impl ContextIndicator {
                 )),
                 false,
             ),
-            Self::Model(Some(sample), cli) => {
+            Self::Model(Ok(Some(sample)), cli) => {
                 let used = sample.used;
                 let window = sample.window.filter(|&window| window > 0);
                 let remaining = sample.remaining.or_else(|| {
@@ -1108,7 +1108,21 @@ impl ContextIndicator {
                     false,
                 )
             }
-            Self::Model(None, _) => (
+            Self::Model(Err(ContextReadError::Timeout), _) => (
+                "上下文读取超时",
+                "未能在时限内读取 Codex 会话用量".to_owned(),
+                None,
+                None,
+                false,
+            ),
+            Self::Model(Err(ContextReadError::Failed), _) => (
+                "上下文读取失败",
+                "无法读取 Codex 会话记录".to_owned(),
+                None,
+                None,
+                false,
+            ),
+            Self::Model(Ok(None), _) => (
                 "上下文未知",
                 "CLI 尚未提供完整的用量和窗口大小".to_owned(),
                 None,

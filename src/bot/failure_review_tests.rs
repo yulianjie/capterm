@@ -494,7 +494,10 @@ async fn claude_returns_the_completed_reply_when_context_control_is_unavailable(
         .await?;
         assert!(matches!(decision, CoordinatorDecision::Reply { text } if text == "fixture reply"));
         assert_eq!(
-            engine.context_usage.and_then(|sample| sample.remaining),
+            engine
+                .context_usage
+                .unwrap()
+                .and_then(|sample| sample.remaining),
             expected
         );
     }
@@ -563,7 +566,10 @@ async fn pi_passes_the_confirmed_native_session_file_after_reopening_the_store()
     )
     .await?;
     assert_eq!(
-        engine.context_usage.and_then(|sample| sample.remaining),
+        engine
+            .context_usage
+            .unwrap()
+            .and_then(|sample| sample.remaining),
         Some(127000)
     );
     let CoordinatorDecision::Reply { text } = decision else {
@@ -654,6 +660,7 @@ fn sequential_native_binding_persists_for_wsl_and_ssh_projects() -> Result<()> {
                     binding: "usage".into(),
                     cli,
                     usage: None,
+                    usage_error: None,
                     requested_model: None,
                 },
                 Some(native_coordinator::NativeCoordinatorThread {
@@ -876,6 +883,7 @@ fn codex_native_thread_is_not_promoted_by_a_late_reply_after_invalidation() -> R
                     binding: String::new(),
                     cli: BotCli::Codex,
                     usage: None,
+                    usage_error: None,
                     requested_model: None,
                 },
                 Some(native_coordinator::NativeCoordinatorThread {

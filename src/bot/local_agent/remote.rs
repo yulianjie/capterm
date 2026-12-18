@@ -1,7 +1,6 @@
 use super::{environment::guest_bin_path, *};
+use crate::bot::SSH_QUERY_TIMEOUT as QUERY_TIMEOUT;
 use crate::ssh::{TaskExit, TaskInput, TaskOutput};
-
-const QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) async fn query(connection: &Connection, script: &str, limit: usize) -> Result<Vec<u8>> {
     let (_keep, mut cancel) = oneshot::channel();

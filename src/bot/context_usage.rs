@@ -2,33 +2,52 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::ssh::{Connection, TaskExit, TaskOutput};
 
-use super::{BotCli, ModelContextUsage, shell_quote, wsl};
+use super::{BotCli, ModelContextUsage, SSH_QUERY_TIMEOUT, shell_quote, wsl};
 
 // The latest usage is normally close to the end of the rollout. Bound the read
 // for sessions whose last tool result or assistant message is very large.
 const ROLLOUT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 const PROBE_OUTPUT_BYTES: usize = 16 * 1024;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContextReadError {
+    Timeout,
+    Failed,
+}
+
+pub(crate) type ContextRead = Result<Option<ModelContextUsage>, ContextReadError>;
 
 pub(crate) async fn codex_usage(
     session: &str,
     distribution: Option<&str>,
     connection: Option<&Connection>,
-) -> Option<ModelContextUsage> {
-    let session = BotCli::Codex.session_id(session)?;
+    ssh_home: Option<&str>,
+) -> ContextRead {
+    let session = BotCli::Codex
+        .session_id(session)
+        .ok_or(ContextReadError::Failed)?;
     if distribution.is_none() && connection.is_none() {
         return tokio::task::spawn_blocking(move || local_codex_usage(&session))
             .await
-            .ok()
-            .flatten();
+            .map_err(|_| ContextReadError::Failed);
     }
 
-    let script = rollout_probe(&session);
+    let timeout = if connection.is_some() {
+        SSH_QUERY_TIMEOUT
+    } else {
+        WSL_PROBE_TIMEOUT
+    };
+    let ssh_home = connection.and(ssh_home);
+    let script = rollout_probe(&session, ssh_home);
     let (cancel, cancelled) = oneshot::channel();
     let mut output = Vec::new();
     let exit = {
@@ -40,7 +59,15 @@ pub(crate) async fn codex_usage(
             std::future::ready(())
         };
         let probe = async {
-            if let Some(connection) = connection {
+            if let Some(connection) = connection
+                && ssh_home.is_some()
+            {
+                // The coordinator already resolved CODEX_HOME in its login environment.
+                // Only POSIX utilities are needed to read that exact rollout.
+                let command = format!("exec /bin/sh -c {}", shell_quote(&script));
+                connection.run_task(&command, &[], cancelled, collect).await
+            } else if let Some(connection) = connection {
+                // Standalone task replies may rely on a login-only CODEX_HOME.
                 connection
                     .run_agent_task(&script, &[], cancelled, collect)
                     .await
@@ -48,25 +75,38 @@ pub(crate) async fn codex_usage(
                 wsl::run(distribution.unwrap(), &script, &[], cancelled, collect).await
             }
         };
-        tokio::pin!(probe);
-        match tokio::time::timeout(PROBE_TIMEOUT, &mut probe).await {
-            Ok(result) => result.ok()?,
-            Err(_) => {
-                let _ = cancel.send(());
-                let _ = tokio::time::timeout(PROBE_TIMEOUT, &mut probe).await;
-                return None;
-            }
-        }
+        run_probe(probe, cancel, timeout).await?
     };
-    (exit == TaskExit::Exited(0) && output.len() < PROBE_OUTPUT_BYTES)
-        .then(|| rollout_usage(&output))
-        .flatten()
+    if exit != TaskExit::Exited(0) || output.len() >= PROBE_OUTPUT_BYTES {
+        return Err(ContextReadError::Failed);
+    }
+    Ok(rollout_usage(&output))
 }
 
-fn rollout_probe(session: &str) -> String {
+async fn run_probe(
+    probe: impl Future<Output = anyhow::Result<TaskExit>>,
+    cancel: oneshot::Sender<()>,
+    timeout: Duration,
+) -> Result<TaskExit, ContextReadError> {
+    tokio::pin!(probe);
+    match tokio::time::timeout(timeout, &mut probe).await {
+        Ok(result) => result.map_err(|_| ContextReadError::Failed),
+        Err(_) => {
+            let _ = cancel.send(());
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, &mut probe).await;
+            Err(ContextReadError::Timeout)
+        }
+    }
+}
+
+fn rollout_probe(session: &str, ssh_home: Option<&str>) -> String {
+    let root = ssh_home.map_or_else(
+        || r#"${CODEX_HOME:-"$HOME/.codex"}"#.to_owned(),
+        shell_quote,
+    );
     format!(
         r#"
-root=${{CODEX_HOME:-"$HOME/.codex"}}
+root={root}
 log=$(find "$root/sessions" "$root/archived_sessions" -maxdepth 4 -type f -name {pattern} -print 2>/dev/null | head -n 1)
 [ -n "$log" ] || exit 0
 tail -c {ROLLOUT_TAIL_BYTES} -- "$log" | awk '
@@ -150,6 +190,86 @@ fn rollout_usage(tail: &[u8]) -> Option<ModelContextUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timeout_cancels_the_probe_and_stays_distinct_from_missing_usage() {
+        let (cancel, cancelled) = oneshot::channel();
+        let mut stopped = false;
+        let probe = async {
+            cancelled.await.unwrap();
+            stopped = true;
+            Ok(TaskExit::Cancelled)
+        };
+        assert_eq!(
+            run_probe(probe, cancel, Duration::ZERO).await,
+            Err(ContextReadError::Timeout)
+        );
+        assert!(stopped);
+        let (cancel, _cancelled) = oneshot::channel();
+        assert_eq!(
+            run_probe(
+                async { anyhow::bail!("disconnected") },
+                cancel,
+                SSH_QUERY_TIMEOUT
+            )
+            .await,
+            Err(ContextReadError::Failed)
+        );
+    }
+
+    #[test]
+    fn coordinator_preserves_timeout_and_loads_legacy_snapshots() -> anyhow::Result<()> {
+        use crate::bot::CoordinatorUsage;
+
+        let mut snapshot: CoordinatorUsage =
+            serde_json::from_str(r#"{"cli":"codex","usage":null}"#)?;
+        assert_eq!(snapshot.context_read(), Ok(None));
+        assert!(
+            serde_json::to_value(&snapshot)?
+                .get("usage_error")
+                .is_none()
+        );
+        snapshot.usage_error = Some(ContextReadError::Timeout);
+        let saved = serde_json::to_string(&snapshot)?;
+        let restored: CoordinatorUsage = serde_json::from_str(&saved)?;
+        assert_eq!(restored.context_read(), Err(ContextReadError::Timeout));
+        assert!(restored.usage.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rollout_probe_uses_the_resolved_home_even_outside_the_login_shell() -> anyhow::Result<()> {
+        #[cfg(unix)]
+        let shell = PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let shell = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
+            .join("Git/bin/sh.exe");
+        if !shell.is_file() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let home = "user's $custom codex";
+        let path = root.path().join(home).join("sessions/2026/12/09");
+        std::fs::create_dir_all(&path)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            path.join(format!("rollout-test-{id}.jsonl")),
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":14000},"model_context_window":200000}}}"#,
+        )?;
+        for (resolved, login) in [(Some(home), "wrong"), (None, home)] {
+            let output = std::process::Command::new(&shell)
+                .current_dir(root.path())
+                .env("CODEX_HOME", login)
+                .args(["-c", &rollout_probe(&id, resolved)])
+                .output()?;
+            assert!(output.status.success());
+            assert_eq!(
+                rollout_usage(&output.stdout),
+                Some(ModelContextUsage::reported(14000, Some(200000)))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn codex_remaining_uses_latest_context_and_invalidates_it_after_compaction() {

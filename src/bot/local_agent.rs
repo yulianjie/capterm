@@ -20,8 +20,11 @@ use tokio::{
 use crate::ssh::{Connection, TaskExit, TaskInput};
 
 use super::{
-    AgentOutput, BotCli, BotOutputParser, CoordinatorChoice, excerpt_head, excerpt_tail,
-    native_coordinator::NativeCoordinatorThread, shell_quote, wsl,
+    AgentOutput, BotCli, BotOutputParser, CoordinatorChoice,
+    context_usage::{self, ContextRead},
+    excerpt_head, excerpt_tail,
+    native_coordinator::NativeCoordinatorThread,
+    shell_quote, wsl,
 };
 
 use super::worker::{Launch, candidate_dirs, resolve_launch};
@@ -213,7 +216,7 @@ pub(crate) struct CoordinatorBot {
 #[derive(Debug, Clone)]
 pub(crate) struct LocalEngine {
     pub(crate) cli: BotCli,
-    pub(crate) context_usage: Option<super::ModelContextUsage>,
+    pub(crate) context_usage: ContextRead,
     pub(crate) native_thread: Option<NativeCoordinatorThread>,
     pub(crate) project_rules_digest: Option<String>,
     context_binding: String,
@@ -241,7 +244,8 @@ impl LocalEngine {
         super::CoordinatorUsage {
             binding: self.context_binding.clone(),
             cli: self.cli,
-            usage: self.context_usage,
+            usage: self.context_usage.ok().flatten(),
+            usage_error: self.context_usage.err(),
             requested_model: self.requested_model.clone(),
         }
     }
@@ -1305,7 +1309,7 @@ async fn infer(
     let attachment_suffix = &prepared[required.len()..];
     let mut engine = LocalEngine {
         cli,
-        context_usage: None,
+        context_usage: Ok(None),
         native_thread: None,
         project_rules_digest: None,
         context_binding: String::new(),
@@ -1822,19 +1826,26 @@ async fn infer(
         }
         engine.context_usage = match (cli, session) {
             (BotCli::Codex, Some(id)) => {
-                super::context_usage::codex_usage(id, choice.distribution.as_deref(), connection)
-                    .await
+                context_usage::codex_usage(
+                    id,
+                    choice.distribution.as_deref(),
+                    connection,
+                    codex_settings
+                        .as_ref()
+                        .and_then(|settings| settings.ssh_home.as_deref()),
+                )
+                .await
             }
-            (BotCli::Dsh, Some(id)) => adapter_context_usage(&output.stderr, Some(id)),
-            (BotCli::Claude, _) if claude_control => session
+            (BotCli::Dsh, Some(id)) => Ok(adapter_context_usage(&output.stderr, Some(id))),
+            (BotCli::Claude, _) if claude_control => Ok(session
                 .and_then(|id| native_local::claude_usage(&output.stdout, id))
                 .or_else(|| {
                     parsed.context_usage.map(|mut sample| {
                         sample.estimated = true;
                         sample
                     })
-                }),
-            (BotCli::Pi, _) => pi_sample.as_ref().and_then(native_local::pi_usage),
+                })),
+            (BotCli::Pi, _) => Ok(pi_sample.as_ref().and_then(native_local::pi_usage)),
             (BotCli::OpenCode, Some(id)) => {
                 let observed_window = |event: &serde_json::Value| {
                     event["window"].as_u64().filter(|&window| window > 0)
@@ -1879,7 +1890,7 @@ async fn infer(
                 } else {
                     None
                 };
-                if let Some((used, route)) = request {
+                Ok(if let Some((used, route)) = request {
                     let window = route.and_then(|(provider, model)| {
                         opencode_window
                             .as_ref()
@@ -1943,9 +1954,9 @@ async fn infer(
                         .as_ref()
                         .and_then(observed_window)
                         .map(|window| super::ModelContextUsage::latest_request(None, Some(window)))
-                }
+                })
             }
-            _ => parsed.context_usage,
+            _ => Ok(parsed.context_usage),
         };
         parsed.text
     };
@@ -3321,9 +3332,9 @@ mod tests {
         assert_eq!(engine.distribution, distribution);
         eprintln!("{} context: {:?}", engine.label(), engine.context_usage);
         if env::var_os("CAPTERM_TEST_REQUIRE_CONTEXT").is_some() {
-            assert!(engine.context_usage.is_some_and(
-                |s| s.used.is_some_and(|used| used > 0) && s.window.is_some_and(|n| n > 0)
-            ));
+            assert!(engine.context_usage.unwrap().is_some_and(|s| {
+                s.used.is_some_and(|used| used > 0) && s.window.is_some_and(|n| n > 0)
+            }));
         }
         assert!(
             matches!(result, CoordinatorDecision::Reply { text } if text.contains("CAPTERM-PICK-452"))
@@ -3352,6 +3363,81 @@ mod tests {
         assert!(adapter_context_usage(&after_compaction, Some("target")).is_none());
     }
 
+    fn test_ssh_profile(name: String) -> Result<crate::config::ConnectionProfile> {
+        let settings = crate::config::Settings::load()?;
+        let mut profile = settings
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.protocol == crate::config::Protocol::Ssh
+                    && (profile.id == name || profile.name == name)
+            })
+            .context("找不到指定的 SSH 验收连接")?
+            .clone();
+        settings.resolve_jump_references(&mut profile);
+        settings.apply_ssh_defaults(&mut profile);
+        Ok(profile)
+    }
+
+    async fn test_ssh_connection(ssh: &crate::config::ConnectionProfile) -> Result<Connection> {
+        let (trust, _) = tokio::sync::mpsc::unbounded_channel();
+        Connection::connect_with_progress(
+            ssh,
+            if ssh.auth == crate::config::AuthMethod::Password {
+                crate::credentials::load(ssh)?
+            } else {
+                None
+            },
+            crate::ssh::HostKeySettings {
+                path: crate::config::known_hosts()?,
+                require_known: true,
+            },
+            trust,
+            true,
+            |_| {},
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "reads an existing Codex rollout over SSH without invoking a model"]
+    async fn ssh_codex_rollout_usage() -> Result<()> {
+        let profile = test_ssh_profile(env::var("CAPTERM_TEST_MAIN_SSH_PROFILE")?)?;
+        let session = env::var("CAPTERM_TEST_CODEX_SESSION")?;
+        let connection = test_ssh_connection(&profile).await?;
+        let workspace = tempfile::tempdir()?;
+        let environment = ConfigEnvironment {
+            guest: None,
+            remote: Some(&connection),
+            remote_workspace: None,
+            workspace: workspace.path(),
+        };
+        let settings = codex_config::load(&environment).await?;
+        let home = settings
+            .ssh_home
+            .as_deref()
+            .context("missing SSH Codex home")?;
+        let mut samples = Vec::new();
+        for root in [Some(home), None] {
+            let start = Instant::now();
+            let sample = context_usage::codex_usage(&session, None, Some(&connection), root).await;
+            eprintln!(
+                "resolved home: {}, elapsed: {:?}, sample: {sample:?}",
+                root.is_some(),
+                start.elapsed()
+            );
+            samples.push(sample);
+        }
+        connection.disconnect().await?;
+        assert!(
+            samples[0]
+                .unwrap()
+                .is_some_and(|sample| sample.used.is_some() && sample.window.is_some())
+        );
+        assert_eq!(samples[0], samples[1]);
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "runs two real coordinator requests on the selected CLI and target"]
     async fn real_codex_native_resume() -> Result<()> {
@@ -3378,21 +3464,7 @@ mod tests {
         };
         let ssh = env::var("CAPTERM_TEST_MAIN_SSH_PROFILE")
             .ok()
-            .map(|name| -> Result<_> {
-                let settings = crate::config::Settings::load()?;
-                let mut profile = settings
-                    .profiles
-                    .iter()
-                    .find(|profile| {
-                        profile.protocol == crate::config::Protocol::Ssh
-                            && (profile.id == name || profile.name == name)
-                    })
-                    .context("找不到指定的 SSH 验收连接")?
-                    .clone();
-                settings.resolve_jump_references(&mut profile);
-                settings.apply_ssh_defaults(&mut profile);
-                Ok(profile)
-            })
+            .map(test_ssh_profile)
             .transpose()?;
         ensure!(
             ssh.is_none() || choice.distribution.is_none(),
@@ -3453,26 +3525,8 @@ mod tests {
             );
             let workspace = store.native_coordinator_workspace(&room_id)?;
             let room = &store.conversations[0];
-            let (trust, _) = tokio::sync::mpsc::unbounded_channel();
             let connection = if let Some(ssh) = &ssh {
-                Some(
-                    Connection::connect_with_progress(
-                        ssh,
-                        if ssh.auth == crate::config::AuthMethod::Password {
-                            crate::credentials::load(ssh)?
-                        } else {
-                            None
-                        },
-                        crate::ssh::HostKeySettings {
-                            path: crate::config::known_hosts()?,
-                            require_known: true,
-                        },
-                        trust,
-                        true,
-                        |_| {},
-                    )
-                    .await?,
-                )
+                Some(test_ssh_connection(ssh).await?)
             } else {
                 None
             };
