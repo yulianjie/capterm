@@ -437,6 +437,7 @@ pub struct BotLayout {
     pub left_mode: [Option<u8>; 5],
     pub right_open: [Option<bool>; 5],
     pub collapsed_groups: BTreeMap<String, bool>,
+    pub project_order: Vec<String>,
     pub pinned_bots: Vec<String>,
 }
 

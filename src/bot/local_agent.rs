@@ -2726,7 +2726,6 @@ async fn configure_command(
                 .args(cli.invocation("", None, model, bypass, vec![])?.args)
                 .args([
                     "--no-tools",
-                    "--no-extensions",
                     "--no-skills",
                     "--no-prompt-templates",
                     "--no-context-files",
@@ -3368,7 +3367,7 @@ mod tests {
         };
         let secret = format!("CAPTERM-{}", uuid::Uuid::new_v4());
         let initial = format!(
-            "For this conversation, remember this verification code and reply with OK: {secret}"
+            "Remember this verification code for the next turn: {secret}. Reply with exactly OK."
         );
         let follow_up = "Reply with only the exact verification code from my previous request.";
         let choice = CoordinatorChoice {
@@ -3512,6 +3511,7 @@ mod tests {
             let usage = engine.usage_snapshot();
             let thread = engine
                 .native_thread
+                .clone()
                 .context("调用缺少已确认的原生会话 ID")?;
             if let Some(prior) = &first_id {
                 assert_eq!(&thread.id, prior);
@@ -3546,7 +3546,9 @@ mod tests {
                     text,
                     usage,
                     Some(thread),
-                )
+                )?;
+                engine.remember_history_location(&mut next.conversations[0], turn);
+                Ok(())
             })?;
         }
         Ok(())

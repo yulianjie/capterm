@@ -45,6 +45,8 @@ printf '%s\n' '{"type":"get_commands"}' | pi --offline --no-session --mode rpc
 
 ## OpenCode
 
+OpenCode 2.x 主助手选用 `cannbot-vk/<模型>` 时，可以加载执行账户安装在全局 `opencode/plugins/cannbot-vk.js` 的提供方插件。其他用户插件、工具、MCP、技能及网页搜索仍受主助手策略约束。[OpenCode 插件策略](https://opencode.ai/docs/policies/#mcp-servers-skills-and-plugins)
+
 **普通项目直接用 `opencode`。** 先用 `opencode --version` 确认版本，用 `opencode models` 检查目标模型。项目技能可以放在 `.opencode/skills/<名称>/SKILL.md` 或兼容的 `.agents/skills/<名称>/SKILL.md`，项目角色可放在 `.opencode/agents/`。按需通过项目配置加载额外说明。参见 [OpenCode 技能](https://opencode.ai/docs/skills/)、[助手](https://opencode.ai/docs/agents/)和[配置](https://opencode.ai/docs/config/)。
 
 **有专用启动脚本的项目先比较两套环境。** 例如，某验证项目用 `capterm-opencode-validation` 固定 OpenCode 1.18.27，加载 SDK 运行环境，单独设置数据、缓存和状态目录，并通过 `OPENCODE_CONFIG_CONTENT` 指定模型与工作流说明。同一台机器上直接运行 `opencode` 得到的是 2.2.7。清空路径会绕过这些设置，可能改变版本、登录状态、模型和工作流。
@@ -77,7 +79,7 @@ printf '%s\n' '{"type":"get_commands"}' | pi --offline --no-session --mode rpc
 
 | CLI | 成员选择 Bypass 时 | 主助手调度时 |
 | --- | --- | --- |
-| Pi | CapTerm 设置 `CAPTERM_BOT_BYPASS_PERMISSIONS=1`，由扩展或启动器决定是否处理。它不会自动添加 `--approve`。 | 禁用项目技能、上下文文件、扩展自动发现和工具，不提供 Bypass 选项。 |
+| Pi | CapTerm 设置 `CAPTERM_BOT_BYPASS_PERMISSIONS=1`，由扩展或启动器决定是否处理。它不会自动添加 `--approve`。 | 保留 Pi 的扩展加载机制，支持由扩展注册的模型提供方。禁用工具、技能和上下文文件发现，并用 `--no-approve` 跳过需要项目信任的资源。 |
 | OpenCode | 传入 `--auto`，保留显式拒绝规则。 | 使用隔离配置，限制工具和项目资源。WSL、SSH 上核对原生会话数据库需要目标端的 Python 3 和 `sqlite3` 标准库。 |
 | DSH | 设置 `DSH_PERMISSION_MODE=danger-full-access`，并传入 `--permission-mode danger-full-access --approval-policy never`。 | 每轮使用临时 `DSH_HOME`，禁用项目指令和文件系统技能。使用官方提供方时需让主助手进程能读取 `DEEPSEEK_API_KEY`。 |
 

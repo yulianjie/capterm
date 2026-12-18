@@ -426,6 +426,9 @@ pub(super) fn account_identity(cli: BotCli, cwd: &Path) -> Result<String> {
             let data = cwd
                 .join(config("XDG_DATA_HOME", ".local/share"))
                 .join("opencode");
+            let config_dir = cwd
+                .join(config("XDG_CONFIG_HOME", ".config"))
+                .join("opencode");
             (
                 &[
                     "OPENCODE_",
@@ -438,8 +441,14 @@ pub(super) fn account_identity(cli: BotCli, cwd: &Path) -> Result<String> {
                     "AZURE_",
                     "GITHUB_",
                     "OPENROUTER_",
+                    "CANNBOT_",
                 ],
-                vec![data.join("auth.json")],
+                vec![
+                    data.join("auth.json"),
+                    config_dir.join("auth.json"),
+                    config_dir.join("plugins/cannbot-vk.js"),
+                    home.join(".opencode/auth.json"),
+                ],
             )
         }
         BotCli::Dsh => (&["DEEPSEEK_"], Vec::new()),

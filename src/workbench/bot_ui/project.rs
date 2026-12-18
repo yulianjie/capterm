@@ -71,7 +71,7 @@ impl Workbench {
             self.bot_ui.shell.archived_projects.remove(project);
         }
         let key = format!("project:{project}");
-        if self.settings.bot_layout.collapsed_groups.remove(&key) == Some(true) {
+        if self.settings.bot_layout.collapsed_groups.insert(key, false) != Some(false) {
             self.schedule_bot_layout_save(cx);
         } else {
             cx.notify();
@@ -191,8 +191,6 @@ impl Workbench {
                             match result {
                                 Ok(()) => {
                                     window.close_dialog(cx);
-                                    let project = view.bot_store.active_project_id.clone();
-                                    view.show_bot_project_archives(&project, false, cx);
                                     view.activate_bot_thread(None, &previous, window, cx);
                                 }
                                 Err(error) => {

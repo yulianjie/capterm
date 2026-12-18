@@ -265,6 +265,11 @@ fingerprint_other() {
                 "${OPENCODE_CONFIG:-}"; do
                 stamp_file "$file" || return 1
             done
+            if test "$opencode_version" = 2; then
+                stamp_file "$config_dir/plugins/cannbot-vk.js" &&
+                stamp_file "$config_dir/auth.json" &&
+                stamp_file "$home/.opencode/auth.json" || return 1
+            fi
         }
         for source in "$config_dir/opencode.json" "$config_dir/opencode.jsonc" \
             "$config_override/opencode.json" "$config_override/opencode.jsonc" \
@@ -334,6 +339,7 @@ fingerprint_other() {
     fi
     # Login shell startup can change SSH_CONNECTION and other unrelated variables.
     # Keep the provider variables on target, including keys for custom Pi providers.
+    # OpenCode uses XDG storage paths. Login metadata such as XDG_SESSION_ID changes on reconnect.
     if test "$kind" = pi; then
         for config_file in "$config_dir/models.json" "$config_dir/auth.json"; do
             if test -f "$config_file"; then
@@ -352,7 +358,9 @@ fingerprint_other() {
             name = $0; sub(/=.*/, "", name)
             keep = name in custom ||
                    name ~ /^(ANTHROPIC_|CLAUDE_|PI_|OPENAI_|AZURE_|AWS_|GOOGLE_|VERTEX_|DEEPSEEK_|CLOUD_ML_|GEMINI_|MISTRAL_)/ ||
-                   (kind == "opencode" && name ~ /^(OPENCODE_|XDG_|GITHUB_|OPENROUTER_)/) ||
+                   (kind == "opencode" &&
+                     (name ~ /^(OPENCODE_|GITHUB_|OPENROUTER_|CANNBOT_)/ ||
+                      name ~ /^XDG_(CONFIG_HOME|CONFIG_DIRS|DATA_HOME|DATA_DIRS|CACHE_HOME|STATE_HOME|RUNTIME_DIR)$/)) ||
                    name ~ /(_API_KEY|_TOKEN|_BASE_URL|_API_URL|_PROXY)$/ ||
                    name ~ /^(PATH|http_proxy|https_proxy|all_proxy|no_proxy)$/
         }

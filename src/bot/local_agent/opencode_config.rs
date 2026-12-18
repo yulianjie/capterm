@@ -8,6 +8,53 @@ use super::{ConfigEnvironment, environment::ConfigPath};
 
 const AGENT: &str = "capterm-coordinator";
 const WINDOW_FILE: &str = "opencode-window.json";
+const USER_CONFIG_HOME: &str = "CAPTERM_OPENCODE_USER_CONFIG_HOME";
+
+// Resolve the installed provider and its login on the execution host. OpenCode
+// still uses CapTerm's private XDG configuration for everything else.
+const V2_CANNBOT_PROVIDER: &str = r#"
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+function readVk(path) {
+  try {
+    const { 'cannbot-vk': own, 'cannbot-cli': cli, cannbot: legacy } =
+      JSON.parse(readFileSync(path, 'utf8'));
+    for (const value of [
+      own?.type === 'api' ? own.key : own?.type === 'oauth' ? own.refresh : null,
+      cli?.type === 'oauth' ? cli.refresh : null,
+      legacy?.type === 'api' ? legacy.key : null,
+    ]) {
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  } catch { /* The provider can report a missing login or use its own fallback. */ }
+}
+
+export default {
+  id: 'cannbot.provider.vk',
+  async setup(ctx) {
+    const home = homedir();
+    const userConfig = process.env.CAPTERM_OPENCODE_USER_CONFIG_HOME || join(home, '.config');
+    const root = join(userConfig, 'opencode');
+    const { default: provider } = await import(pathToFileURL(join(root, 'plugins', 'cannbot-vk.js')).href);
+    const previous = process.env.CANNBOT_VK;
+    if (previous?.trim()) return provider.setup(ctx);
+
+    const data = process.env.XDG_DATA_HOME || join(home, '.local', 'share');
+    const vk = readVk(join(data, 'opencode', 'auth.json')) ?? readVk(join(root, 'auth.json'));
+    if (!vk) return provider.setup(ctx);
+    process.env.CANNBOT_VK = vk;
+    try {
+      return await provider.setup(ctx);
+    } finally {
+      if (previous === undefined) delete process.env.CANNBOT_VK;
+      else process.env.CANNBOT_VK = previous;
+    }
+  },
+};
+"#;
 
 // Only the isolated coordinator profile loads this observer. Correlate the
 // resolved model with its native session, including when OpenCode picks a default.
@@ -89,23 +136,21 @@ pub(super) async fn apply(
         copy_provider_defaults(version, command, &mut configuration, environment, model).await?;
     let config_dir = workspace.join("opencode-config");
     fs::create_dir_all(&config_dir).await?;
+    if selection.cannbot_plugin {
+        ensure!(
+            allow_v2_plugin(
+                &mut configuration,
+                environment,
+                &config_dir.join("capterm-cannbot-vk"),
+                V2_CANNBOT_PROVIDER,
+            )
+            .await?,
+            "OpenCode 提供方插件路径无效"
+        );
+    }
     if observe_context && version == Version::V2 {
         let directory = config_dir.join("capterm-context");
-        let target = if let Some(remote) = &environment.remote_workspace {
-            format!("{remote}/opencode-config/capterm-context")
-        } else if let Some(guest) = environment.guest {
-            guest.guest_path(&directory)?
-        } else {
-            directory.to_string_lossy().into_owned()
-        };
-        if !target.contains(['*', '?']) {
-            fs::create_dir_all(&directory).await?;
-            fs::write(directory.join("index.js"), V2_OBSERVER).await?;
-            configuration["plugins"] = json!([target]);
-            configuration["policies"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"action":"plugin.use","resource":target,"effect":"allow"}));
+        if allow_v2_plugin(&mut configuration, environment, &directory, V2_OBSERVER).await? {
             command.env("CAPTERM_OPENCODE_WINDOW", workspace.join(WINDOW_FILE));
             if let Some((id, created)) = resume {
                 command
@@ -173,10 +218,45 @@ pub(super) async fn apply(
     Ok(selection)
 }
 
+async fn allow_v2_plugin(
+    configuration: &mut Value,
+    environment: &ConfigEnvironment<'_>,
+    directory: &Path,
+    entrypoint: &str,
+) -> Result<bool> {
+    let target = if let Some(remote) = &environment.remote_workspace {
+        let relative = directory
+            .strip_prefix(environment.workspace)?
+            .to_str()
+            .context("OpenCode 插件路径无效")?
+            .replace('\\', "/");
+        format!("{remote}/{relative}")
+    } else if let Some(guest) = environment.guest {
+        guest.guest_path(directory)?
+    } else {
+        directory.to_string_lossy().into_owned()
+    };
+    if target.contains(['*', '?']) {
+        return Ok(false);
+    }
+    fs::create_dir_all(directory).await?;
+    fs::write(directory.join("index.js"), entrypoint).await?;
+    configuration["plugins"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(target));
+    configuration["policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"action":"plugin.use","resource":target,"effect":"allow"}));
+    Ok(true)
+}
+
 #[derive(Default)]
 pub(super) struct ModelSelection {
     pub(super) route: Option<String>,
     pub(super) window: Option<u64>,
+    cannbot_plugin: bool,
 }
 
 fn isolated_config(version: Version) -> Value {
@@ -191,6 +271,7 @@ fn isolated_config(version: Version) -> Value {
         Version::V2 => json!({
             "update": "disable",
             "snapshots": false,
+            "plugins": [],
             "permissions": [{"action":"*", "resource":"*", "effect":"deny"}],
             "agents": { (AGENT): {"mode":"primary", "description":description, "permissions":[{"action":"*", "resource":"*", "effect":"deny"}]}},
             "policies": [
@@ -211,8 +292,9 @@ async fn copy_provider_defaults(
     environment: &ConfigEnvironment<'_>,
     selected_model: Option<&str>,
 ) -> Result<ModelSelection> {
-    let config_home = match environment.var("XDG_CONFIG_HOME").await? {
-        Some(home) => environment.access(home)?,
+    let user_config = environment.var("XDG_CONFIG_HOME").await?;
+    let config_home = match &user_config {
+        Some(home) => environment.access(home.clone())?,
         None => environment.home().await?.join(".config"),
     };
     let mut directories = vec![config_home.join("opencode")];
@@ -266,10 +348,25 @@ async fn copy_provider_defaults(
     let model_name = model_from_env.as_deref().unwrap_or(model_name);
     let provider = model_name.split_once('/').map(|(provider, _)| provider);
     copy_model_provider(version, command, isolated, &defaults, provider)?;
+    let cannbot_plugin = version == Version::V2
+        && provider == Some("cannbot-vk")
+        && isolated["providers"]["cannbot-vk"].is_null()
+        && isolated["provider"]["cannbot-vk"].is_null();
+    if cannbot_plugin {
+        if let Some(home) = user_config {
+            command.env(USER_CONFIG_HOME, home);
+        } else {
+            command.env_remove(USER_CONFIG_HOME);
+        }
+    }
     let window = configured_window(isolated, model_name, version);
     let route = model_name.split('#').next().map(str::to_owned);
     isolated["model"] = model;
-    Ok(ModelSelection { route, window })
+    Ok(ModelSelection {
+        route,
+        window,
+        cannbot_plugin,
+    })
 }
 
 pub(super) async fn configuration_identity(
@@ -477,6 +574,48 @@ fn parse_config(mut bytes: Vec<u8>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_and_observer_are_allowed_without_enabling_other_resources() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let environment = ConfigEnvironment {
+            guest: None,
+            remote: None,
+            remote_workspace: Some("/tmp/capterm-test".into()),
+            workspace: scratch.path(),
+        };
+        let mut config = isolated_config(Version::V2);
+        let policies = config["policies"].as_array().unwrap().clone();
+        for (name, entrypoint) in [
+            ("capterm-cannbot-vk", V2_CANNBOT_PROVIDER),
+            ("capterm-context", V2_OBSERVER),
+        ] {
+            let directory = scratch.path().join("opencode-config").join(name);
+            assert!(allow_v2_plugin(&mut config, &environment, &directory, entrypoint).await?);
+            assert_eq!(
+                fs::read_to_string(directory.join("index.js")).await?,
+                entrypoint
+            );
+        }
+        let plugins = config["plugins"].as_array().unwrap();
+        assert_eq!(
+            plugins,
+            &[
+                json!("/tmp/capterm-test/opencode-config/capterm-cannbot-vk"),
+                json!("/tmp/capterm-test/opencode-config/capterm-context"),
+            ]
+        );
+        let actual = config["policies"].as_array().unwrap();
+        assert_eq!(&actual[..policies.len()], &policies);
+        for (policy, plugin) in actual[policies.len()..].iter().zip(plugins) {
+            assert_eq!(
+                policy,
+                &json!({"action":"plugin.use","resource":plugin,"effect":"allow"})
+            );
+        }
+        assert_eq!(actual.len(), policies.len() + plugins.len());
+        Ok(())
+    }
 
     #[test]
     fn observer_matches_native_session_and_window() {

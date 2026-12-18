@@ -380,13 +380,16 @@ impl Workbench {
         let previous_project = self.bot_store.active_project_id.clone();
         let project = room.project_id.clone();
         let archived = room.archived;
+        let listed_in_folder = archived || room.direct_bot_id.is_none();
         if project != previous_project
             && let Err(error) = self.change_bot_store(|store| store.select_project(&project), cx)
         {
             self.show_bot_ui_error(error, cx);
             return;
         }
-        self.show_bot_project_archives(&project, archived, cx);
+        if listed_in_folder {
+            self.show_bot_project_archives(&project, archived, cx);
+        }
         self.activate_bot_thread(Some(id), &previous_project, window, cx);
     }
 
