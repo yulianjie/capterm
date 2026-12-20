@@ -6,6 +6,16 @@ use tokio::{sync::oneshot, time::timeout};
 
 use super::{Connection, NETWORK_TIMEOUT, channel_environment, close_channel, open_channel};
 
+/// No exec request or stdin can have been sent if opening the channel failed.
+#[derive(Debug)]
+pub(crate) struct ChannelOpenFailure;
+
+impl std::fmt::Display for ChannelOpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH 命令通道打开失败")
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TaskOutput {
     Stdout(Vec<u8>),
@@ -115,7 +125,7 @@ impl Connection {
                 });
                 return Ok(TaskExit::Cancelled);
             }
-            channel = &mut opening => channel?,
+            channel = &mut opening => channel.context(ChannelOpenFailure)?,
         };
 
         let (mut read, write) = channel.split();

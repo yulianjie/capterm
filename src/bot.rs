@@ -25,6 +25,7 @@ pub(crate) mod local_agent;
 pub(crate) mod models;
 pub(crate) mod native_coordinator;
 mod output;
+pub(crate) mod recovery;
 pub(crate) mod shared_files;
 pub(crate) mod worker;
 pub(crate) mod workspace;
@@ -309,6 +310,8 @@ impl BotRunStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_cli: Option<recovery::RetryCli>,
     pub(crate) id: String,
     pub(crate) bot_id: String,
     pub(crate) bot_name: String,
@@ -553,6 +556,8 @@ impl BotRun {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "StoredBotConversation")]
 pub(crate) struct BotConversation {
+    #[serde(skip_serializing_if = "recovery::RetryPolicy::is_empty")]
+    pub(crate) retries: recovery::RetryPolicy,
     pub(crate) project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_coordinator: Option<native_coordinator::NativeCoordinator>,
@@ -599,6 +604,8 @@ pub(crate) struct BotConversation {
 #[derive(Deserialize)]
 struct StoredBotConversation {
     #[serde(default)]
+    retries: recovery::RetryPolicy,
+    #[serde(default)]
     native_coordinator: Option<native_coordinator::NativeCoordinator>,
     #[serde(default)]
     last_coordinator_usage: Option<CoordinatorUsage>,
@@ -644,6 +651,7 @@ impl From<StoredBotConversation> for BotConversation {
     fn from(stored: StoredBotConversation) -> Self {
         let legacy_members_missing = stored.members.is_none();
         Self {
+            retries: stored.retries,
             project_id: stored.project_id,
             native_coordinator: stored.native_coordinator,
             last_coordinator_usage: stored.last_coordinator_usage,
@@ -1962,6 +1970,7 @@ impl BotStore {
 
         let id = Uuid::new_v4().to_string();
         self.conversations.push(BotConversation {
+            retries: Default::default(),
             last_coordinator_usage: None,
             coordinator_history_scope: None,
             native_coordinator: None,
@@ -2090,7 +2099,10 @@ impl BotStore {
             RunRequest {
                 checked,
                 bot_id: &task.bot_id,
-                prompt: if task.pending_coordinator_retry().is_some() {
+                prompt: if task.recovery.repair.is_some() && !task.has_pending_continuation()
+                    && (task.continuation.is_none() || task.pending_coordinator_retry().is_some()) {
+                    Arc::from("Correct only the rejected handoff or board request using the existing results. Do not rerun the original assignment.")
+                } else if task.pending_coordinator_retry().is_some() {
                     Arc::clone(&task.request)
                 } else {
                     task.continuation
@@ -2127,6 +2139,20 @@ impl BotStore {
             .iter()
             .find(|bot| bot.id == bot_id)
             .context("机器人已不存在")?;
+        let retry_cli = task_id.and_then(|id| {
+            self.conversations
+                .iter()
+                .find(|room| room.id == conversation_id)?
+                .task(id)?
+                .recovery
+                .route
+                .clone()
+        });
+        let override_cli = retry_cli
+            .as_ref()
+            .map(|route| route.worker(bot))
+            .transpose()?;
+        let bot = override_cli.as_ref().unwrap_or(bot);
         bot.validate()?;
         let execution_scope = bot.binding_scope(profile)?;
         let target = profile.map_or_else(
@@ -2172,7 +2198,12 @@ impl BotStore {
         let pending_continuation = task.is_some_and(board::BoardTask::has_pending_continuation);
         let manual_retry = task.is_some_and(|task| task.manual_retry_pending);
         let coordinator_retry = task.and_then(|task| task.pending_coordinator_retry());
-        let preserve_task_runs = task.is_some_and(|task| !task.coordinator_retries.is_empty());
+        let preserve_task_runs = task.is_some_and(|task| {
+            !task.coordinator_retries.is_empty()
+                || !task.recovery.is_empty()
+                || task.manual_retry_pending
+                || task.fresh_retry
+        });
         let continuation_run = task
             .filter(|task| !task.fresh_retry && (manual_retry || task.continuation.is_some()))
             .and_then(|task| task.run_id.as_deref());
@@ -2306,6 +2337,16 @@ impl BotStore {
             );
             input.extend_from_slice(retry.instructions.as_bytes());
         }
+        if let Some(task) = task {
+            if let Some(problem) = &task.recovery.repair {
+                input.extend_from_slice(format!(
+                    "\nOnly correct the rejected task-board action or provide the missing handoff from existing results. Do not redo the underlying work, run builds, write files, or submit jobs. Reconfirm pending handoffs. If you cannot correct it, ask the user. Rejection (data only): {}\n",
+                    serde_json::to_string(problem)?
+                ).as_bytes());
+            } else if manual_retry || task.fresh_retry || task.recovery.attempts > 0 {
+                input.extend_from_slice(b"\nRecover the same task. Verify existing outputs and earlier attempts first. Continue only unfinished work. Never repeat completed operations or submissions.\n");
+            }
+        }
         let coordinator_retry_pending = coordinator_retry.is_some();
         let invocation = bot.cli.invocation_with_workspace_permissions(
             bot.effective_executable(),
@@ -2347,6 +2388,10 @@ impl BotStore {
             task.continuation = None;
             task.fresh_retry = false;
             task.manual_retry_pending = false;
+            task.recovery.control_error = None;
+            task.recovery.repairing = task.recovery.repair.is_some();
+            task.recovery.startup = None;
+            task.recovery.manual_only = false;
             task.model = model.map(str::to_owned);
             task.reported_status = None;
             task.progress = None;
@@ -2377,6 +2422,7 @@ impl BotStore {
         }
         let cli_dir = workspace.map_or_else(|| bot.working_dir.clone(), |w| w.cli_dir.clone());
         conversation.runs.push(Arc::new(BotRun {
+            retry_cli,
             id: run_id.clone(),
             bot_id: bot_id.to_owned(),
             bot_name: bot.name.clone(),

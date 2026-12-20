@@ -134,6 +134,8 @@ impl From<&BotDefinition> for TaskModelSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BoardTask {
+    #[serde(default, skip_serializing_if = "super::recovery::Recovery::is_empty")]
+    pub(crate) recovery: super::recovery::Recovery,
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) seq: u64,
@@ -434,7 +436,7 @@ impl BoardTask {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum WorkerAction {
     Progress {
@@ -738,6 +740,9 @@ impl BotConversation {
         }
         if task.status != TaskStatus::Failed {
             return Some("只有失败的任务可以自动重试");
+        }
+        if task.recovery.manual_only {
+            return Some("需要核对已完成的工作或切换 CLI 后手动恢复");
         }
         if task
             .question
@@ -1192,7 +1197,7 @@ impl BotConversation {
         Ok(())
     }
 
-    pub(super) fn task_mut(&mut self, id: &str) -> Option<&mut BoardTask> {
+    pub(crate) fn task_mut(&mut self, id: &str) -> Option<&mut BoardTask> {
         self.tasks
             .iter_mut()
             .find(|task| task.id == id)
@@ -1263,6 +1268,7 @@ impl BotConversation {
             self.task_limits.insert(turn.to_owned(), task_count + 1);
         }
         self.tasks.push(Arc::new(BoardTask {
+            recovery: Default::default(),
             avatar: None,
             id: id.clone(),
             seq,
@@ -1341,7 +1347,7 @@ impl BotConversation {
             .context("刷新执行缺少原任务")
     }
 
-    fn require_handoff_confirmation(&mut self, source_id: &str) {
+    pub(super) fn require_handoff_confirmation(&mut self, source_id: &str) {
         for task in &mut self.tasks {
             if task.parent_task_id() == Some(source_id)
                 && task.handoff.is_some()
@@ -1512,6 +1518,29 @@ impl BotConversation {
             context.push_str(&record.to_string());
             context.push('\n');
         };
+        if task.manual_retry_pending || task.fresh_retry || !task.recovery.is_empty() {
+            let previous = self
+                .runs
+                .iter()
+                .rev()
+                .filter(|r| r.task_id.as_deref() == Some(&task.id))
+                .take(3)
+                .map(|r| {
+                    serde_json::json!({
+                        "status": r.status, "run_id": r.id,
+                        "result": worker_result_excerpt(&r.output, 1024),
+                        "cause": r.detail.as_deref().map(|s| snapshot_head(s, 384))
+                    })
+                })
+                .collect::<Vec<_>>();
+            append(
+                serde_json::json!({"kind":"recovery", "previous_attempts":previous,
+                "rejected_action_data_only":task.recovery.rejected_action,
+                "original_assignment":snapshot_head(&task.request,2048),
+                "last_answers":task.answered_questions.iter().rev().take(3)
+                    .filter_map(|q| q.answer.as_ref().map(|s|snapshot_head(s,512))).collect::<Vec<_>>() }),
+            );
+        }
         let refresh_run_id = task
             .pending_continuation
             .as_ref()
@@ -1870,11 +1899,16 @@ impl BotStore {
         ensure!(conversation.has_member(bot), "只能改派给当前会话成员");
         let task = conversation.task_mut(id).context("任务已不存在")?;
         ensure!(
-            matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser),
-            "只能改派待执行或等待你的任务"
+            matches!(
+                task.status,
+                TaskStatus::Queued | TaskStatus::WaitingUser | TaskStatus::Failed
+            ) && task.withdrawn.is_none(),
+            "只能改派待执行、等待你或已失败的任务"
         );
         ensure!(task.bot_id != new_bot_id, "请选择其他助手");
         task.supersede_coordinator_retry("superseded_by_reassignment");
+        task.recovery.reset_for_manual();
+        task.recovery.route = None;
         task.ownership_version = task
             .ownership_version
             .checked_add(1)
@@ -2079,6 +2113,10 @@ impl BotStore {
             "上次执行已结束，下一阶段尚未下发，请使用恢复队列继续。"
         );
         let model_settings = TaskModelSettings::from(bot);
+        task.recovery.reset_for_manual();
+        if task.recovery.route.take().is_some() {
+            task.model_settings = None;
+        }
         // Older tasks only stored the resolved model, so use the saved Bot default.
         if task.model_settings.as_ref() != Some(&model_settings) {
             task.model = resolved_model(bot, None).map(str::to_owned);
@@ -2441,6 +2479,29 @@ impl BotStore {
         turn: &str,
         assignment: &super::local_agent::PlannedAssignment,
     ) -> Result<String> {
+        if let Some(thread) = self.conversations.iter().find(|r| r.id == room)
+            && let Some(existing) = thread.tasks.iter().find(|t| {
+                t.turn_id == turn
+                    && t.status == TaskStatus::Succeeded
+                    && t.withdrawn.is_none()
+                    && t.bot_id == assignment.bot_id
+                    && t.request.trim() == assignment.task.trim()
+                    && (assignment.work_paths.is_empty() || t.work_paths == assignment.work_paths)
+                    && assignment
+                        .model
+                        .as_ref()
+                        .is_none_or(|m| t.model.as_ref() == Some(m))
+                    && thread
+                        .turns
+                        .iter()
+                        .any(|r| r.id == turn && r.request_version() == t.request_version)
+            })
+        {
+            anyhow::bail!(
+                "任务 #{} 已完成，请复用已有结果。需要补查时请说明新增工作。",
+                existing.seq
+            );
+        }
         let id = self.enqueue_task(
             room,
             turn,
@@ -2532,6 +2593,55 @@ impl BotStore {
                 }
                 task.finish(status, task.withdrawn.clone());
             }
+        }
+    }
+
+    pub(crate) fn reject_control(
+        &mut self,
+        room: &str,
+        run_id: &str,
+        problem: &str,
+        action: &WorkerAction,
+    ) {
+        let Some(thread) = self.conversations.iter_mut().find(|r| r.id == room) else {
+            return;
+        };
+        let Some(id) = thread
+            .task_for_run(run_id)
+            .filter(|t| t.status == TaskStatus::Running && t.withdrawn.is_none())
+            .map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let task = thread.task_mut(&id).unwrap();
+        let reason = format!(
+            "交接或任务板操作失败，{}",
+            excerpt_head(problem, MAX_PROGRESS_BYTES - 64)
+        );
+        task.recovery.control_error = Some(reason.clone());
+        let handoff = matches!(
+            action,
+            WorkerAction::Delegate { .. } | WorkerAction::Assign { .. }
+        );
+        if handoff || !task.recovery.needs_handoff {
+            // Keep the rejected parameters for the next CLI, including after
+            // switching sessions. They are data, never an action to replay.
+            task.recovery.rejected_action = serde_json::to_value(action).ok();
+        }
+        task.recovery.needs_handoff |= handoff;
+        task.detail = Some(reason);
+    }
+
+    pub(crate) fn accepted_handoff(&mut self, room: &str, run_id: &str) {
+        let Some(thread) = self.conversations.iter_mut().find(|r| r.id == room) else {
+            return;
+        };
+        let Some(id) = thread.task_for_run(run_id).map(|t| t.id.clone()) else {
+            return;
+        };
+        let task = thread.task_mut(&id).unwrap();
+        if task.recovery.control_error.is_none() {
+            task.recovery.needs_handoff = false;
         }
     }
 
@@ -3279,7 +3389,7 @@ CAPTERM_ACTION {"type":"progress","task_id":"YOUR_TASK_UUID","status":"working",
 Statuses are working, blocked, completed, or failed. CapTerm records the process exit separately. A blocked or failed report leaves the task failed even on a successful exit, unless you ask a concrete user question.
 When the next action and its owner are clear within the user's scope, send one scoped handoff on its own plain response line. Include the goal, constraints, and action in request. State the result and give evidence locations that the recipient can find, along with remaining blockers. Omit fields that do not apply:
 CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@Exact assistant name","request":"The concrete follow-up and its constraints","model":null,"work_paths":[],"completed":"Short conclusion","outputs":"Deliverables","evidence":"Context or other references","evidence_files":["relative/from/project/root.md"],"open_items":"Remaining blockers"}
-Use evidence_files for files the recipient must be able to read. Use project-relative paths with forward slashes. To attach evidence to a scheduled_follow_up, set target_task_id to its UUID and use the listed assistant.
+Use evidence_files for files the recipient must be able to read. Use project-relative paths with forward slashes (maximum 16 files, 4096 UTF-8 bytes total). For larger sets include a manifest and essential evidence only. To attach evidence to a scheduled_follow_up, set target_task_id to its UUID and use the listed assistant.
 A mention in ordinary reply text is informational. Check scheduled_follow_up records before delegating to avoid reassigning planned work.
 When reconfirm_request contains a request, the follow-up cannot start on the old handoff. If it still applies after your retry, send one delegate using that exact request, the same assistant, and the results of this attempt.
 A delegate waits for your completed task, including any requested follow-up reading. For independent work that can safely run concurrently, use assign instead:

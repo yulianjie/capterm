@@ -600,6 +600,19 @@ impl Workbench {
                 },
             ))
         });
+        let switch = coordinator_resume.map(|_| {
+            let room = room.id.clone();
+            let turn = turn.id.clone();
+            flow_link(
+                format!("{id}-retry-cli"),
+                "换 CLI 继续",
+                IconName::SquareTerminal,
+                p,
+            )
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.retry_dialog(&room, RetryTarget::Turn(turn.clone()), window, cx)
+            }))
+        });
         let stop = self.can_stop_bot_round(&key).then(|| {
             flow_link(format!("{id}-stop"), "停止本轮", IconName::CircleStop, p)
                 .on_click(cx.listener(move |view, _, _, cx| view.cancel_main_turn(&key, cx)))
@@ -641,6 +654,7 @@ impl Workbench {
                                 .truncate(),
                         )
                         .children(resume)
+                        .children(switch)
                         .children(stop),
                 ),
             );
@@ -1032,6 +1046,7 @@ impl Workbench {
         entry.when(show_detail || stop.is_some() || resume.is_some(), |entry| {
             entry.child(
                 row()
+                    .flex_wrap()
                     .ml(px(inset))
                     .gap(px(8.))
                     .when(show_detail, |line| {
@@ -1042,6 +1057,7 @@ impl Workbench {
                             ))
                     })
                     .children(resume)
+                    .children(switch)
                     .children(stop),
             )
         })

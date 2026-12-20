@@ -80,6 +80,7 @@ impl HandoffFixture {
         )?;
         let source_run = store.begin_task(&key.room, &source, None)?.run_id;
         let live = LiveTurn {
+            coordinator_override: None,
             text: SCOPE.into(),
             model: None,
             mentions: Vec::new(),

@@ -1880,6 +1880,239 @@ fn answer_resumes_the_exact_task_session() -> Result<()> {
 }
 
 #[test]
+fn manual_cli_switch_validates_the_host_and_permissions_before_reopening() -> Result<()> {
+    use super::recovery::RetryCli;
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let bot = local_bot(&mut store, "Worker")?;
+    let (task, first) = start_local_task(&mut store, &room, &bot, "Check results")?;
+    let route = RetryCli {
+        cli: BotCli::Pi,
+        profile: LOCAL_PROFILE.into(),
+        executable: String::new(),
+        model: "new-model".into(),
+    };
+    assert!(
+        store
+            .retry_using_cli(&room, &task, Some(route.clone()))
+            .is_err()
+    );
+    store.finish_run(&room, &first.run_id, BotRunStatus::Failed, None);
+    let mut other = route.clone();
+    other.profile = "remote".into();
+    assert!(store.retry_using_cli(&room, &task, Some(other)).is_err());
+    store.bots[0].workspace_read_only = true;
+    assert!(
+        store
+            .retry_using_cli(&room, &task, Some(route.clone()))
+            .is_err()
+    );
+    assert_eq!(
+        store.conversations[0].task(&task).unwrap().status,
+        TaskStatus::Failed
+    );
+    store.bots[0].workspace_read_only = false;
+    store.retry_using_cli(&room, &task, Some(route.clone()))?;
+    let retry = store.begin_task(&room, &task, None)?;
+    assert_eq!(retry.cli, BotCli::Pi);
+    assert_eq!(
+        store.conversations[0]
+            .runs
+            .last()
+            .unwrap()
+            .retry_cli
+            .as_ref(),
+        Some(&route)
+    );
+    store.finish_run(&room, &retry.run_id, BotRunStatus::Interrupted, None);
+    assert!(
+        store
+            .retry_using_cli(&room, &task, Some(route.clone()))
+            .is_err()
+    );
+    store.conversations[0].confirm_stopped(&task, &retry.run_id)?;
+    store.retry_using_cli(&room, &task, None)?;
+    let original = store.begin_task(&room, &task, None)?;
+    assert_eq!(original.cli, BotCli::Codex);
+    assert!(!original.native.args.iter().any(|a| a == "new-model"));
+    Ok(())
+}
+
+#[test]
+fn startup_retry_preserves_completed_work_dependencies_and_policy() -> Result<()> {
+    use super::recovery::{RetryCli, StartupIssue};
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let turn = main_turn(&mut store, &room)?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let route = RetryCli {
+        cli: BotCli::Pi,
+        profile: LOCAL_PROFILE.into(),
+        model: "provider/test".into(),
+        executable: String::new(),
+    };
+    let policy = &mut store.conversations[0].retries;
+    policy.workers.insert(bot.clone(), route.clone());
+    policy.coordinator = Some(route.clone());
+    let done = store.enqueue_task(&room, &turn, &bot, "Build", None, TaskCaller::Coordinator)?;
+    let first = store.begin_task(&room, &done, None)?;
+    store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None);
+    let id = store.enqueue_task(&room, &turn, &bot, "Review", None, TaskCaller::Coordinator)?;
+    store.set_task_dependencies(&room, &id, vec![done.clone()])?;
+    let downstream =
+        store.enqueue_task(&room, &turn, &bot, "Publish", None, TaskCaller::Coordinator)?;
+    store.set_task_dependencies(&room, &downstream, vec![id.clone()])?;
+    let mut store: BotStore = serde_json::from_slice(&serde_json::to_vec(&store)?)?;
+    let thread = &mut store.conversations[0];
+    assert_eq!(thread.retries.workers[&bot], route);
+    assert_eq!(thread.retries.coordinator.as_ref(), Some(&route));
+    assert!(
+        thread
+            .queue_startup_retry(&done, Some(&first.run_id), None, "retry")
+            .is_err()
+    );
+    assert!(
+        store
+            .enqueue_planned(
+                &room,
+                &turn,
+                &super::local_agent::PlannedAssignment {
+                    bot_id: bot.clone(),
+                    task: "Build".into(),
+                    model: None,
+                    work_paths: Default::default(),
+                    depends_on: vec![]
+                }
+            )
+            .is_err()
+    );
+    for (attempt, expected) in [5, 15, 30].into_iter().enumerate() {
+        let invocation = store.begin_task(&room, &id, None)?;
+        assert_eq!(invocation.cli, BotCli::Codex);
+        let mut parser = BotOutputParser::new(invocation.cli);
+        let run = store.run_mut(&room, &invocation.run_id).unwrap();
+        parser.stdout(
+            run,
+            br#"{"type":"item.completed","item":{"type":"error","message":"Falling back from WebSockets to HTTPS transport. workspace routing discovery failed"}}
+{"type":"turn.failed","error":{"message":"workspace routing discovery failed"}}"#,
+        );
+        parser.finish(run);
+        assert!(parser.safe_to_repeat_startup(run));
+        let issue = StartupIssue::classify(parser.failure().unwrap()).unwrap();
+        store.finish_run(&room, &invocation.run_id, BotRunStatus::Failed, None);
+        let (delay, switch) = issue.next(attempt, true).unwrap();
+        assert_eq!(delay, expected);
+        let thread = &mut store.conversations[0];
+        thread.queue_startup_retry(
+            &id,
+            Some(&invocation.run_id),
+            switch.then(|| route.clone()),
+            "retry",
+        )?;
+        assert!(
+            thread
+                .queue_startup_retry(&id, Some(&invocation.run_id), None, "duplicate")
+                .is_err()
+        );
+        assert!(!thread.ready_to_start(thread.task(&downstream).unwrap()));
+    }
+    let next = store.begin_task(&room, &id, None)?;
+    assert_eq!(next.cli, BotCli::Pi);
+    assert!(next.native.args.iter().any(|a| a == "provider/test"));
+    assert_eq!(store.bots[0].cli, BotCli::Codex);
+    assert!(StartupIssue::Network.next(3, true).is_none());
+    store.finish_run(&room, &next.run_id, BotRunStatus::Succeeded, None);
+    let thread = &store.conversations[0];
+    assert!(thread.ready_to_start(thread.task(&downstream).unwrap()));
+    assert_eq!(thread.tasks.len(), 3);
+    assert_eq!(
+        thread
+            .runs
+            .iter()
+            .filter(|r| r.task_id.as_ref() == Some(&done))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_does_not_replay_a_worker_with_tools_or_accepted_actions() -> Result<()> {
+    for message in [
+        r#"{"type":"item.started","item":{"type":"command_execution","command":"build"}}"#,
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"CAPTERM_ACTION {\"type\":\"read_board\",\"task_id\":\"t\"}"}}"#,
+        r#"{"type":"turn.completed"}"#,
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"result"}}"#,
+    ] {
+        let mut store = BotStore::default();
+        let room = store.create_conversation("")?;
+        let bot = local_bot(&mut store, "Alpha")?;
+        let (_, invocation) = start_local_task(&mut store, &room, &bot, "build")?;
+        let mut parser = BotOutputParser::new(BotCli::Codex);
+        let run = store.run_mut(&room, &invocation.run_id).unwrap();
+        parser.stdout(run, format!("{message}\n").as_bytes());
+        parser.stderr(run, b"connection reset");
+        parser.finish(run);
+        let _ = parser.take_actions();
+        assert!(!parser.safe_to_repeat_startup(run));
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_handoff_requires_correction_and_can_be_reassigned() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let replacement = local_bot(&mut store, "Beta")?;
+    let _ = local_bot(&mut store, "Gamma")?;
+    let (id, first) = start_local_task(&mut store, &room, &bot, "Prepare evidence")?;
+    let mut action = delegate_action(&id, "@Gamma", "Review");
+    let WorkerAction::Delegate { evidence_files, .. } = &mut action else {
+        unreachable!()
+    };
+    *evidence_files = (0..20).map(|i| format!("reports/{i}")).collect();
+    let failure = store
+        .apply_worker_action(&room, &first.run_id, &action)
+        .unwrap_err();
+    store.reject_control(&room, &first.run_id, &failure.to_string(), &action);
+    store.finish_run(&room, &first.run_id, BotRunStatus::Succeeded, None);
+    let thread = &store.conversations[0];
+    let task = thread.task(&id).unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert!(task.detail.as_deref().unwrap().contains("4 KiB"));
+    assert_eq!(thread.tasks.len(), 1);
+    store.reassign_task(&room, &id, &replacement)?;
+    let second = store.begin_task(&room, &id, None)?;
+    let input = String::from_utf8(second.native.input)?;
+    assert!(input.contains("Only correct the rejected"));
+    assert!(input.contains("reports/19") && input.contains("@Gamma"));
+    assert!(input.contains("4 KiB"));
+    store.finish_run(&room, &second.run_id, BotRunStatus::Succeeded, None);
+    assert_eq!(
+        store.conversations[0].task(&id).unwrap().status,
+        TaskStatus::Failed
+    );
+    store.retry_task(&room, &id)?;
+    let last = store.begin_task(&room, &id, None)?;
+    let action = delegate_action(&id, "@Gamma", "Review");
+    let WorkerActionEffect::Delegated(child) =
+        store.apply_worker_action(&room, &last.run_id, &action)?
+    else {
+        panic!()
+    };
+    store.accepted_handoff(&room, &last.run_id);
+    store.finish_run(&room, &last.run_id, BotRunStatus::Succeeded, None);
+    let thread = &store.conversations[0];
+    assert_eq!(thread.task(&id).unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(thread.task(&id).unwrap().bot_id, replacement);
+    assert!(thread.ready_to_start(thread.task(&child).unwrap()));
+    assert_eq!(thread.tasks.len(), 2);
+    assert!(store.reassign_task(&room, &id, &bot).is_err());
+    Ok(())
+}
+
+#[test]
 fn retry_without_a_native_session_starts_fresh() -> Result<()> {
     let mut store = BotStore::default();
     let room = store.create_conversation("")?;

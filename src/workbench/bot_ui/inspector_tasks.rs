@@ -839,7 +839,7 @@ impl Workbench {
                                     | TaskStatus::Interrupted
                             ),
                         |el| {
-                            let retry_label = if task.restorable() { "恢复队列" } else { "重试任务" };
+                            let retry_label = self.task_retry_label(room,task);
                             let (room, task) = (room_id.clone(), id.clone());
                             el.child(
                                 panel_icon(
@@ -889,11 +889,12 @@ impl Workbench {
     ) -> impl IntoElement {
         let weak = cx.weak_entity();
         let alternatives = if !room.archived
-            && matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser)
+            && task.withdrawn.is_none()
+            && matches!(task.status, TaskStatus::Queued | TaskStatus::WaitingUser | TaskStatus::Failed)
         {
             self.bot_store.members(room)
                 .filter(|bot| bot.id != task.bot_id)
-                .map(|bot| (bot.name.clone(), bot.id.clone()))
+                .map(|bot| (format!("{} · {}", bot.name, bot.cli.label()), bot.id.clone()))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -903,6 +904,14 @@ impl Workbench {
             && room.turns.iter().any(|t| t.id == task.turn_id && t.allows_acknowledgement()))
             .then(|| task.run_id.clone());
         let selected_avatar = task.avatar.clone();
+        let failed = matches!(task.status, TaskStatus::Failed | TaskStatus::Interrupted)
+            && !task.restorable() && !room.needs_exit_check(task) && task.withdrawn.is_none();
+        let config = (!room.archived).then(|| {
+            let label = room.retries.workers.get(&task.bot_id).map_or("未设置", |r| r.cli.label());
+            (task.bot_id.clone(), label)
+        });
+        let paused = room.turns.iter()
+            .any(|t| t.id == task.turn_id && self.coordinator_resume_label(room, t).is_some());
         let (room, task) = (room.id.clone(), task.id.clone());
         panel_icon(
             format!("bot-task-actions-{task}"),
@@ -938,12 +947,15 @@ impl Workbench {
                 super::task_avatar::build_avatar_menu(menu, avatar_room.clone(), avatar_task.clone(), selected_avatar.clone(), avatar_owner.clone())
             });
             let menu = if let Some(run_id) = retry.clone() {
+                let (key, source, previous) = (destination_room.clone(), destination_task.clone(), run_id.clone());
                 let room = destination_room.clone();
                 let task = destination_task.clone();
                 menu.item(menu_action("已核实停止，保留依赖并重试", &weak, move |view, window, cx| {
                     if let Err(error) = view.retry_stopped_task(&room, &task, &run_id, window, cx) {
                         view.show_bot_ui_error(error, cx);
                     }
+                })).item(menu_action("核实停止后换 CLI…", &weak, move |view, window, cx| {
+                    view.retry_dialog(&key, RetryTarget::Stopped(source.clone(), previous.clone()), window, cx);
                 }))
             } else { menu };
             let menu = if let Some(run_id) = acknowledge.clone() {
@@ -958,12 +970,27 @@ impl Workbench {
                     if let Err(error) = result { view.show_bot_ui_error(error, cx); }
                 }))
             } else { menu };
+            let menu = if let Some((bot, label)) = &config {
+                let room = destination_room.clone();
+                let bot = bot.clone();
+                let menu = menu.item(menu_action(format!("此助手的备用 CLI · {label}…"), &weak, move |view, window, cx| {
+                    view.retry_dialog(&room, RetryTarget::Worker(bot.clone()), window, cx)
+                }));
+                if failed {
+                    let room = destination_room.clone();
+                    let id = destination_task.clone();
+                    menu.item(menu_action("换 CLI 重试…", &weak, move |view, window, cx| {
+                        view.retry_dialog(&room, RetryTarget::Task(id.clone()), window, cx)
+                    }))
+                } else { menu }
+            } else { menu };
             if alternatives.is_empty() {
                 menu
             } else {
                 let alternatives = alternatives.clone();
                 let weak = weak.clone();
-                menu.submenu("改派给", window, cx, move |mut menu, _, _| {
+                let action = if paused { "核对后改派并恢复本轮" } else if failed { "改派并重试" } else { "改派给" };
+                menu.submenu(action, window, cx, move |mut menu, _, _| {
                     for (name, bot) in &alternatives {
                         let (room, task, bot) = (
                             destination_room.clone(),

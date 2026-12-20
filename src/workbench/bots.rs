@@ -712,6 +712,12 @@ impl Workbench {
             .find(|b| b.id == task.bot_id)
             .context("助手已不存在。")?;
         bot.check_project(&thread.project_id)?;
+        let routed = run
+            .retry_cli
+            .as_ref()
+            .map(|route| route.worker(bot))
+            .transpose()?;
+        let bot = routed.as_ref().unwrap_or(bot);
         let profile = if crate::bot::on_device(&bot.profile_id) {
             None
         } else {
@@ -793,6 +799,9 @@ impl Workbench {
                 self.bot_run_link_origin(run).is_some(),
                 "执行环境或助手配置已变化，无法定位到原执行目录。"
             );
+            if let Some(route) = &run.retry_cli {
+                bot = route.worker(&bot)?;
+            }
             bot.working_dir = if resume.is_some() {
                 run.working_dir.clone()
             } else {
@@ -1198,11 +1207,49 @@ impl Workbench {
                 };
                 task.parser.finish(run);
                 let stop_requested = task.cancel.is_none();
+                let startup_safe = task.parser.safe_to_repeat_startup(run);
+                let issue = if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::ssh::ChannelOpenFailure>())
+                {
+                    Some(crate::bot::recovery::StartupIssue::Network)
+                } else {
+                    matches!(&result, Ok(TaskExit::Exited(_)))
+                        .then(|| {
+                            let failure = task.parser.failure().unwrap_or_default();
+                            crate::bot::recovery::StartupIssue::classify(failure).or_else(|| {
+                                crate::bot::recovery::StartupIssue::classify(&run.diagnostics)
+                            })
+                        })
+                        .flatten()
+                };
                 if !stop_requested {
                     self.apply_worker_controls(&task.key, &id, task.parser.take_actions(), cx);
                 }
-                let (status, detail) =
+                let (status, mut detail) =
                     worker_run_outcome(result, task.parser.failure(), stop_requested);
+                if status == BotRunStatus::Failed
+                    && let Some(issue) = issue
+                    && let Some(room) = self
+                        .bot_store
+                        .conversations
+                        .iter_mut()
+                        .find(|r| r.id == task.key.room)
+                    && let Some(task_id) = room.task_for_run(&id).map(|t| t.id.clone())
+                    && let Some(row) = room.task_mut(&task_id)
+                {
+                    let safe = startup_safe
+                        && row.reported_status.is_none()
+                        && row.recovery.control_error.is_none();
+                    row.recovery.startup = safe.then_some(issue);
+                    row.recovery.manual_only = !safe;
+                    let note = if safe {
+                        "启动失败"
+                    } else {
+                        "可能已有产出，请核对后手动恢复"
+                    };
+                    detail = Some(format!("{issue} · {note} · {}", detail.unwrap_or_default()));
+                }
                 if status == BotRunStatus::Succeeded
                     && let Some(room) = self
                         .bot_store

@@ -99,14 +99,16 @@ impl Workbench {
             .or_else(|| bot.map(|b| b.working_dir.as_str()))
             .filter(|path| !path.is_empty())
             .map(str::to_owned);
-        let model = run
+        let model = run.filter(|_| task.status != TaskStatus::Queued)
             .and_then(|run| run.model.as_deref())
             .or(task.model.as_deref())
             .or_else(|| {
-                bot.map(|bot| bot.default_model.as_str())
+                bot.filter(|_| task.recovery.route.is_none())
+                    .map(|bot| bot.default_model.as_str())
                     .filter(|model| !model.is_empty())
             });
-        let cli = bot.map(|bot| bot.cli.label());
+        let cli = task.recovery.route.as_ref().map(|r| r.cli.label())
+            .or_else(|| bot.map(|bot| bot.cli.label()));
         let model_label = match (cli, model) {
             (Some(cli), Some(model)) => format!("{cli} · {model}"),
             (Some(cli), None) => format!("{cli} · 默认模型"),
@@ -208,7 +210,7 @@ impl Workbench {
                                 panel_icon(
                                     "bot-detail-retry",
                                     IconName::RotateCcw,
-                                    if task.restorable() { "恢复队列" } else { "重试任务" },
+                                    self.task_retry_label(room,task),
                                     15.,
                                     25.,
                                     p,

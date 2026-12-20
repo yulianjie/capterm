@@ -18,10 +18,12 @@ use crate::bot::{
         NativeCoordinatorMode, PlannedAssignment, coordinate,
     },
     native_coordinator::NativeCoordinatorStart,
+    recovery::{RetryCli, StartupIssue},
 };
 
 #[cfg(test)]
 mod handoff_flow_tests;
+mod recovery;
 mod revision;
 mod workspace_check;
 
@@ -93,6 +95,10 @@ impl TurnKey {
 }
 
 pub(super) enum ChatEvent {
+    RetryDecision {
+        key: TurnKey,
+        ticket: u64,
+    },
     WorkspaceChecked {
         key: TurnKey,
         ticket: u64,
@@ -123,6 +129,7 @@ pub(super) enum ChatEvent {
 }
 
 pub(super) struct LiveTurn {
+    coordinator_override: Option<RetryCli>,
     text: String,
     model: Option<String>,
     mentions: Vec<String>,
@@ -183,7 +190,12 @@ enum AssignmentWait {
 enum Phase {
     Ready,
     Held,
+    Backoff {
+        ticket: u64,
+        retry: recovery::DecisionRetry,
+    },
     Planning {
+        retry: recovery::DecisionRetry,
         attempt: u64,
         _cancel: oneshot::Sender<()>,
         bindings: HashMap<String, String>,
@@ -315,6 +327,7 @@ impl Workbench {
         self.main_turns.insert(
             key.clone(),
             LiveTurn {
+                coordinator_override: None,
                 text: addressed.text,
                 model: addressed.model,
                 broadcast: addressed.assistants.len() > 1 || addressed.everyone,
@@ -350,6 +363,17 @@ impl Workbench {
         &mut self,
         key: &TurnKey,
         native: Option<NativeCoordinatorStart>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_coordinator_attempt(key, native, Default::default(), window, cx);
+    }
+
+    fn ask_coordinator_attempt(
+        &mut self,
+        key: &TurnKey,
+        native: Option<NativeCoordinatorStart>,
+        retry: recovery::DecisionRetry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -444,7 +468,7 @@ impl Workbench {
             })
             .collect();
         let request = live.text.clone();
-        let choice = thread.coordinator.clone();
+        let mut choice = thread.coordinator.clone();
         let instructions = thread.instructions.clone();
         let (profile, working_dir) = if thread.project_id == DEFAULT_PROJECT_ID {
             (choice.profile_id(), thread.working_dir.clone())
@@ -454,7 +478,7 @@ impl Workbench {
             self.hold_coordinator_error(key, anyhow::anyhow!("会话所属项目已不存在。"), cx);
             return;
         };
-        let model = thread
+        let mut model = thread
             .turns
             .iter()
             .find(|turn| turn.id == key.turn)
@@ -467,6 +491,16 @@ impl Workbench {
                 )
                 .map(str::to_owned)
             });
+        if let Some(route) = retry.route.as_ref().or(live.coordinator_override.as_ref()) {
+            choice = match route.coordinator(&choice, &profile) {
+                Ok(choice) => choice,
+                Err(error) => {
+                    self.hold_coordinator_error(key, error, cx);
+                    return;
+                }
+            };
+            model = (!route.model.is_empty()).then(|| route.model.clone());
+        }
         let remaining_task_slots = thread.remaining_task_slots(&key.turn);
         let turn = thread.turns.iter().find(|t| t.id == key.turn);
         let revising = turn.is_some_and(|t| t.revision_pending());
@@ -495,6 +529,7 @@ impl Workbench {
             None
         };
         self.main_turns.get_mut(key).unwrap().phase = Phase::Planning {
+            retry,
             attempt,
             _cancel: cancel,
             bindings,
@@ -530,9 +565,9 @@ impl Workbench {
                         biased;
                         _ = &mut cancelled => return Err(anyhow::anyhow!("已停止本轮对话")),
                         result = tokio::time::timeout(Duration::from_secs(90), target) => {
-                            result.context("等待项目的 SSH 连接超时")?
-                                .context("SSH 连接已关闭")?
-                                .map_err(anyhow::Error::msg)?
+                            result.context("等待项目的 SSH 连接超时").map_err(recovery::preflight_error)?
+                                .context("SSH 连接已关闭").map_err(recovery::preflight_error)?
+                                .map_err(anyhow::Error::msg).map_err(recovery::preflight_error)?
                         }
                     };
                     let Target::Ssh(connection) = target else {
@@ -555,7 +590,7 @@ impl Workbench {
                     _ = &mut cancelled => anyhow::bail!("已停止本轮对话"),
                     loaded = crate::bot::local_agent::load_assistant_profiles(
                         &mut bots,assistant_sources,&profile,connection.as_ref()
-                    ) => loaded?,
+                    ) => loaded.map_err(recovery::preflight_error)?,
                 }
                 coordinate(
                     &choice,
@@ -620,6 +655,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ChatEvent::RetryDecision { key, ticket } => {
+                let Some(live) = self.main_turns.get_mut(&key) else {
+                    return;
+                };
+                let Some(retry) = live.take_decision_retry(ticket) else {
+                    return;
+                };
+                self.ask_coordinator_attempt(&key, None, retry, window, cx);
+            }
             ChatEvent::WorkspaceChecked {
                 key,
                 ticket,
@@ -662,6 +706,8 @@ impl Workbench {
                     return;
                 };
                 let Phase::Planning {
+                    retry,
+                    reply,
                     bindings,
                     failure_review,
                     revision_stamp: expected_revision,
@@ -827,7 +873,11 @@ impl Workbench {
                             self.settle_bot_round(&key, window, cx);
                         }
                     }
-                    Err(error) => self.hold_coordinator_error(&key, error, cx),
+                    Err(error) => {
+                        if !reply.is_empty() || !self.retry_decision(&key, retry, &error, cx) {
+                            self.hold_coordinator_error(&key, error, cx);
+                        }
+                    }
                 }
             }
             ChatEvent::ConnectionTimeout { key, ticket } => {
@@ -1210,8 +1260,15 @@ impl Workbench {
                 self.settings.resolve_jump_references(&mut profile);
                 Some(profile)
             };
+            let routed = task
+                .recovery
+                .route
+                .as_ref()
+                .map(|route| route.worker(bot))
+                .transpose()?;
             ensure!(
-                run.matches_binding(bot, profile.as_ref())? && run.model == task.model,
+                run.matches_binding(routed.as_ref().unwrap_or(bot), profile.as_ref())?
+                    && run.model == task.model,
                 "助手的执行位置、CLI、目录、模型或权限已变化，不能自动重试。"
             );
         }
@@ -1233,14 +1290,7 @@ impl Workbench {
         let live = self.main_turns.get_mut(key).unwrap();
         live.retrying.insert(ticket, bound);
         self.set_chat_progress(key, format!("主助手决定重试，{delay} 秒后重新执行…"), cx);
-        let events = self.events.clone();
-        let key = key.clone();
-        self.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-            let _ = events
-                .send(Event::MainChat(ChatEvent::RetryReady { key, ticket }))
-                .await;
-        });
+        self.send_retry_timer(key, ticket, delay);
         Ok(())
     }
 
@@ -1453,6 +1503,11 @@ impl Workbench {
         reason: &str,
         cx: &mut Context<Self>,
     ) {
+        if let Some(issue @ StartupIssue::Network) = StartupIssue::before_launch(reason)
+            && self.retry_worker_start(key, task, None, issue, cx)
+        {
+            return;
+        }
         let room = key.room.as_str();
         let reconnect = profile
             .filter(|id| !self.bot_online(id))
@@ -1503,9 +1558,17 @@ impl Workbench {
         // are shared; only touched task/run records are copied.
         let mut next = self.bot_store.clone();
         let mut children = VecDeque::new();
+        let mut added_peers = HashMap::new();
         let mut changed = false;
         let mut withdrawn = false;
         for action in &actions {
+            // A rejected handoff must not leave a second failed child or use a
+            // task slot when the source later corrects the same action.
+            let before = matches!(
+                action,
+                WorkerAction::Assign { .. } | WorkerAction::Delegate { .. }
+            )
+            .then(|| next.clone());
             let allowed = match action {
                 WorkerAction::Interrupt { target_task_id, .. } => {
                     self.check_stop_target(key, target_task_id)
@@ -1528,24 +1591,23 @@ impl Workbench {
                                 .find(|r| r.id == room)
                                 .and_then(|r| r.task(&id))
                                 .context("子任务未登记")?;
-                            let binding = live.peers.get(&row.bot_id);
+                            let binding = live.peers.get(&row.bot_id).cloned().or_else(|| {
+                                // A member may have been invited after the original plan.
+                                // Never replace an established binding for a live task.
+                                let thread = next.conversations.iter().find(|r| r.id == room)?;
+                                let bot = next.members(thread).find(|bot| bot.id == row.bot_id)?;
+                                let binding = self.assignment_binding(room, bot).ok()?;
+                                added_peers.insert(bot.id.clone(), binding.clone());
+                                Some(binding)
+                            });
                             if let Some(stamp) = binding {
                                 next.conversations
                                     .iter_mut()
                                     .find(|r| r.id == room)
                                     .unwrap()
-                                    .bind_queued(&id, stamp)?;
-                                children.push_back(BoundTask {
-                                    id,
-                                    binding: stamp.clone(),
-                                });
+                                    .bind_queued(&id, &stamp)?;
+                                children.push_back(BoundTask { id, binding: stamp });
                             } else {
-                                next.finish_task(
-                                    room,
-                                    &id,
-                                    TaskStatus::Failed,
-                                    Some("助手不在本轮可用名单内。".into()),
-                                );
                                 anyhow::bail!("助手不在本轮可用名单内。");
                             }
                         }
@@ -1553,10 +1615,31 @@ impl Workbench {
                     Ok(true)
                 });
             match effect {
-                Ok(dirty) => changed |= dirty,
+                Ok(dirty) => {
+                    if dirty
+                        && matches!(
+                            action,
+                            WorkerAction::Delegate { .. } | WorkerAction::Assign { .. }
+                        )
+                    {
+                        next.accepted_handoff(room, run_id);
+                    }
+                    changed |= dirty;
+                }
                 Err(error) => {
+                    if let Some(before) = before {
+                        next = before;
+                    }
                     if matches!(action, WorkerAction::UpdateScope { .. }) {
                         next.reject_scope_update(room, run_id, &format!("{error:#}"));
+                    } else if matches!(
+                        action,
+                        WorkerAction::Delegate { .. }
+                            | WorkerAction::Assign { .. }
+                            | WorkerAction::Inspect { .. }
+                            | WorkerAction::ReadBoard { .. }
+                    ) {
+                        next.reject_control(room, run_id, &format!("{error:#}"), action);
                     }
                     if let Some(run) = next.run_mut(room, run_id) {
                         let notice = format!("任务板：{error:#}");
@@ -1592,13 +1675,26 @@ impl Workbench {
                 self.bot_unsaved = false;
                 self.bot_save_again = false;
                 if let Some(live) = self.main_turns.get_mut(key) {
+                    live.peers.extend(added_peers);
                     live.pending.extend(children);
                 }
                 if withdrawn {
                     self.sync_withdrawals(key, cx);
                 }
             }
-            Err(error) => self.bot_problem = Some(format!("保存任务板失败：{error:#}")),
+            Err(error) => {
+                let message = format!("保存任务板失败：{error:#}");
+                if let Some(action) = actions.iter().find(|a| {
+                    matches!(
+                        a,
+                        WorkerAction::Delegate { .. } | WorkerAction::Assign { .. }
+                    )
+                }) {
+                    self.bot_store
+                        .reject_control(room, run_id, &message, action);
+                }
+                self.bot_problem = Some(message);
+            }
         }
         cx.notify();
     }
@@ -1660,6 +1756,25 @@ impl Workbench {
                 );
             }
             return;
+        }
+        let failed = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|r| r.id == key.room)
+            .and_then(|r| r.task_for_run(id))
+            .filter(|t| t.status == TaskStatus::Failed)
+            .and_then(|t| t.recovery.startup.map(|issue| (t.id.clone(), issue)));
+        if let Some((task, issue)) = failed
+            && !self.retry_worker_start(key, &task, Some(id), issue, cx)
+            && let Some(row) = self
+                .bot_store
+                .conversations
+                .iter_mut()
+                .find(|r| r.id == key.room)
+                .and_then(|r| r.task_mut(&task))
+        {
+            row.recovery.manual_only = true;
         }
         self.settle_bot_round(key, window, cx);
     }
@@ -1865,6 +1980,7 @@ impl Workbench {
         self.main_turns.insert(
             key.clone(),
             LiveTurn {
+                coordinator_override: None,
                 text,
                 model,
                 mentions,
@@ -1971,7 +2087,11 @@ impl Workbench {
             id: task_id.to_owned(),
             binding,
         });
-        self.settle_bot_round(&key, window, cx);
+        if system_question {
+            self.finish_manual_retry(&key, window, cx)?;
+        } else {
+            self.settle_bot_round(&key, window, cx);
+        }
         Ok(())
     }
 
@@ -2173,6 +2293,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.retry_task_with_cli(room, task_id, None, window, cx)
+    }
+
+    pub(super) fn retry_task_with_cli(
+        &mut self,
+        room: &str,
+        task_id: &str,
+        route: Option<RetryCli>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         if let Some(task) = self
             .bot_store
             .conversations
@@ -2195,8 +2326,12 @@ impl Workbench {
         if system {
             return self.resume_task(room, task_id, "重试", true, window, cx);
         }
-        let (key, bot_id) =
-            self.activate_task_round(room, task_id, |store| store.retry_task(room, task_id), cx)?;
+        let (key, bot_id) = self.activate_task_round(
+            room,
+            task_id,
+            |store| store.retry_using_cli(room, task_id, route),
+            cx,
+        )?;
         let binding = self
             .bot_store
             .bots
@@ -2208,7 +2343,7 @@ impl Workbench {
             Ok(binding) => {
                 let live = self.main_turns.get_mut(&key).unwrap();
                 live.peers.insert(bot_id, binding.clone());
-                live.pending.push_back(BoundTask {
+                live.rebind_pending(BoundTask {
                     id: task_id.to_owned(),
                     binding,
                 });
@@ -2217,7 +2352,7 @@ impl Workbench {
                 self.record_dispatch_problem(&key, task_id, None, &format!("{error:#}"), cx)
             }
         }
-        self.settle_bot_round(&key, window, cx);
+        self.finish_manual_retry(&key, window, cx)?;
         Ok(())
     }
 
@@ -2262,8 +2397,26 @@ impl Workbench {
             id: task_id.to_owned(),
             binding,
         });
-        self.settle_bot_round(&key, window, cx);
+        self.finish_manual_retry(&key, window, cx)?;
         self.sync_bot_notices(window, cx);
+        Ok(())
+    }
+
+    fn finish_manual_retry(
+        &mut self,
+        key: &TurnKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self
+            .main_turns
+            .get(key)
+            .is_some_and(|l| matches!(l.phase, Phase::Held))
+        {
+            self.resume_bot_schedule(key, window, cx)?;
+        } else {
+            self.settle_bot_round(key, window, cx);
+        }
         Ok(())
     }
 
@@ -2755,6 +2908,7 @@ mod scheduling_tests {
         }))
         .unwrap();
         let live = LiveTurn {
+            coordinator_override: None,
             text: "work".into(),
             model: None,
             mentions: vec!["one".into()],
@@ -3038,7 +3192,22 @@ mod scheduling_tests {
     fn stale_planning_results_are_ignored_and_failure_review_reply_cannot_succeed() {
         let (_, mut live, _) = round_fixture(Vec::new());
         let (cancel, _cancelled) = oneshot::channel();
+        live.phase = Phase::Backoff {
+            ticket: 42,
+            retry: Default::default(),
+        };
+        assert!(live.take_decision_retry(43).is_none());
+        assert!(live.take_decision_retry(42).is_some());
+        assert!(live.take_decision_retry(42).is_none());
+        live.phase = Phase::Backoff {
+            ticket: 43,
+            retry: Default::default(),
+        };
+        live.stopping = true;
+        assert!(live.take_decision_retry(43).is_none());
+        live.stopping = false;
         live.phase = Phase::Planning {
+            retry: Default::default(),
             attempt: 7,
             _cancel: cancel,
             bindings: HashMap::new(),
@@ -3047,6 +3216,7 @@ mod scheduling_tests {
             revision_stamp: (0, 0),
         };
         assert!(!live.is_planning(6));
+        assert!(live.take_decision_retry(43).is_none());
         assert!(live.is_planning(7));
         live.stopping = true;
         assert!(!live.is_planning(7));

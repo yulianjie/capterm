@@ -75,6 +75,14 @@ fn main() {
         println!(r#"{{"type":"control_response","response":{{"subtype":"success","request_id":"capterm-context","response":{{"totalTokens":1234,"rawMaxTokens":100000,"categories":[{{"kind":"free","tokens":90000}}]}}}}}}"#);
         return;
     }
+    if mode == "pi-fallback" {
+        assert!(args.windows(2).any(|a|a==["--model","provider/test"]));
+        assert!(input.contains("Build and verify the artifact"));
+        fs::OpenOptions::new().create_new(true).write(true).open(root.join("completed-once")).unwrap();
+        println!(r#"{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"stopReason":"stop"}}}}"#);
+        println!(r#"{{"type":"agent_end"}}"#);
+        return;
+    }
     if mode == "pi-native" {
         let arg = |key| args.iter().position(|arg| arg == key).map(|i| &args[i + 1]);
         assert!(args.iter().any(|arg| arg == "--no-tools"));
@@ -117,6 +125,10 @@ fn main() {
         if mode == "codex-fail" {
             println!(r#"{{"type":"turn.failed","error":{{"message":"unknown delivery"}}}}"#);
             process::exit(7);
+        }
+        if mode == "codex-network" {
+            println!(r#"{{"type":"turn.failed","error":{{"message":"workspace routing discovery failed"}}}}"#);
+            process::exit(1);
         }
         let decision = if mode == "codex-decision" {
             fs::read_to_string(root.join("decision")).unwrap()
@@ -1009,6 +1021,87 @@ async fn run_attempt(
     };
     assert!(store.finish_run(room, &run_id, status, failure));
     Ok(exit)
+}
+
+#[tokio::test]
+async fn network_recovery_uses_a_fresh_decision_and_switches_worker_cli_once() -> Result<()> {
+    use super::recovery::{RetryCli, StartupIssue};
+    let dir = tempfile::tempdir()?;
+    let exe = compile_fixture(dir.path())?;
+    let path = exe.to_string_lossy().into_owned();
+    let choice = CoordinatorChoice {
+        cli: Some(BotCli::Codex),
+        executable: path.clone(),
+        ..Default::default()
+    };
+    let mode = dir.path().join("mode");
+    fs::write(&mode, "codex-network")?;
+    let decide = || async {
+        let (_keep, cancel) = tokio::sync::oneshot::channel();
+        coordinate(
+            &choice,
+            None,
+            "check",
+            "",
+            "",
+            None,
+            &[],
+            None,
+            0,
+            None,
+            |_| {},
+            cancel,
+        )
+        .await
+    };
+    let error = decide().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<StartupIssue>(),
+        Some(&StartupIssue::Network),
+        "{error:#}"
+    );
+    fs::write(&mode, "codex")?;
+    assert!(matches!(
+        decide().await?.1,
+        CoordinatorDecision::Reply { .. }
+    ));
+    let (mut store, room, _, task, child) = scenario(&exe, dir.path())?;
+    store.bots[0].cli = BotCli::Codex;
+    fs::write(&mode, "codex-network")?;
+    for attempt in 0..3 {
+        assert_eq!(
+            run_attempt(&mut store, &room, &task, dir.path()).await?,
+            TaskExit::Exited(1)
+        );
+        let thread = &mut store.conversations[0];
+        let run = thread.runs.last().unwrap();
+        let issue = StartupIssue::classify(&run.diagnostics).unwrap();
+        let (_, switch) = issue.next(attempt, true).unwrap();
+        let run_id = run.id.clone();
+        thread.queue_startup_retry(
+            &task,
+            Some(&run_id),
+            switch.then(|| RetryCli {
+                cli: BotCli::Pi,
+                executable: path.clone(),
+                profile: LOCAL_PROFILE.into(),
+                model: "provider/test".into(),
+            }),
+            "retry",
+        )?;
+        assert!(!thread.ready_to_start(thread.task(&child).unwrap()));
+    }
+    fs::write(&mode, "pi-fallback")?;
+    assert_eq!(
+        run_attempt(&mut store, &room, &task, dir.path()).await?,
+        TaskExit::Exited(0)
+    );
+    assert!(dir.path().join("completed-once").exists());
+    assert!(store.retry_task(&room, &task).is_err());
+    let thread = &store.conversations[0];
+    assert_eq!(thread.runs.len(), 4);
+    assert!(thread.ready_to_start(thread.task(&child).unwrap()));
+    Ok(())
 }
 
 #[tokio::test]

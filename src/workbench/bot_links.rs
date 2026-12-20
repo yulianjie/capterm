@@ -41,7 +41,16 @@ impl Workbench {
             self.settings.resolve_jump_references(&mut profile);
             Some(profile)
         };
-        if !run.matches_binding(bot, profile.as_ref()).ok()? {
+        let routed = run
+            .retry_cli
+            .as_ref()
+            .map(|route| route.worker(bot))
+            .transpose()
+            .ok()?;
+        if !run
+            .matches_binding(routed.as_ref().unwrap_or(bot), profile.as_ref())
+            .ok()?
+        {
             return None;
         }
         Some(LinkOrigin {

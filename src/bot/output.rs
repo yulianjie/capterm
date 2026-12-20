@@ -53,6 +53,7 @@ impl<'a> From<&'a mut AgentOutput> for Output<'a> {
 
 #[derive(Default)]
 struct Completion {
+    work_observed: bool,
     coordinator: bool,
     observed: bool,
     failure: Option<String>,
@@ -137,6 +138,7 @@ impl BotOutputParser {
         if self.stdout.push(bytes, limit, |line| {
             parse_event(cli, completion, &mut output, line);
         }) {
+            completion.work_observed = true;
             diagnostic(
                 &mut output,
                 &format!(
@@ -193,6 +195,17 @@ impl BotOutputParser {
 
     pub(crate) fn failure(&self) -> Option<&str> {
         self.completion.failure.as_deref()
+    }
+
+    pub(crate) fn safe_to_repeat_startup(&self, run: &BotRun) -> bool {
+        self.cli != BotCli::Custom
+            && !self.completion.work_observed
+            && !self.completion.saw_assistant_text
+            && self.completion.seen_actions.is_empty()
+            && (!self.completion.observed || self.failure().is_some())
+            && run.output.trim().is_empty()
+            && run.activity.is_empty()
+            && run.produced_files.is_empty()
     }
 
     pub(super) fn observed_completion(&self) -> bool {
@@ -266,11 +279,43 @@ fn parse_event(cli: BotCli, completion: &mut Completion, output: &mut Output<'_>
     let event = match serde_json::from_slice::<Value>(line) {
         Ok(event) => event,
         Err(_) => {
+            completion.work_observed = true;
             let text = String::from_utf8_lossy(line);
             activity(output, &text);
             diagnostic(output, &text);
             return;
         }
+    };
+    // Even if the activity list is later truncated, commands, partial replies
+    // and unknown events must keep this attempt out of automatic replay.
+    completion.work_observed |= match event["type"].as_str() {
+        Some("item.completed") if cli == BotCli::Codex && event["item"]["type"] == "error" => false,
+        Some(
+            "thread.started" | "turn.started" | "session" | "agent_start" | "turn_start" | "error"
+            | "turn.failed" | "agent_end" | "agent_settled",
+        ) => false,
+        Some("message_start")
+            if event["message"]["content"]
+                .as_array()
+                .is_some_and(Vec::is_empty) =>
+        {
+            false
+        }
+        Some("message_update")
+            if matches!(
+                event["assistantMessageEvent"]["type"].as_str(),
+                Some("start" | "error")
+            ) =>
+        {
+            false
+        }
+        Some("turn_end") if event["message"]["stopReason"] == "error" => false,
+        Some("message_start" | "message_end") => {
+            event["message"]["role"] != "user" && event["message"]["stopReason"] != "error"
+        }
+        Some("system") => event["subtype"] != "init",
+        Some("result") => event["is_error"] != true,
+        _ => true,
     };
     if output.activity.is_some() {
         record_cli_activity(cli, &event, output);
@@ -957,6 +1002,14 @@ fn assistant_text<'a>(
                             completion,
                             &format!("读写范围请求格式无效，{error:#}"),
                         );
+                    }
+                    Err(error)
+                        if serde_json::from_str::<Value>(&line[ACTION_PREFIX.len()..])
+                            .is_ok_and(|v| {
+                                matches!(v["type"].as_str(), Some("delegate" | "assign"))
+                            }) =>
+                    {
+                        set_failure(output, completion, &format!("交接操作格式无效，{error}"))
                     }
                     Err(error) => diagnostic(output, &format!("忽略了无效的任务板操作：{error}")),
                     _ => {}

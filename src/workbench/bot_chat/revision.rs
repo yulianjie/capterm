@@ -49,6 +49,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.retry_stopped_with_cli(room, id, expected, None, window, cx)
+    }
+
+    pub(in crate::workbench) fn retry_stopped_with_cli(
+        &mut self,
+        room: &str,
+        id: &str,
+        expected: &str,
+        route: Option<RetryCli>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         ensure!(!self.bot_runs.contains_key(expected), "原执行仍在运行。");
         let bindings: HashMap<_, _> = self
             .bot_store
@@ -68,7 +80,7 @@ impl Workbench {
                     .find(|r| r.id == room)
                     .context("会话已不存在")?
                     .confirm_stopped(id, expected)?;
-                let bot = store.retry_task(room, id)?;
+                let bot = store.retry_using_cli(room, id, route)?;
                 let binding = bindings
                     .get(&bot)
                     .context("请检查原助手的执行配置")?
@@ -101,7 +113,7 @@ impl Workbench {
             }
             live.rebind_pending(task);
         }
-        self.settle_bot_round(&key, window, cx);
+        self.finish_manual_retry(&key, window, cx)?;
         self.sync_bot_notices(window, cx);
         Ok(())
     }
@@ -180,7 +192,7 @@ impl Workbench {
         room: &BotConversation,
         turn: &MainTurn,
     ) -> Option<&'static str> {
-        if room.archived || room.direct_bot_id.is_some() {
+        if room.archived {
             return None;
         }
         let key = TurnKey::new(&room.id, &turn.id);
@@ -262,6 +274,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.resume_bot_schedule_with_cli(key, None, window, cx)
+    }
+    pub(in crate::workbench) fn resume_bot_schedule_with_cli(
+        &mut self,
+        key: &TurnKey,
+        route: Option<RetryCli>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let room = self
             .bot_store
             .conversations
@@ -274,9 +295,18 @@ impl Workbench {
             .find(|turn| turn.id == key.turn)
             .context("对话轮次已不存在。")?;
         let resume_decision = self.coordinator_resume_label(room, turn).is_some();
+        if let Some(route) = &route {
+            ensure!(resume_decision, "本轮已恢复，请查看最新进度。");
+            let profile = self
+                .bot_store
+                .project(&room.project_id)
+                .map_or_else(|| room.coordinator.profile_id(), |p| p.profile_id.clone());
+            route.coordinator(&room.coordinator, &profile)?;
+        }
         ensure!(
             self.main_turns.get(key).is_none_or(|live| {
-                !live.stopping && !matches!(live.phase, Phase::Planning { .. })
+                !live.stopping
+                    && !matches!(live.phase, Phase::Planning { .. } | Phase::Backoff { .. })
             }),
             "本轮已有主助手决策在执行。"
         );
@@ -299,11 +329,19 @@ impl Workbench {
                     .iter_mut()
                     .find(|r| r.id == key.room)
                     .context("会话已不存在。")?;
+                if let Some(route) = &route {
+                    room.turn_mut(&key.turn)
+                        .context("轮次已不存在")?
+                        .record_event(format!("本轮切换到 {} 继续主助手决策", route.label()), None);
+                }
                 restore_queue_with_decision(room, &key.turn, &bindings, resume_decision)
             },
             cx,
         )?;
         let live = self.main_turns.get_mut(key).unwrap();
+        if let Some(route) = route {
+            live.coordinator_override = Some(route);
+        }
         if let Some(room) = self
             .bot_store
             .conversations
@@ -312,7 +350,9 @@ impl Workbench {
         {
             live.reconcile_withdrawals(room, &key.turn);
         }
-        live.pending.extend(pending);
+        for task in pending {
+            live.rebind_pending(task);
+        }
         live.phase = Phase::Ready;
         if resume_decision
             && live.pending.is_empty()

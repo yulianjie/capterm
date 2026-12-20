@@ -191,6 +191,13 @@ impl Workbench {
         } else if let Err(error) =
             result.and_then(|prepared| self.launch_checked_worker(key, &task, *prepared, cx))
         {
+            if let Some(issue @ StartupIssue::Network) =
+                StartupIssue::before_launch(&format!("{error:#}"))
+                && self.retry_worker_start(key, &task.id, None, issue, cx)
+            {
+                self.settle_bot_round(key, window, cx);
+                return;
+            }
             let missing = self
                 .bot_store
                 .conversations

@@ -411,8 +411,25 @@ impl Workbench {
                 || thread.turns.iter().any(|turn| turn.status.is_running());
             let archived = thread.archived;
             let archive_disabled = !archived && !self.can_archive_bot_room(thread);
+            let routes: Vec<_> = self
+                .bot_store
+                .members(thread)
+                .map(|bot| {
+                    let label = thread
+                        .retries
+                        .workers
+                        .get(&bot.id)
+                        .map_or("未设置", |r| r.cli.label());
+                    (format!("{} · {label}", bot.name), bot.id.clone())
+                })
+                .collect();
+            let main = thread
+                .retries
+                .coordinator
+                .as_ref()
+                .map_or("未设置", |r| r.cli.label());
             icon_tool("bot-thread-options", IconName::Ellipsis, "会话操作", p).dropdown_menu(
-                move |menu, _, _| {
+                move |menu, window, cx| {
                     let id = id.clone();
                     let rename = id.clone();
                     let copy_config = id.clone();
@@ -420,6 +437,39 @@ impl Workbench {
                     let archive = id.clone();
                     let collapse = all_turns.clone();
                     let expand = all_turns.clone();
+                    let menu = if archived {
+                        menu
+                    } else {
+                        let (routes, owner, room) = (routes.clone(), weak.clone(), id.clone());
+                        menu.submenu("失败重试设置", window, cx, move |menu, _, _| {
+                            let thread = room.clone();
+                            let mut menu = menu
+                                .item(menu_action(
+                                    format!("主助手 · {main}"),
+                                    &owner,
+                                    move |view, w, c| {
+                                        view.retry_dialog(&thread, RetryTarget::Coordinator, w, c)
+                                    },
+                                ))
+                                .separator();
+                            for (label, bot) in &routes {
+                                let (thread, bot) = (room.clone(), bot.clone());
+                                menu = menu.item(menu_action(
+                                    label.clone(),
+                                    &owner,
+                                    move |view, w, c| {
+                                        view.retry_dialog(
+                                            &thread,
+                                            RetryTarget::Worker(bot.clone()),
+                                            w,
+                                            c,
+                                        )
+                                    },
+                                ));
+                            }
+                            menu
+                        })
+                    };
                     menu.item(menu_action(
                         "重命名…",
                         &weak,
@@ -726,7 +776,13 @@ impl Workbench {
         let label = self.bot_coordinator_label(&chosen, project);
         let location = self.bot_coordinator_location(&chosen, project);
         let project = project.map(|project| project.id.clone());
-        let fixed_location = project.is_some();
+        let fixed_location =
+            project.is_some() || thread.is_some_and(|r| self.has_live_bot_round(&r.id));
+        let busy = thread.is_some_and(|r| !self.can_change_coordinator(&r.id));
+        let fallback = thread
+            .and_then(|r| r.retries.coordinator.as_ref())
+            .map(|r| r.cli.label())
+            .unwrap_or("未设置");
         let room = thread.map(|r| r.id.clone());
         let weak = cx.weak_entity();
         let distributions = self.wsl_names.clone();
@@ -759,8 +815,24 @@ impl Workbench {
             } else {
                 "选择主助手的运行位置和 CLI"
             })
-            .disabled(thread.is_some_and(|r| r.archived || self.has_live_bot_round(&r.id)))
+            .disabled(thread.is_some_and(|r| r.archived))
             .dropdown_menu(move |menu, window, cx| {
+                let menu = if let Some(id) = &room {
+                    let id = id.clone();
+                    menu.item(menu_action(
+                        format!("主助手备用 CLI · {fallback}…"),
+                        &weak,
+                        move |view, window, cx| {
+                            view.retry_dialog(&id, RetryTarget::Coordinator, window, cx)
+                        },
+                    ))
+                    .separator()
+                } else {
+                    menu
+                };
+                if busy {
+                    return menu.item(PopupMenuItem::label("决策暂停或本轮结束后可切换主助手"));
+                }
                 let mut menu = if fixed_location {
                     coordinator_options(
                         menu.item(PopupMenuItem::label(location.clone())),

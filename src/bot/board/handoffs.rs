@@ -61,6 +61,7 @@ impl BoardTask {
     pub(crate) fn can_publish_evidence(&self) -> bool {
         self.status == TaskStatus::Running
             && self.withdrawn.is_none()
+            && self.recovery.control_error.is_none()
             && !self.has_pending_continuation()
             && !matches!(
                 self.reported_status,
@@ -174,10 +175,35 @@ impl BotConversation {
         }) else {
             return;
         };
+        if status == BotRunStatus::Failed
+            && let Some(problem) = detail
+                .as_ref()
+                .filter(|d| d.starts_with("交接证据核验失败") || d.starts_with("交接操作格式无效"))
+        {
+            task.recovery.control_error = Some(problem.clone());
+            task.recovery.needs_handoff = true;
+        }
+        if status == BotRunStatus::Succeeded
+            && task.recovery.repairing
+            && task.recovery.needs_handoff
+            && !task.has_pending_continuation()
+            && task.recovery.control_error.is_none()
+        {
+            task.recovery.control_error = Some("尚未收到已修正的交接，后续任务仍在等待。".into());
+        }
+        if let Some(reason) = &task.recovery.control_error {
+            task.recovery.manual_only |= task.recovery.repairing;
+            task.recovery.repair = Some(crate::bot::excerpt_head(reason, 1024).into_owned());
+        }
         let question = task.question.as_ref().filter(|q| q.answer.is_none());
         let awaiting_answer = question.is_some();
         let awaiting_worker_answer = question.is_some_and(|q| !q.system);
-        let failure = if status == BotRunStatus::Succeeded && !awaiting_worker_answer {
+        let failure = if status == BotRunStatus::Succeeded
+            && !awaiting_worker_answer
+            && task.recovery.control_error.is_some()
+        {
+            task.recovery.control_error.clone()
+        } else if status == BotRunStatus::Succeeded && !awaiting_worker_answer {
             let label = match task.reported_status {
                 Some(ReportedStatus::Blocked) => Some("助手报告受阻"),
                 Some(ReportedStatus::Failed) => Some("助手报告失败"),
@@ -193,6 +219,12 @@ impl BotConversation {
             None
         };
         if status == BotRunStatus::Succeeded && failure.is_none() {
+            if !task.recovery.needs_handoff {
+                task.recovery.repair = None;
+                task.recovery.rejected_action = None;
+                task.recovery.repairing = false;
+            }
+            task.recovery.attempts = 0;
             if awaiting_answer {
                 task.status = TaskStatus::WaitingUser;
                 task.detail = None;
@@ -231,6 +263,17 @@ impl BotConversation {
             failure.or(detail)
         };
         task.finish(task_status, detail);
+        if task_status == TaskStatus::Failed
+            && let Some(problem) = task.recovery.repair.clone()
+        {
+            let (turn, id, seq) = (task.turn_id.clone(), task.id.clone(), task.seq);
+            if let Some(turn) = self.turn_mut(&turn) {
+                turn.record_event(
+                    format!("#{seq} {problem} · 请复用已有成果，只修正交接或补查请求。"),
+                    Some(id),
+                );
+            }
+        }
         if task_status == TaskStatus::Succeeded {
             self.finish_unconfirmed_handoffs(task_id);
         } else {

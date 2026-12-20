@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "capterm"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

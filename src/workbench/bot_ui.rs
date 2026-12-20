@@ -6,6 +6,8 @@ mod inspector;
 mod navigation;
 mod notices;
 mod project;
+mod retry;
+use retry::RetryTarget;
 mod room;
 mod shell;
 mod task_avatar;
@@ -606,18 +608,44 @@ fn coordinator_action(
     let room = room.map(str::to_owned);
     let project = project.map(str::to_owned);
     menu_action(label, owner, move |view, _, cx| {
-        if room.as_ref().is_some_and(|id| view.has_live_bot_round(id)) {
+        if room
+            .as_ref()
+            .is_some_and(|id| !view.can_change_coordinator(id))
+        {
             return;
         }
+        let held = room.as_ref().is_some_and(|id| view.has_live_bot_round(id));
         let result = view.change_bot_store(
             |store| match (&room, &project) {
                 (None, Some(project)) => store.choose_project_coordinator(project, choice.clone()),
-                _ => store.choose_coordinator(room.as_deref(), choice.clone()),
+                _ => {
+                    if let Some(id) = &room
+                        && let Some(thread) = store.conversations.iter_mut().find(|r| r.id == *id)
+                        && thread.coordinator.cli != choice.cli
+                    {
+                        thread.set_selected_model(
+                            &crate::bot::conversation::ModelRecipient::Coordinator,
+                            None,
+                        )?;
+                        if held {
+                            for turn in &mut thread.turns {
+                                if turn.status.is_running()
+                                    && turn.coordinator_checkpoint().is_some()
+                                {
+                                    Arc::make_mut(turn).model = None;
+                                }
+                            }
+                        }
+                    }
+                    store.choose_coordinator(room.as_deref(), choice.clone())
+                }
             },
             cx,
         );
         if let Err(error) = result {
             view.show_bot_ui_error(error, cx);
+        } else if let Some(id) = &room {
+            view.clear_coordinator_overrides(id);
         }
     })
 }
