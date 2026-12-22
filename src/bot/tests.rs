@@ -2975,6 +2975,192 @@ fn same_bot_in_two_conversations_saves_progress_and_cancellation_independently()
     Ok(())
 }
 
+fn progress(task: &str, message: &str) -> WorkerAction {
+    WorkerAction::Progress {
+        task_id: task.into(),
+        status: ReportedStatus::Working,
+        message: message.into(),
+    }
+}
+
+#[test]
+fn manual_retry_after_progress_does_not_block_another_room_or_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    let worker = local_bot(&mut store, "Worker")?;
+    let reviewer = local_bot(&mut store, "Reviewer")?;
+    let a = store.create_conversation("Experiment")?;
+    let b = store.create_conversation("Other room")?;
+    let (task, first) = start_local_task(&mut store, &a, &worker, "Measure")?;
+    let (other, parallel) = start_local_task(&mut store, &b, &worker, "Build")?;
+    store.apply_worker_action(&a, &first.run_id, &progress(&task, "before interruption"))?;
+    store.finish_run(&a, &first.run_id, BotRunStatus::Cancelled, None);
+    store.save()?;
+    let retry = store.transaction(|s| {
+        s.retry_task(&a, &task)?;
+        s.begin_task(&a, &task, None)
+    })?;
+    // First flush only text. The next flush also carries a new CLI event.
+    store
+        .run_mut(&a, &retry.run_id)
+        .unwrap()
+        .output
+        .push_str("resumed");
+    let save = store.start_checkpoint(runtime.handle())?;
+    let mut parser = BotOutputParser::new(retry.cli);
+    parser.stdout(
+        store.run_mut(&a, &retry.run_id).unwrap(),
+        b"{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"id\":\"cmd\",\"command\":\"test\"}}\n",
+    );
+    store.apply_worker_action(&b, &parallel.run_id, &progress(&other, "other progress"))?;
+    runtime.block_on(save)??;
+    assert!(store.finish_checkpoint());
+    runtime.block_on(store.start_checkpoint(runtime.handle())?)??;
+    assert!(store.finish_checkpoint());
+    let child = store.transaction(|s| {
+        let action = delegate_action(&task, "@Reviewer", "Review measurements");
+        let id = delegated_id(s.apply_worker_action(&a, &retry.run_id, &action)?);
+        s.finish_run(&a, &retry.run_id, BotRunStatus::Succeeded, None);
+        Ok(id)
+    })?;
+    let (mut disk, _guard) = BotStore::open_in(dir.path())?;
+    assert_eq!(disk.conversations[0].task(&child).unwrap().bot_id, reviewer);
+    assert_eq!(
+        disk.conversations[1]
+            .task(&other)
+            .unwrap()
+            .progress
+            .as_deref(),
+        Some("other progress")
+    );
+    let old = disk.run_mut(&a, &first.run_id).unwrap();
+    assert_eq!(old.activity.len(), 1);
+    assert_eq!(old.activity[0].kind, ActivityKind::Report);
+    let new = disk.run_mut(&a, &retry.run_id).unwrap();
+    assert_eq!(new.activity.len(), 1);
+    assert_eq!(new.activity[0].kind, ActivityKind::Command);
+    Ok(())
+}
+
+#[test]
+fn reassignment_and_followup_keep_each_attempts_progress_separate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut store, _lease) = BotStore::open_in(dir.path())?;
+    let first = local_bot(&mut store, "First")?;
+    let next = local_bot(&mut store, "Second")?;
+    let room = store.create_conversation("Reassign")?;
+    let (task, initial) = start_local_task(&mut store, &room, &first, "Inspect")?;
+    store.apply_worker_action(&room, &initial.run_id, &progress(&task, "first report"))?;
+    store.finish_run(&room, &initial.run_id, BotRunStatus::Failed, None);
+    store.save()?;
+    let replacement = store.transaction(|s| {
+        s.reassign_task(&room, &task, &next)?;
+        s.begin_task(&room, &task, None)
+    })?;
+    let session = Uuid::new_v4().to_string();
+    store
+        .run_mut(&room, &replacement.run_id)
+        .unwrap()
+        .session_id = Some(session.clone());
+    store.apply_worker_action(
+        &room,
+        &replacement.run_id,
+        &progress(&task, "second report"),
+    )?;
+    store.finish_run(&room, &replacement.run_id, BotRunStatus::Succeeded, None);
+    store.save()?;
+    let followup = store.transaction(|s| {
+        s.continue_task(&room, &task, "Explain")?;
+        s.begin_task(&room, &task, None)
+    })?;
+    assert!(followup.native.args.contains(&session));
+    store.apply_worker_action(&room, &followup.run_id, &progress(&task, "followup"))?;
+    store.save()?;
+    let saved = BotStore::load_from(&dir.path().join(STATE_FILE), false)?;
+    let runs = &saved.conversations[0].runs;
+    assert_eq!(runs[0].activity.len(), 1);
+    assert!(runs[0].activity[0].text.ends_with("first report"));
+    assert!(runs[1].activity.is_empty());
+    assert_eq!(runs[2].activity.len(), 2);
+    assert!(runs[2].activity[0].text.ends_with("second report"));
+    assert!(runs[2].activity[1].text.ends_with("followup"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_windows_recover_only_the_exited_room_and_allow_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut left, lease) = BotStore::open_in(dir.path())?;
+    let worker = local_bot(&mut left, "Worker")?;
+    local_bot(&mut left, "Review")?;
+    let a = left.create_conversation("First")?;
+    let b = left.create_conversation("Second")?;
+    left.save()?;
+    let (mut right, _guard) = BotStore::open_in(dir.path())?;
+    let (task, first) = left.transaction(|s| start_local_task(s, &a, &worker, "Produce"))?;
+    let (peer, second) = right.transaction(|s| start_local_task(s, &b, &worker, "Unrelated"))?;
+    left.apply_worker_action(&a, &first.run_id, &progress(&task, "interrupted work"))?;
+    right.apply_worker_action(&b, &second.run_id, &progress(&peer, "in flight"))?;
+    let rt = tokio::runtime::Handle::current();
+    let l = left.start_checkpoint(&rt)?;
+    let r = right.start_checkpoint(&rt)?;
+    l.await??;
+    r.await??;
+    left.finish_checkpoint();
+    right.finish_checkpoint();
+    drop((left, lease));
+
+    let (mut reopened, _lease) = BotStore::open_in(dir.path())?;
+    let interrupted = &reopened.conversations[0];
+    assert!(interrupted.needs_exit_check(interrupted.task(&task).unwrap()));
+    assert_eq!(
+        interrupted.task(&task).unwrap().progress.as_deref(),
+        Some("interrupted work")
+    );
+    assert!(reopened.retry_task(&a, &task).is_err());
+    let active = reopened.conversations[1].task(&peer).unwrap();
+    assert_eq!(active.progress.as_deref(), Some("in flight"));
+    assert_eq!(active.status, TaskStatus::Running);
+    let resumed = reopened.transaction(|s| {
+        let room = &mut s.conversations[0];
+        room.confirm_stopped(&task, &first.run_id)?;
+        Arc::make_mut(&mut room.turns[0]).status = BotRunStatus::Running;
+        s.retry_task(&a, &task)?;
+        s.begin_task(&a, &task, None)
+    })?;
+    reopened.apply_worker_action(&a, &resumed.run_id, &progress(&task, "recovered"))?;
+    let flush = reopened.start_checkpoint(&rt)?;
+    right.apply_worker_action(&b, &second.run_id, &progress(&peer, "complete"))?;
+    right.finish_run(&b, &second.run_id, BotRunStatus::Succeeded, None);
+    right.save()?;
+    flush.await??;
+    let review = reopened.transaction(|s| {
+        let action = delegate_action(&task, "@Review", "Check recovered work");
+        let child = delegated_id(s.apply_worker_action(&a, &resumed.run_id, &action)?);
+        s.finish_run(&a, &resumed.run_id, BotRunStatus::Succeeded, None);
+        s.begin_task(&a, &child, None)
+    })?;
+    let prompt = String::from_utf8(review.native.input)?;
+    assert!(prompt.contains("recovered") && !prompt.contains(&peer));
+    reopened.finish_run(&a, &review.run_id, BotRunStatus::Succeeded, None);
+    reopened.save()?;
+    let saved = BotStore::load_from(&dir.path().join(STATE_FILE), false)?;
+    let runs = &saved.conversations[0].runs;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].status, BotRunStatus::Interrupted);
+    assert_eq!(runs[1].status, BotRunStatus::Succeeded);
+    assert_eq!(runs[2].status, BotRunStatus::Succeeded);
+    assert_eq!(
+        saved.conversations[0].tasks[1].parent_task_id(),
+        Some(task.as_str())
+    );
+    let active = saved.conversations[1].task(&peer).unwrap();
+    assert_eq!(active.status, TaskStatus::Succeeded);
+    assert_eq!(active.progress.as_deref(), Some("complete"));
+    Ok(())
+}
+
 #[test]
 fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Result<()> {
     let mut store = BotStore::default();
@@ -3000,7 +3186,12 @@ fn loading_legacy_task_activity_moves_only_older_unanchored_events_once() -> Res
     ];
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(STATE_FILE);
-    serde_json::to_writer(File::create(&path)?, &store)?;
+    let mut legacy = serde_json::to_value(&store)?;
+    legacy["conversations"][0]["runs"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("preserve_prior_activity");
+    serde_json::to_writer(File::create(&path)?, &legacy)?;
     let loaded = BotStore::load_from(&path, false)?;
     let runs = &loaded.conversations[0].runs;
     assert_eq!(runs[0].activity.len(), 1);

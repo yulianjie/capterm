@@ -334,6 +334,10 @@ pub(crate) struct BotRun {
     pub(crate) output: String,
     #[serde(default)]
     pub(crate) diagnostics: String,
+    // A retry starts a separate history. The task's pending retry flags are
+    // consumed at launch, so a later reader cannot infer this from the task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preserve_prior_activity: bool,
     #[serde(default)]
     pub(crate) activity: Vec<BotActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1344,7 +1348,13 @@ impl BotStore {
                 if let Some(id) = run.task_id.as_deref()
                     && !preserved_tasks.contains(id)
                 {
-                    task_runs.entry(id).or_default().push(&mut run.activity);
+                    let history = task_runs.entry(id).or_default();
+                    // An older attempt owns its reports. Moving them on reload
+                    // would look like a concurrent edit of the new activity list.
+                    if run.preserve_prior_activity {
+                        history.clear();
+                    }
+                    history.push(&mut run.activity);
                 }
             }
             // Migrate only older runs. Reordering the latest run's own reports
@@ -2402,13 +2412,14 @@ impl BotStore {
             }
         }
         let mut activity = if let Some(task_id) = task_id.filter(|_| !preserve_task_runs) {
-            BotActivity::take_task_history(
-                conversation
-                    .runs
-                    .iter_mut()
-                    .filter(|run| run.task_id.as_deref() == Some(task_id))
-                    .map(|run| &mut Arc::make_mut(run).activity),
-            )
+            // Ordinary continuations inherit the latest run's task notes. It
+            // already carries earlier notes from this attempt, including those
+            // migrated on load. Never pull in reports from a previous attempt.
+            let previous = conversation
+                .runs
+                .iter_mut()
+                .rfind(|run| run.task_id.as_deref() == Some(task_id));
+            BotActivity::take_task_history(previous.map(|run| &mut Arc::make_mut(run).activity))
         } else {
             Vec::new()
         };
@@ -2436,6 +2447,7 @@ impl BotStore {
             prompt,
             output: String::new(),
             diagnostics: String::new(),
+            preserve_prior_activity: preserve_task_runs,
             activity,
             board_snapshot_size,
             status: BotRunStatus::Running,
