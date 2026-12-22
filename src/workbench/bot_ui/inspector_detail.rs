@@ -420,7 +420,7 @@ impl Workbench {
             .bg(p.base);
         let body = match tab {
             DetailTab::Calls => body.children(task_timeline(record, self.settings.bot_stream_replies).into_iter().enumerate().map(|(index, entry)| {
-                row()
+                let line = row()
                     .w_full()
                     .flex_shrink_0()
                     .min_h(px(25.))
@@ -437,7 +437,11 @@ impl Workbench {
                         )
                         .w(px(58.))
                         .flex_shrink_0(),
-                    )
+                    );
+                if let Some((run, event)) = entry.command {
+                    return line.child(self.bot_command_row("inspector", run, event, p, cx));
+                }
+                line
                     .child(div().flex_shrink_0().mt(px(2.)).child(icon(
                         entry.glyph,
                         13.,
@@ -447,16 +451,13 @@ impl Workbench {
                         col().min_w_0().flex_1().overflow_hidden()
                         .child(copyable_text(
                             ("bot-detail-call", index),
-                            if entry.command { "复制命令" } else { "复制文本" },
+                            "复制文本",
                             entry.text,
-                            |text| (if entry.command { panel_mono(text, 11.5, p.ink) }
-                                else { panel_text(text, 12., p.muted) })
+                            |text| panel_text(text, 12., p.muted)
                                 .w_full().flex_shrink_0().whitespace_normal().line_height(px(18.)),
                         ))
                         .when_some(entry.duration, |el, seconds| {
-                        let duration = if entry.running && entry.command {
-                            panel_duration(seconds as u64)
-                        } else if seconds < 1. {
+                        let duration = if seconds < 1. {
                             format!("{seconds:.1} 秒")
                         } else if seconds < 60. {
                             format!("{seconds:.0} 秒")
@@ -818,29 +819,29 @@ fn panel_log(state: &Rc<InspectorState>, text: &str, p: Palette) -> Div {
         )
 }
 
-struct TimelineEntry {
+struct TimelineEntry<'a> {
     at: Option<u64>,
     glyph: IconName,
     text: String,
-    command: bool,
+    command: Option<(&'a BotRun, &'a BotActivity)>,
     running: bool,
     duration: Option<f64>,
 }
 
-impl TimelineEntry {
+impl TimelineEntry<'_> {
     fn new(at: Option<u64>, glyph: IconName, text: String) -> Self {
         Self {
             at,
             glyph,
             text,
-            command: false,
+            command: None,
             running: false,
             duration: None,
         }
     }
 }
 
-fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntry> {
+fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntry<'_>> {
     let runs = record.room.runs.iter().filter(|run| match record.kind {
         HistoryKind::Task(task) => run.task_id.as_deref() == Some(task.id.as_str()),
         HistoryKind::Legacy(legacy) => run.id == legacy.id,
@@ -932,29 +933,15 @@ fn task_timeline(record: HistoryRecord<'_>, streaming: bool) -> Vec<TimelineEntr
                     ActivityKind::Handoff => IconName::ArrowRightLeft,
                 }
             };
-            let command = kind == ActivityKind::Command;
-            let text = if command {
-                event
-                    .text
-                    .trim_start_matches("命令：")
-                    .trim_start_matches("$ ")
-                    .to_owned()
-            } else {
-                event.text.clone()
-            };
             entries.push(TimelineEntry {
                 at: Some(event.at),
                 glyph,
-                text,
-                command,
+                text: event.text.clone(),
+                command: (kind == ActivityKind::Command).then_some((run, event)),
                 running,
                 duration: event
                     .duration_seconds
-                    .filter(|duration| duration.is_finite() && *duration > 0.)
-                    .or_else(|| {
-                        (running && command)
-                            .then(|| crate::config::sync_time().saturating_sub(event.at) as f64)
-                    }),
+                    .filter(|duration| duration.is_finite() && *duration > 0.),
             });
         }
     }

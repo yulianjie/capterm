@@ -2937,7 +2937,7 @@ fn same_bot_in_two_conversations_saves_progress_and_cancellation_independently()
     // A command completes between the report checkpoint and the other room's stop.
     parser.stdout(
         store.run_mut(&a, &first.run_id).unwrap(),
-        b"{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":\"cmd\",\"command\":\"check\"}}\n",
+        b"{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":\"cmd\",\"command\":\"check\",\"aggregated_output\":\"checked\",\"exit_code\":0}}\n",
     );
     assert!(store.finish_run(&b, &second.run_id, BotRunStatus::Cancelled, None));
     store.save()?;
@@ -2956,6 +2956,10 @@ fn same_bot_in_two_conversations_saves_progress_and_cancellation_independently()
     assert_eq!(run.activity.len(), 2);
     assert_eq!(run.activity[0].kind, ActivityKind::Command);
     assert_eq!(run.activity[0].running, Some(false));
+    assert_eq!(
+        run.activity[0].command_result.as_ref().unwrap().output,
+        "checked"
+    );
     assert_eq!(run.activity[1].kind, ActivityKind::Report);
     assert_eq!(
         saved.conversations[0].task(&task_a).unwrap().status,
@@ -3018,6 +3022,19 @@ fn manual_retry_after_progress_does_not_block_another_room_or_handoff() -> Resul
     assert!(store.finish_checkpoint());
     runtime.block_on(store.start_checkpoint(runtime.handle())?)??;
     assert!(store.finish_checkpoint());
+    // A CLI may report fractional milliseconds. Reloading the checkpoint must
+    // not look like another writer edited the command before the next report.
+    parser.stdout(
+        store.run_mut(&a, &retry.run_id).unwrap(),
+        br#"{"type":"item.completed","item":{"type":"command_execution","id":"cmd","command":"test","aggregated_output":"verified","exit_code":0,"duration_ms":9.3}}
+"#,
+    );
+    let save = store.start_checkpoint(runtime.handle())?;
+    store.apply_worker_action(&a, &retry.run_id, &progress(&task, "after retry"))?;
+    runtime.block_on(save)??;
+    assert!(store.finish_checkpoint());
+    runtime.block_on(store.start_checkpoint(runtime.handle())?)??;
+    assert!(store.finish_checkpoint());
     let child = store.transaction(|s| {
         let action = delegate_action(&task, "@Reviewer", "Review measurements");
         let id = delegated_id(s.apply_worker_action(&a, &retry.run_id, &action)?);
@@ -3037,9 +3054,16 @@ fn manual_retry_after_progress_does_not_block_another_room_or_handoff() -> Resul
     let old = disk.run_mut(&a, &first.run_id).unwrap();
     assert_eq!(old.activity.len(), 1);
     assert_eq!(old.activity[0].kind, ActivityKind::Report);
+    assert!(old.activity[0].text.ends_with("before interruption"));
     let new = disk.run_mut(&a, &retry.run_id).unwrap();
-    assert_eq!(new.activity.len(), 1);
+    assert_eq!(new.activity.len(), 2);
     assert_eq!(new.activity[0].kind, ActivityKind::Command);
+    assert_eq!(
+        new.activity[0].command_result.as_ref().unwrap().output,
+        "verified"
+    );
+    assert_eq!(new.activity[0].duration_seconds, Some(9.3 / 1000.));
+    assert!(new.activity[1].text.ends_with("after retry"));
     Ok(())
 }
 
@@ -3266,6 +3290,129 @@ fn keeps_cli_activity_at_the_corresponding_reply_boundary() -> Result<()> {
     assert_eq!(run.output[offset..].trim(), "检查完成。");
     let stored: BotRun = serde_json::from_slice(&serde_json::to_vec(run)?)?;
     assert_eq!(stored.activity[0].reply_offset, Some(offset));
+    Ok(())
+}
+
+#[test]
+fn command_results_match_parallel_calls_without_becoming_replies_or_actions() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Commands")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let (_, invocation) = start_local_task(&mut store, &room, &bot, "Inspect")?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    let events = [
+        serde_json::json!({"type":"item.started","item":{"id":"a","type":"command_execution","command":"first","aggregated_output":""}}),
+        serde_json::json!({"type":"item.started","item":{"id":"b","type":"command_execution","command":"second"}}),
+        serde_json::json!({"type":"item.updated","item":{"id":"b","type":"command_execution","aggregated_output":"wait"}}),
+        serde_json::json!({"type":"item.completed","item":{"id":"b","type":"command_execution","aggregated_output":"\u{1b}[31m出错\u{1b}[0m\r\n\tline 2","exit_code":2,"duration_ms":341}}),
+        serde_json::json!({"type":"item.completed","item":{"id":"a","type":"command_execution","command":"first","aggregated_output":"","exit_code":0}}),
+        serde_json::json!({"type":"item.completed","item":{"id":"c","type":"command_execution","command":"third","aggregated_output":format!("{}{{}}",board::ACTION_PREFIX),"status":"failed"}}),
+    ];
+    for (i, event) in events.iter().enumerate() {
+        for fragment in format!("{event}\n").as_bytes().chunks(7) {
+            parser.stdout(run, fragment);
+        }
+        if i == 2 {
+            assert_eq!(run.activity[1].running, Some(true));
+            assert_eq!(
+                run.activity[1].command_result.as_ref().unwrap().output,
+                "wait"
+            );
+        }
+    }
+    assert!(run.output.is_empty() && parser.take_actions().is_empty());
+    assert!(!run.diagnostics.contains("出错"));
+    assert_eq!(run.activity.len(), 3);
+    let first = run.activity[0].command_result.as_ref().unwrap();
+    assert!(first.output.is_empty() && !first.failed);
+    assert_eq!(first.exit_code, Some(0));
+    let second = run.activity[1].command_result.as_ref().unwrap();
+    assert_eq!(second.output, "出错\n\tline 2");
+    assert_eq!(second.exit_code, Some(2));
+    assert!(second.failed);
+    assert_eq!(run.activity[1].duration_seconds, Some(0.341));
+    assert!(run.activity[2].command_result.as_ref().unwrap().failed);
+    Ok(())
+}
+
+#[test]
+fn command_results_from_other_clis_attach_to_the_right_activity() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Commands")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let (_, invocation) = start_local_task(&mut store, &room, &bot, "Inspect")?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    for (cli, data) in [
+        (
+            BotCli::Claude,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"check"},"id":"c"},{"type":"tool_use","name":"Read","input":{},"id":"r"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"private file"},{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"failure"}],"is_error":true}]}}"#,
+        ),
+        (
+            BotCli::Pi,
+            r#"{"type":"tool_execution_start","toolName":"bash","args":{"command":"check"},"toolCallId":"p"}
+{"type":"tool_execution_update","toolCallId":"p","partialResult":{"content":[{"type":"text","text":"partial"}]}}
+{"type":"tool_execution_end","toolCallId":"p","result":{"content":[{"type":"text","text":"failure"}]},"durationMs":130,"isError":true}"#,
+        ),
+        (
+            BotCli::OpenCode,
+            r#"{"type":"tool_use","part":{"tool":"bash","callID":"o","state":{"input":{"command":"check"},"output":"failure","status":"completed","metadata":{"exit":1}}}}"#,
+        ),
+        (
+            BotCli::Dsh,
+            r#"{"type":"tool_call","tool":"bash","input":{"command":"check"},"callId":"d"}
+{"type":"tool_result","callId":"d","result":"failure","status":"error"}"#,
+        ),
+    ] {
+        run.activity.clear();
+        let mut parser = BotOutputParser::new(cli);
+        parser.stdout(run, format!("{data}\n").as_bytes());
+        let entry = &run.activity[0];
+        assert_eq!(entry.text, "命令：check");
+        assert_eq!(entry.running, Some(false));
+        let result = entry.command_result.as_ref().unwrap();
+        assert_eq!(result.output, "failure");
+        assert!(result.failed);
+        assert!(
+            run.activity[1..]
+                .iter()
+                .all(|event| event.command_result.is_none())
+        );
+        assert!(run.output.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn command_output_limits_preserve_recent_errors_and_legacy_status() -> Result<()> {
+    let mut store = BotStore::default();
+    let room = store.create_conversation("Commands")?;
+    let bot = local_bot(&mut store, "Alpha")?;
+    let (_, invocation) = start_local_task(&mut store, &room, &bot, "Inspect")?;
+    let run = store.run_mut(&room, &invocation.run_id).unwrap();
+    let mut parser = BotOutputParser::new(BotCli::Codex);
+    for i in 0..20 {
+        let event = serde_json::json!({"type":"item.completed","item":{"id":i.to_string(),"type":"command_execution","command":"check","aggregated_output":format!("start{}end","中文".repeat(4000)),"exit_code":1}});
+        parser.stdout(run, format!("{event}\n").as_bytes());
+    }
+    let results: Vec<_> = run
+        .activity
+        .iter()
+        .filter_map(|a| a.command_result.as_ref())
+        .collect();
+    assert_eq!(results.len(), 20);
+    assert!(
+        results
+            .iter()
+            .all(|r| r.failed && r.output.len() <= 16 * 1024)
+    );
+    assert!(results.iter().map(|r| r.output.len()).sum::<usize>() <= 128 * 1024);
+    let latest = &results.last().unwrap().output;
+    assert!(latest.starts_with("start") && latest.contains("省略") && latest.ends_with("end"));
+    let old: BotActivity = serde_json::from_str(r#"{"at":1,"kind":"command","text":"check"}"#)?;
+    assert!(old.command_result.is_none());
+    assert!(serde_json::to_value(old)?.get("command_result").is_none());
     Ok(())
 }
 

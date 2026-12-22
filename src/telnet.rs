@@ -1,15 +1,21 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::config::DEFAULT_TERMINAL_TYPE;
 use crate::ssh::{ShellCommand, ShellEvent};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Some consoles drop input when a paste fills their small line editor FIFO.
+// Keep reading replies and negotiating options between writes.
+const INPUT_CHUNK: usize = 96;
+const INPUT_PAUSE: Duration = Duration::from_millis(10);
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -66,6 +72,8 @@ async fn run(
     deadline: Duration,
 ) -> Result<()> {
     let mut received = [0; 16 * 1024];
+    let mut pending = VecDeque::new();
+    let mut next_write = Instant::now();
     loop {
         let (output, writes) = tokio::select! {
             read = stream.read(&mut received) => {
@@ -76,11 +84,27 @@ async fn run(
                 session.receive(&received[..count])
             }
             command = commands.recv() => match command {
-                Some(ShellCommand::Input(bytes)) => session.input(&bytes),
+                Some(ShellCommand::Input(bytes)) => {
+                    if pending.is_empty() && bytes.len() <= INPUT_CHUNK {
+                        session.input(&bytes)
+                    } else {
+                        pending.push_back(PendingInput::new(bytes));
+                        continue;
+                    }
+                }
                 Some(ShellCommand::Resize { columns, rows }) => {
                     (Vec::new(), session.resize(columns, rows))
                 }
                 Some(ShellCommand::Close) | None => break,
+            },
+            _ = sleep_until(next_write), if !pending.is_empty() => {
+                let input = pending.front_mut().unwrap();
+                let chunk = input.next(&session);
+                if input.offset == input.bytes.len() {
+                    pending.pop_front();
+                }
+                next_write = Instant::now() + INPUT_PAUSE;
+                chunk
             },
             _ = events.closed() => break,
         };
@@ -94,6 +118,40 @@ async fn run(
         }
     }
     Ok(())
+}
+
+struct PendingInput {
+    bytes: Vec<u8>,
+    offset: usize,
+    allow_echo: bool,
+}
+
+impl PendingInput {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            allow_echo: !bytes.contains(&0x1b),
+            bytes,
+            offset: 0,
+        }
+    }
+
+    fn next(&mut self, session: &Telnet) -> (Vec<u8>, Vec<u8>) {
+        let start = self.offset;
+        let mut end = (start + INPUT_CHUNK).min(self.bytes.len());
+        // Keep CRLF together for NVT conversion, and don't split UTF-8 on echo.
+        if self.bytes.get(end) == Some(&b'\n') && self.bytes[end - 1] == b'\r' {
+            end -= 1;
+        } else {
+            for _ in 0..3 {
+                if !matches!(self.bytes.get(end), Some(0x80..=0xbf)) {
+                    break;
+                }
+                end -= 1;
+            }
+        }
+        self.offset = end;
+        session.encode_input(&self.bytes[start..end], self.allow_echo)
+    }
 }
 
 #[derive(Default)]
@@ -230,10 +288,14 @@ impl Telnet {
     }
 
     fn input(&self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        self.encode_input(bytes, !bytes.contains(&0x1b))
+    }
+
+    fn encode_input(&self, bytes: &[u8], allow_echo: bool) -> (Vec<u8>, Vec<u8>) {
         let mut echo = Vec::new();
         let mut data = Vec::with_capacity(bytes.len());
         let binary = self.local_options[BINARY as usize];
-        let echo_local = !self.remote_options[ECHO as usize] && !bytes.contains(&0x1b);
+        let echo_local = !self.remote_options[ECHO as usize] && allow_echo;
         let mut bytes = bytes.iter().copied().peekable();
         while let Some(byte) = bytes.next() {
             if !binary && matches!(byte, b'\r' | b'\n') {
@@ -294,6 +356,63 @@ fn escape_byte(bytes: &mut Vec<u8>, byte: u8) {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn paste_chunks_keep_utf8_crlf_and_bracketed_echo_intact() {
+        let session = Telnet::new(80, 25);
+        for tail in ["\r\nlast", "🌍end", "界\n", "\x1b[201~"] {
+            let bytes = format!("{}{tail}", "a".repeat(INPUT_CHUNK - 1)).into_bytes();
+            let expected = session.input(&bytes);
+            let mut input = PendingInput::new(bytes);
+            let (mut echo, mut wire) = (Vec::new(), Vec::new());
+            while input.offset < input.bytes.len() {
+                let (text, data) = input.next(&session);
+                assert!(std::str::from_utf8(&text).is_ok());
+                assert!(std::str::from_utf8(&data).is_ok());
+                echo.extend(text);
+                wire.extend(data);
+            }
+            assert_eq!((echo, wire), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn long_paste_allows_negotiation_before_enter_and_preserves_every_byte() -> Result<()> {
+        let deadline = Duration::from_secs(5);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stream = connect("127.0.0.1", listener.local_addr()?.port(), deadline).await?;
+        let (mut peer, _) = listener.accept().await?;
+        let (commands, mut events) = shell(stream, 80, 24, deadline);
+        let mut paste = "echo 中文".repeat(200).into_bytes();
+        paste.extend(b"\r\nlast\xff");
+        let (echo, mut expected) = Telnet::new(80, 24).input(&paste);
+        expected.extend(b"\r\n");
+        commands.send(ShellCommand::Input(paste)).unwrap();
+        commands.send(ShellCommand::Input(vec![b'\r'])).unwrap();
+        timeout(deadline, async {
+            let mut wire = vec![0; expected.len() + 3];
+            peer.read_exact(&mut wire[..1]).await?;
+            peer.write_all(&[IAC, DO, SUPPRESS_GO_AHEAD]).await?;
+            peer.read_exact(&mut wire[1..]).await?;
+            let reply = wire
+                .windows(3)
+                .position(|w| w == [IAC, WILL, SUPPRESS_GO_AHEAD])
+                .unwrap();
+            assert!(reply < expected.len() - 2, "paste sent in a single burst");
+            wire.drain(reply..reply + 3);
+            assert_eq!(wire, expected);
+            let mut received = Vec::new();
+            while received.len() < echo.len() + 2 {
+                let Some(ShellEvent::Output(bytes)) = events.recv().await else {
+                    panic!("missing local echo")
+                };
+                received.extend(bytes);
+            }
+            assert_eq!(received, [echo, b"\r\n".to_vec()].concat());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn negotiates_and_transfers_data_over_tcp() -> Result<()> {

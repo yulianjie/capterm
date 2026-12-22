@@ -1,4 +1,3 @@
-use super::cards::flow_activity_lines;
 use super::viewport::{Rows, Viewport};
 use super::*;
 use crate::bot::conversation::TurnEventKind;
@@ -1896,11 +1895,11 @@ impl Workbench {
                                     }),
                             )
                             .when(activity_open, |card| {
-                                card.child(flow_activity_lines(
+                                card.child(self.flow_activity_lines(
                                     &activity_key,
                                     activity.collect(),
                                     true,
-                                    run.status.is_running(),
+                                    run,
                                     p,
                                     cx,
                                 ))

@@ -12,7 +12,6 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> Div {
         let key = format!("run-{}-inline-activity-{index}", run.id);
-        let open = self.flow_pref(&key, false);
         let running =
             run.status.is_running() && entries.iter().any(|event| event.running == Some(true));
         let commands = entries
@@ -24,36 +23,30 @@ impl Workbench {
             .filter(|event| flow_activity_kind(event) == ActivityKind::File)
             .count();
         let tools = entries.len() - commands - files;
+        let open = self.flow_pref(&key, (1..=3).contains(&commands) && entries.len() <= 6);
+        let show_footer = open && entries.len() > 6;
         let summary = [
-            (
-                commands,
+            (files > 0).then(|| format!("编辑了 {files} 个文件")),
+            (commands > 0).then(|| {
                 if running {
-                    "条命令（执行中）"
+                    format!("{commands} 条命令（执行中）")
                 } else {
-                    "条命令"
-                },
-            ),
-            (files, "个文件变更"),
-            (tools, "次工具调用"),
+                    format!("执行了 {commands} 条命令")
+                }
+            }),
+            (tools > 0).then(|| format!("调用了 {tools} 次工具")),
         ]
         .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, label)| format!("{count} {label}"))
+        .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-        const PREVIEW_LIMIT: usize = 3;
-        let summary = if !open && commands > PREVIEW_LIMIT {
-            format!("最近 {PREVIEW_LIMIT} / {summary}")
-        } else {
-            summary
-        };
         let visible = if open {
             entries
         } else {
             entries
                 .into_iter()
-                .filter(|event| flow_activity_kind(event) == ActivityKind::Command)
-                .skip(commands.saturating_sub(PREVIEW_LIMIT))
+                .filter(|event| running && event.running == Some(true))
+                .take(3)
                 .collect()
         };
         let toggle = key.clone();
@@ -63,7 +56,7 @@ impl Workbench {
             .ghost()
             .w_full()
             .h(px(28.))
-            .px(px(8.))
+            .px(px(4.))
             .cursor_pointer()
             .accessibility_label(format!("{summary}，{action}"))
             .on_click(cx.listener(move |view, _, _, cx| {
@@ -83,23 +76,13 @@ impl Workbench {
                         13.,
                         if running { p.accent } else { p.dim },
                     ))
-                    .child(muted(summary, p).flex_1().min_w_0().truncate())
                     .child(
-                        div()
-                            .flex_shrink_0()
+                        muted(summary, p)
                             .text_size(ui_text(12.))
-                            .text_color(p.accent)
-                            .child(action),
+                            .min_w_0()
+                            .truncate(),
                     )
-                    .child(icon(
-                        if open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        },
-                        12.,
-                        p.accent,
-                    )),
+                    .child(flow_chevron(open, p)),
             );
         col()
             .min_w_0()
@@ -110,16 +93,9 @@ impl Workbench {
                     .child(header),
             )
             .when(!visible.is_empty(), |body| {
-                body.child(flow_activity_lines(
-                    &key,
-                    visible,
-                    open,
-                    run.status.is_running(),
-                    p,
-                    cx,
-                ))
+                body.child(self.flow_activity_lines(&key, visible, false, run, p, cx))
             })
-            .when(open, |body| {
+            .when(show_footer, |body| {
                 body.child(
                     row().child(
                         flow_link(
@@ -512,12 +488,12 @@ impl Workbench {
                         )
                     },
                 )
-                .when(show_all && entry_count > 0, |card| {
-                    card.child(flow_activity_lines(
+                .when_some(run.filter(|_| show_all && entry_count > 0), |card, run| {
+                    card.child(self.flow_activity_lines(
                         &card_id,
                         entries.collect(),
                         true,
-                        false,
+                        run,
                         p,
                         cx,
                     ))
@@ -609,12 +585,12 @@ impl Workbench {
                     })
                     .child(muted(flow_task_elapsed(task, run), p).flex_shrink_0()),
             )
-            .when(last.is_some(), |card| {
-                card.child(flow_activity_lines(
+            .when_some(run.filter(|_| last.is_some()), |card, run| {
+                card.child(self.flow_activity_lines(
                     &card_id,
                     flow_work_entries(entries, show_all),
                     show_all,
-                    running && run.is_some_and(|r| r.status.is_running()),
+                    run,
                     p,
                     cx,
                 ))
@@ -1355,96 +1331,98 @@ fn flow_work_entries<'a>(
     preview
 }
 
-pub(super) fn flow_activity_lines(
-    id: &str,
-    entries: Vec<&BotActivity>,
-    timeline: bool,
-    live: bool,
-    p: Palette,
-    cx: &Context<Workbench>,
-) -> Div {
-    col()
-        .border_t_1()
-        .border_color(p.line)
-        .bg(p.base.opacity(0.5))
-        .py(px(3.))
-        .children(entries.into_iter().enumerate().map(|(index, event)| {
-            let kind = flow_activity_kind(event);
-            let running = live && event.running == Some(true);
-            let icon_name = if running {
-                IconName::LoaderCircle
-            } else {
-                match kind {
-                    ActivityKind::Command => IconName::Terminal,
-                    ActivityKind::File => IconName::FileText,
-                    ActivityKind::Tool => IconName::Wrench,
-                    ActivityKind::Report => IconName::MessageSquareText,
-                    ActivityKind::Handoff => IconName::ArrowRightLeft,
-                    ActivityKind::Note => IconName::Info,
+impl Workbench {
+    pub(super) fn flow_activity_lines(
+        &self,
+        id: &str,
+        entries: Vec<&BotActivity>,
+        timeline: bool,
+        run: &BotRun,
+        p: Palette,
+        cx: &Context<Workbench>,
+    ) -> Div {
+        col()
+            .border_l_1()
+            .border_color(p.line)
+            .ml(px(14.))
+            .py(px(3.))
+            .children(entries.into_iter().enumerate().map(|(index, event)| {
+                let kind = flow_activity_kind(event);
+                let running = run.status.is_running() && event.running == Some(true);
+                let line = row()
+                    .id(format!("{id}-entry-row-{index}"))
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .min_h(px(24.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .when(timeline, |row| {
+                        row.child(
+                            muted(flow_time(event.at, "%H:%M:%S").unwrap_or_default(), p)
+                                .w(px(52.))
+                                .mt(px(4.))
+                                .flex_shrink_0(),
+                        )
+                    });
+                if kind == ActivityKind::Command {
+                    return line.child(self.bot_command_row("transcript", run, event, p, cx));
                 }
-            };
-            let duration = event
-                .duration_seconds
-                .filter(|seconds| seconds.is_finite() && *seconds >= 0.)
-                .map(|seconds| {
-                    if running {
-                        format!("{:02}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
-                    } else if seconds < 1. {
-                        format!("{seconds:.1} 秒")
-                    } else {
-                        flow_long_elapsed(0, Some(seconds as u64))
+                let icon_name = if running {
+                    IconName::LoaderCircle
+                } else {
+                    match kind {
+                        ActivityKind::Command => IconName::Terminal,
+                        ActivityKind::File => IconName::FileText,
+                        ActivityKind::Tool => IconName::Wrench,
+                        ActivityKind::Report => IconName::MessageSquareText,
+                        ActivityKind::Handoff => IconName::ArrowRightLeft,
+                        ActivityKind::Note => IconName::Info,
                     }
-                })
-                .or_else(|| running.then(|| flow_elapsed(event.at, None)));
-            let text = flow_activity_text(event);
-            let displayed = if timeline {
-                text
-            } else {
-                text.lines().next().unwrap_or_default()
-            };
-            row()
-                .id(format!("{id}-entry-row-{index}"))
-                .px(px(10.))
-                .gap(px(8.))
-                .min_h(px(24.))
-                .flex_shrink_0()
-                .when(!timeline, |row| {
-                    row.tooltip(bot_text_tooltip(text.to_owned()))
-                })
-                .when(timeline, |row| {
-                    row.child(
-                        muted(flow_time(event.at, "%H:%M:%S").unwrap_or_default(), p)
-                            .w(px(52.))
-                            .flex_shrink_0(),
-                    )
-                })
-                .child(bot_state_icon(
-                    icon_name,
-                    13.,
-                    if running { p.accent } else { p.muted },
-                ))
-                .child(copyable_display_text(
-                    format!("{id}-entry-{index}"),
-                    if kind == ActivityKind::Command {
-                        "复制命令"
-                    } else {
-                        "复制文本"
-                    },
-                    displayed.to_owned(),
-                    text.to_owned(),
-                    |text| {
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(ui_text(12.))
-                            .text_color(if running { p.ink } else { p.muted })
-                            .when(kind == ActivityKind::Command, |text| {
-                                text.font_family(Theme::global(cx).mono_font_family.clone())
-                            })
-                            .when(!timeline, |text| text.truncate())
-                            .child(text)
-                    },
-                ))
-                .children(duration.map(|time| muted(time, p).flex_shrink_0()))
-        }))
+                };
+                let duration = event
+                    .duration_seconds
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.)
+                    .map(|seconds| {
+                        if running {
+                            format!("{:02}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+                        } else if seconds < 1. {
+                            format!("{seconds:.1} 秒")
+                        } else {
+                            flow_long_elapsed(0, Some(seconds as u64))
+                        }
+                    })
+                    .or_else(|| running.then(|| flow_elapsed(event.at, None)));
+                let text = flow_activity_text(event);
+                let displayed = if timeline {
+                    text
+                } else {
+                    text.lines().next().unwrap_or_default()
+                };
+                line.items_center()
+                    .when(!timeline, |row| {
+                        row.tooltip(bot_text_tooltip(text.to_owned()))
+                    })
+                    .child(bot_state_icon(
+                        icon_name,
+                        13.,
+                        if running { p.accent } else { p.muted },
+                    ))
+                    .child(copyable_display_text(
+                        format!("{id}-entry-{index}"),
+                        "复制文本",
+                        displayed.to_owned(),
+                        text.to_owned(),
+                        |text| {
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(ui_text(12.))
+                                .text_color(if running { p.ink } else { p.muted })
+                                .when(!timeline, |text| text.truncate())
+                                .child(text)
+                        },
+                    ))
+                    .children(duration.map(|time| muted(time, p).flex_shrink_0()))
+            }))
+    }
 }

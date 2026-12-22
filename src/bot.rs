@@ -439,6 +439,15 @@ pub(crate) enum ActivityKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CommandResult {
+    pub(crate) output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) failed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotActivity {
     #[serde(default)]
     pub(crate) kind: ActivityKind,
@@ -448,6 +457,8 @@ pub(crate) struct BotActivity {
     pub(crate) running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reply_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command_result: Option<CommandResult>,
     #[serde(skip)]
     source_id: Option<String>,
     pub(crate) at: u64,
@@ -469,6 +480,7 @@ impl BotActivity {
             duration_seconds: None,
             running: None,
             reply_offset: None,
+            command_result: None,
             source_id: None,
         }
     }

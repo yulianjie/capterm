@@ -1,6 +1,6 @@
 [package]
 name = "capterm"
-version = "0.2.35"
+version = "0.2.36"
 edition = "2024"
 rust-version = "1.95"
 description = "Native terminal and agent workbench with SSH, SFTP and host monitoring"
@@ -43,7 +43,9 @@ russh = { version = "=0.65.1", default-features = false, features = ["ring", "rs
 russh-sftp = "=3.0.1"
 semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# Bot checkpoints compare the in-memory snapshot with reloaded JSON. Even a
+# one-bit change to a command duration looks like a conflicting activity edit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 sha2 = "0.11"
 similar = "2"

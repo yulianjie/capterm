@@ -12,12 +12,14 @@ type Invoke = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
 #[derive(Clone)]
 enum BotSearchText {
+    Room(String),
     Turn(std::sync::Arc<crate::bot::conversation::MainTurn>, bool),
     Run(std::sync::Arc<crate::bot::BotRun>),
 }
 impl BotSearchText {
     fn as_str(&self) -> &str {
         match self {
+            Self::Room(ids) => ids,
             Self::Turn(t, true) => &t.reply,
             Self::Turn(t, false) => &t.prompt,
             Self::Run(r) => &r.output,
@@ -524,7 +526,7 @@ impl Workbench {
                 .map_or("默认项目", |project| project.name.as_str());
             let state = if r.archived { "已归档" } else { "会话" };
             let context = format!("{project} · {state}");
-            entries.push(Choice::new(
+            let mut choice = Choice::new(
                 r.title.clone(),
                 context.clone(),
                 if r.archived {
@@ -533,7 +535,13 @@ impl Workbench {
                     IconName::MessageSquare
                 },
                 move |v, w, c| v.select_bot_thread(rid.clone(), w, c),
-            ));
+            );
+            choice.search_body = Some(BotSearchText::Room(format!(
+                "{} {}",
+                r.id,
+                r.native_session_id().unwrap_or_default()
+            )));
+            entries.push(choice);
             for t in &r.tasks {
                 let (rid, id) = (r.id.clone(), t.id.clone());
                 entries.push(Choice::new(

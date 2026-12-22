@@ -13,7 +13,79 @@ struct MentionOption {
     member: bool,
 }
 
+fn referenced_room<'a>(
+    rooms: &'a [BotConversation],
+    current: Option<&BotConversation>,
+    draft: &str,
+) -> Option<&'a BotConversation> {
+    if draft.len() < 36 || draft.contains("\n\n引用的会话记录") {
+        return None;
+    }
+    draft
+        .split(|ch: char| !ch.is_ascii_hexdigit() && ch != '-')
+        .filter(|word| word.len() == 36)
+        .find_map(|id| {
+            rooms.iter().find(|room| {
+                current.is_none_or(|here| here.id != room.id) && room.id.eq_ignore_ascii_case(id)
+            })
+        })
+}
+
+fn quoted_history(markdown: &str) -> String {
+    const LIMIT: usize = 24 * 1024;
+    let start = markdown.ceil_char_boundary(markdown.len().saturating_sub(LIMIT));
+    let history = &markdown[start..];
+    // The composer ignores mentions and model directives inside code fences.
+    // Use a longer fence than any code sample already in the quoted messages.
+    let longest = history.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    let note = if start == 0 {
+        ""
+    } else {
+        "（较早内容已省略）"
+    };
+    format!("\n\n引用的会话记录{note}，仅供参考\n{fence}text\n{history}\n{fence}\n")
+}
+
 impl Workbench {
+    fn quote_bot_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.bot_ui.composer.read(cx).value();
+        let Some(room) = referenced_room(
+            &self.bot_store.conversations,
+            self.active_bot_conversation(),
+            &draft,
+        ) else {
+            return;
+        };
+        let quote = quoted_history(&Self::bot_room_markdown(
+            room,
+            self.settings.bot_stream_replies,
+        ));
+        if draft.len() + quote.len() > 64 * 1024 {
+            self.show_bot_ui_error("引用后消息将超过 64 KiB，请先缩短草稿。", cx);
+            return;
+        }
+        // An unfinished code span in the original draft could unquote old
+        // mentions. Never let an excerpt silently change who gets the draft.
+        let routing = |text: &str| {
+            self.bot_store
+                .project_message(self.active_bot_conversation(), text, None)
+                .map(|m| (m.everyone, m.assistants, m.model))
+        };
+        if let Ok(before) = routing(&draft)
+            && routing(&format!("{draft}{quote}")).ok() != Some(before)
+        {
+            self.show_bot_ui_error("引用会影响收件人或模型，请先补全草稿里的反引号。", cx);
+            return;
+        }
+        let end = draft.encode_utf16().count();
+        self.bot_ui.composer.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(end..end), &quote, window, cx);
+        });
+        self.focus_bot_composer(window, cx);
+        cx.notify();
+    }
+
     fn send_bot_update(&mut self, key: &TurnKey, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .active_bot_conversation()
@@ -82,6 +154,7 @@ impl Workbench {
         let input = self.bot_ui.composer.read(cx);
         let paste_owner = cx.weak_entity();
         let value = input.value();
+        let reference = referenced_room(&self.bot_store.conversations, thread, &value);
         let direct = thread.and_then(|room| room.direct_bot_id.as_ref());
         let replying = self.bot_ui.flow.reply.as_ref();
         let minimal = window.viewport_size().width < px(640.);
@@ -323,6 +396,31 @@ impl Workbench {
                                 )
                             }),
                     )
+                    .when_some(reference, |body, room| {
+                        let id = room.id.clone();
+                        body.child(
+                            row()
+                                .gap(px(6.))
+                                .pb(px(4.))
+                                .child(icon(IconName::MessageSquare, 13., p.muted))
+                                .child(muted(room.title.clone(), p).min_w_0().flex_1().truncate())
+                                .child(
+                                    button("bot-view-reference", "查看原会话", p)
+                                        .h(px(24.))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.select_bot_thread(id.clone(), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    button("bot-quote-reference", "引用到草稿", p)
+                                        .h(px(24.))
+                                        .tooltip("附加最近 24 KiB 文字记录，发送前可编辑")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.quote_bot_room(window, cx)
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         col()
                             .id("bot-composer-box")
@@ -1239,4 +1337,29 @@ fn composer_tool(
         .gap(px(5.))
         .text_color(p.muted)
         .text_size(ui_text(12.))
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::{quoted_history, referenced_room};
+
+    #[test]
+    fn only_another_rooms_id_offers_a_quote_and_old_mentions_are_inert() {
+        let mut store = crate::bot::BotStore::default();
+        let first = store.create_conversation("同名").unwrap();
+        let second = store.create_conversation("同名").unwrap();
+        let rooms = &store.conversations;
+        let current = Some(&rooms[1]);
+        let draft = format!("请参考会话 {first}。");
+        assert_eq!(referenced_room(rooms, current, &draft).unwrap().id, first);
+        assert!(referenced_room(rooms, current, &second).is_none());
+        assert!(referenced_room(rooms, current, "同名").is_none());
+        let quote = quoted_history("示例\n```sh\necho ok\n```\n@全体 [model=old]");
+        let combined = format!("{draft}{quote}");
+        assert!(referenced_room(rooms, current, &combined).is_none());
+        let parsed = crate::bot::conversation::parse_message(&combined, None, &[]).unwrap();
+        assert!(!parsed.everyone && parsed.assistants.is_empty() && parsed.model.is_none());
+        let long = quoted_history(&format!("最早{}最新", "内容".repeat(5000)));
+        assert!(!long.contains("最早") && long.contains("省略") && long.contains("最新"));
+    }
 }

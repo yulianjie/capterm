@@ -784,6 +784,8 @@ async fn codex_native_thread_persists_across_reopen_and_is_consumed_across_windo
     assert_eq!(saved_room["turns"][0]["reply"], "fixture reply");
     assert_eq!(saved_room["turns"][0]["status"], "succeeded");
     assert_eq!(saved_room["native_coordinator"]["thread"]["id"], SESSION);
+    assert_eq!(store.conversations[0].native_session_id(), Some(SESSION));
+    assert_ne!(store.conversations[0].id, SESSION);
     drop((store, lease));
 
     let (mut reopened, reopened_lease) = BotStore::open_in(&data)?;

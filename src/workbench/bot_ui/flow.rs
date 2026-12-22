@@ -377,8 +377,8 @@ impl Workbench {
                     })
                     .tooltip(bot_text_tooltip(room.title.clone()))
                     .context_menu({
-                        let title = room.title.clone();
-                        move |menu, _, _| menu.item(copy_text_item("复制会话名称", title.clone()))
+                        let copy_ids = room_id_menu(room);
+                        move |menu, _, _| copy_ids(menu)
                     }),
                 )
                 .child(flow_dm_chip(IconName::Archive, "已归档".into(), p).flex_shrink_0())
@@ -405,6 +405,7 @@ impl Workbench {
         };
         header.children(thread.map(|thread| {
             let id = thread.id.clone();
+            let copy_ids = room_id_menu(thread);
             let all_turns: Vec<_> = thread.turns.iter().map(|turn| turn.id.clone()).collect();
             let weak = cx.weak_entity();
             let running = thread.runs.iter().any(|run| run.status.is_running())
@@ -430,6 +431,7 @@ impl Workbench {
                 .map_or("未设置", |r| r.cli.label());
             icon_tool("bot-thread-options", IconName::Ellipsis, "会话操作", p).dropdown_menu(
                 move |menu, window, cx| {
+                    let menu = copy_ids(menu).separator();
                     let id = id.clone();
                     let rename = id.clone();
                     let copy_config = id.clone();
@@ -549,7 +551,10 @@ impl Workbench {
                     view.rename_bot_room(&id, window, cx);
                 }
             }))
-            .context_menu(move |menu, _, _| menu.item(copy_text_item("复制会话名称", name.clone())))
+            .context_menu({
+                let copy_ids = room_id_menu(room);
+                move |menu, _, _| copy_ids(menu)
+            })
             .into_any_element()
         } else {
             heading("Bot 工作区")
@@ -686,8 +691,10 @@ impl Workbench {
                         .tooltip(bot_text_tooltip(bot.name.clone()))
                         .context_menu({
                             let name = bot.name.clone();
+                            let copy_ids = room.map(room_id_menu);
                             move |menu, _, _| {
-                                menu.item(copy_text_item("复制助手名称", name.clone()))
+                                menu.when_some(copy_ids.as_ref(), |menu, copy| copy(menu))
+                                    .item(copy_text_item("复制助手名称", name.clone()))
                             }
                         }),
                     )
@@ -1200,7 +1207,7 @@ fn flow_activity_kind(event: &BotActivity) -> ActivityKind {
     }
 }
 
-fn flow_activity_text(event: &BotActivity) -> &str {
+pub(super) fn flow_activity_text(event: &BotActivity) -> &str {
     if flow_activity_kind(event) == ActivityKind::Command {
         event
             .text
@@ -1251,7 +1258,7 @@ fn flow_task_elapsed(task: &BoardTask, run: Option<&BotRun>) -> String {
     )
 }
 
-fn flow_elapsed(start: u64, end: Option<u64>) -> String {
+pub(super) fn flow_elapsed(start: u64, end: Option<u64>) -> String {
     let now = chrono::Utc::now().timestamp().max(0) as u64;
     let seconds = end.unwrap_or(now).saturating_sub(start);
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -1262,7 +1269,7 @@ fn flow_long_elapsed(start: u64, end: Option<u64>) -> String {
     flow_long_duration(end.unwrap_or(now).saturating_sub(start))
 }
 
-fn flow_long_duration(seconds: u64) -> String {
+pub(super) fn flow_long_duration(seconds: u64) -> String {
     if seconds < 60 {
         format!("{seconds} 秒")
     } else if seconds < 3600 {

@@ -2,6 +2,8 @@ use encoding_rs::{Decoder, UTF_8};
 use serde_json::Value;
 use std::borrow::Cow;
 
+mod command;
+
 use super::board::{ACTION_PREFIX, WorkerAction};
 use super::{
     ActivityKind, BotActivity, BotCli, BotRun, MAX_DIAGNOSTICS_BYTES, MAX_OUTPUT_BYTES,
@@ -333,14 +335,14 @@ fn parse_event(cli: BotCli, completion: &mut Completion, output: &mut Output<'_>
 fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
     let ty = event["type"].as_str().unwrap_or_default();
     match (cli, ty) {
-        (BotCli::Codex, "item.started" | "item.completed") => {
+        (BotCli::Codex, "item.started" | "item.updated" | "item.completed") => {
             let item = &event["item"];
             let key = item["id"].as_str();
-            let running = Some(ty == "item.started");
+            let running = Some(ty != "item.completed");
             let seconds = item["duration_ms"].as_f64().map(|ms| ms / 1000.);
             match item["type"].as_str() {
                 Some("command_execution") => {
-                    if let Some(cmd) = item["command"].as_str() {
+                    let index = if let Some(cmd) = item["command"].as_str() {
                         record_activity(
                             output,
                             ActivityKind::Command,
@@ -348,9 +350,19 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
                             key,
                             running,
                             seconds,
-                        );
-                    }
+                        )
+                    } else {
+                        update_activity(output, key, running, seconds)
+                    };
+                    command::save(
+                        output,
+                        index,
+                        &item["aggregated_output"],
+                        item["exit_code"].as_i64(),
+                        item["status"] == "failed",
+                    );
                 }
+                _ if ty == "item.updated" => {}
                 Some("mcp_tool_call") => {
                     if let Some(tool) = item["tool"].as_str() {
                         record_activity(
@@ -400,7 +412,19 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
                             }
                         }
                         Some("tool_result") => {
-                            finish_activity(output, part["tool_use_id"].as_str(), None);
+                            let index = update_activity(
+                                output,
+                                part["tool_use_id"].as_str(),
+                                Some(false),
+                                None,
+                            );
+                            command::save(
+                                output,
+                                index,
+                                &part["content"],
+                                None,
+                                part["is_error"] == true,
+                            );
                         }
                         _ => {}
                     }
@@ -419,7 +443,7 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
                 Some("completed" | "error") => Some(false),
                 _ => None,
             };
-            if let Some(name) = part["tool"].as_str() {
+            let index = if let Some(name) = part["tool"].as_str() {
                 record_tool(
                     output,
                     name,
@@ -427,8 +451,23 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
                     part["callID"].as_str(),
                     running,
                     seconds,
-                );
-            }
+                )
+            } else {
+                update_activity(output, part["callID"].as_str(), running, seconds)
+            };
+            let failed = state["status"] == "error";
+            let text = if failed && !state["error"].is_null() {
+                &state["error"]
+            } else {
+                &state["output"]
+            };
+            command::save(
+                output,
+                index,
+                text,
+                state["metadata"]["exit"].as_i64(),
+                failed,
+            );
         }
         (BotCli::Pi, "tool_execution_start") => {
             if let Some(name) = event["toolName"].as_str() {
@@ -442,20 +481,43 @@ fn record_cli_activity(cli: BotCli, event: &Value, output: &mut Output<'_>) {
                 );
             }
         }
-        (BotCli::Pi, "tool_execution_end") => {
-            finish_activity(output, event["toolCallId"].as_str(), None);
+        (BotCli::Pi, "tool_execution_update" | "tool_execution_end") => {
+            let partial = ty == "tool_execution_update";
+            let seconds = event["durationMs"].as_f64().map(|ms| ms / 1000.);
+            let index =
+                update_activity(output, event["toolCallId"].as_str(), Some(partial), seconds);
+            let result = &event[if partial { "partialResult" } else { "result" }];
+            let text = result.get("content").unwrap_or(result);
+            command::save(
+                output,
+                index,
+                text,
+                result["details"]["exitCode"].as_i64(),
+                event["isError"] == true,
+            );
         }
         (BotCli::Dsh, "tool_call") => {
             if let Some(name) = event["tool"].as_str() {
                 record_tool(
                     output,
                     name,
-                    &event["arguments"],
-                    event["id"].as_str(),
-                    None,
+                    event.get("input").unwrap_or(&event["arguments"]),
+                    event.get("callId").unwrap_or(&event["id"]).as_str(),
+                    Some(true),
                     None,
                 );
             }
+        }
+        (BotCli::Dsh, "tool_result") => {
+            let key = event.get("callId").unwrap_or(&event["id"]).as_str();
+            let index = update_activity(output, key, Some(false), None);
+            command::save(
+                output,
+                index,
+                &event["result"],
+                None,
+                event["status"] == "error",
+            );
         }
         _ => {}
     }
@@ -467,12 +529,12 @@ fn record_tool(
     id: Option<&str>,
     running: Option<bool>,
     seconds: Option<f64>,
-) {
+) -> Option<usize> {
+    let command = input["command"].as_str().or_else(|| input["cmd"].as_str());
     let (kind, label) = match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "exec_command" if input["command"].is_string() => (
-            ActivityKind::Command,
-            format!("命令：{}", input["command"].as_str().unwrap()),
-        ),
+        "bash" | "shell" | "exec_command" | "powershell" if command.is_some() => {
+            (ActivityKind::Command, format!("命令：{}", command.unwrap()))
+        }
         "write" | "edit" | "multiedit" => {
             match ["file_path", "filePath", "path"]
                 .iter()
@@ -484,23 +546,28 @@ fn record_tool(
         }
         _ => (ActivityKind::Tool, format!("工具：{name}")),
     };
-    record_activity(output, kind, &label, id, running, seconds);
+    record_activity(output, kind, &label, id, running, seconds)
 }
-fn finish_activity(output: &mut Output<'_>, id: Option<&str>, seconds: Option<f64>) -> bool {
-    let Some(id) = id else {
-        return false;
-    };
-    let Some(entry) = output.activity.as_deref_mut().and_then(|v| {
-        v.iter_mut()
-            .rev()
-            .find(|e| e.running == Some(true) && e.source_id.as_deref() == Some(id))
-    }) else {
-        return false;
-    };
-    entry.running = Some(false);
-    entry.duration_seconds =
-        seconds.or_else(|| Some(super::config::sync_time().saturating_sub(entry.at) as f64));
-    true
+
+fn update_activity(
+    output: &mut Output<'_>,
+    id: Option<&str>,
+    running: Option<bool>,
+    seconds: Option<f64>,
+) -> Option<usize> {
+    let id = id?;
+    let entries = output.activity.as_deref_mut()?;
+    let index = entries
+        .iter()
+        .rposition(|e| e.running == Some(true) && e.source_id.as_deref() == Some(id))?;
+    let entry = &mut entries[index];
+    if running == Some(false) {
+        entry.running = Some(false);
+        entry.duration_seconds = seconds
+            .filter(|s| s.is_finite() && *s >= 0.)
+            .or_else(|| Some(super::config::sync_time().saturating_sub(entry.at) as f64));
+    }
+    Some(index)
 }
 fn activity(output: &mut Output<'_>, text: &str) {
     record_activity(output, ActivityKind::Note, text, None, None, None);
@@ -512,13 +579,11 @@ fn record_activity(
     id: Option<&str>,
     running: Option<bool>,
     seconds: Option<f64>,
-) {
-    if running == Some(false) && finish_activity(output, id, seconds) {
-        return;
+) -> Option<usize> {
+    if let Some(index) = update_activity(output, id, running, seconds) {
+        return Some(index);
     }
-    let Some(entries) = output.activity.as_mut() else {
-        return;
-    };
+    let entries = output.activity.as_mut()?;
     let text: String = text
         .trim()
         .chars()
@@ -531,7 +596,7 @@ fn record_activity(
                 .last()
                 .is_some_and(|e| e.text == text && e.running == running))
     {
-        return;
+        return None;
     }
     let mut entry = BotActivity::observed(kind, text);
     if matches!(
@@ -544,6 +609,7 @@ fn record_activity(
     entry.duration_seconds = seconds.filter(|s| s.is_finite() && *s >= 0.);
     entry.source_id = id.filter(|s| s.len() <= 1024).map(str::to_owned);
     BotActivity::append(entries, entry);
+    Some(entries.len() - 1)
 }
 
 fn codex_event(event: &Value, completion: &mut Completion, output: &mut Output<'_>) {

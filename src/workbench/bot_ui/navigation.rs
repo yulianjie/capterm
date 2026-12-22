@@ -735,7 +735,7 @@ impl Workbench {
                 .get(&id)
                 .is_some_and(|n| *n < room.tasks.len() + room.runs.len() + room.turns.len());
         let title = room.title.clone();
-        let copy_title = title.clone();
+        let copy_ids = room_id_menu(room);
         let tooltip = if preview.is_empty() {
             title.clone()
         } else {
@@ -843,7 +843,7 @@ impl Workbench {
                 let copy_config = a.clone();
                 let d = a.clone();
                 let e = a.clone();
-                m.item(copy_text_item("复制会话名称", copy_title.clone()))
+                copy_ids(m)
                     .item(menu_action(
                         "复制会话配置…",
                         &weak,

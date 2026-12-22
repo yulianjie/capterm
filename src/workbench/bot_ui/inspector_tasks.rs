@@ -748,7 +748,7 @@ impl Workbench {
                                 )
                             })
                             .when(direct, |el| {
-                                el.child(copyable_text("bot-task-row-room", "复制会话名称", label, |title| panel_text(title, 11.5, p.muted).min_w_0().max_w(relative(if detail.is_empty() { 1. } else { 0.48 })).truncate()))
+                                el.child(copyable_display_text("bot-task-row-room", "复制会话 ID", label, room.id.clone(), |title| panel_text(title, 11.5, p.muted).min_w_0().max_w(relative(if detail.is_empty() { 1. } else { 0.48 })).truncate()))
                             })
                             .when(!detail.is_empty(), |el| {
                                 el.child(panel_subtle("·", p)).child(

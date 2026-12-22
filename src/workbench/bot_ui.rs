@@ -1,4 +1,5 @@
 mod chrome;
+mod command_output;
 mod conversation_settings;
 mod flow;
 mod form;
@@ -171,6 +172,7 @@ pub(super) struct BotWorkspaceUi {
     history_page: usize,
     room_panels: HashMap<String, inspector::PanelUi>,
     flow: flow::FlowUi,
+    expanded_commands: HashMap<String, ScrollHandle>,
     panel: inspector::PanelUi,
     shell: shell::BotShell,
     search: Entity<InputState>,
@@ -227,6 +229,7 @@ impl BotWorkspaceUi {
         Self {
             active: None,
             flow: Default::default(),
+            expanded_commands: Default::default(),
             panel: Default::default(),
             shell: Default::default(),
             search,
@@ -664,6 +667,17 @@ fn heading(text: impl IntoElement) -> Div {
         .text_size(ui_text(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text)
+}
+
+fn room_id_menu(room: &BotConversation) -> impl Fn(PopupMenu) -> PopupMenu + use<> {
+    let id = room.id.clone();
+    let native = room.native_session_id().map(str::to_owned);
+    move |menu| {
+        menu.item(copy_text_item("复制会话 ID", id.clone()))
+            .when_some(native.clone(), |menu, id| {
+                menu.item(copy_text_item("复制原生会话 ID", id))
+            })
+    }
 }
 
 fn copy_text_item(label: &'static str, text: impl Into<SharedString>) -> PopupMenuItem {

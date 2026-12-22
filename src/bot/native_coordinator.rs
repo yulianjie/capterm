@@ -62,6 +62,23 @@ impl NativeCoordinator {
 }
 
 impl BotConversation {
+    // A group can have many independent worker sessions. Only the coordinator
+    // represents the conversation itself. A DM uses its own assistant's CLI.
+    pub(crate) fn native_session_id(&self) -> Option<&str> {
+        if let Some(bot) = &self.direct_bot_id {
+            return self
+                .runs
+                .iter()
+                .rev()
+                .find(|run| &run.bot_id == bot)?
+                .native_session_id();
+        }
+        match self.native_coordinator.as_ref()? {
+            NativeCoordinator::Ready { thread, .. } => Some(&thread.id),
+            NativeCoordinator::InFlight { .. } => None,
+        }
+    }
+
     fn native_coordinator_configuration(&self, projects: &[BotProject]) -> Result<Option<String>> {
         if self.archived || self.direct_bot_id.is_some() {
             return Ok(None);

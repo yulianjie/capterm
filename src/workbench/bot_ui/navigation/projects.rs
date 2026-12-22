@@ -5,6 +5,14 @@ use crate::workbench::ui::TabDragPreview;
 
 struct ProjectDrag(String);
 
+fn matches_room_id(room: &BotConversation, query: &str) -> bool {
+    !query.is_empty()
+        && (room.id.eq_ignore_ascii_case(query)
+            || room
+                .native_session_id()
+                .is_some_and(|id| id.eq_ignore_ascii_case(query)))
+}
+
 impl Workbench {
     fn ordered_bot_projects(&self) -> Vec<(&str, Option<&BotProject>)> {
         let order: HashMap<_, _> = self
@@ -51,7 +59,7 @@ impl Workbench {
     pub(super) fn bot_project_groups(&self, query: &str, p: Palette, cx: &Context<Self>) -> Div {
         let mut rooms_by_project: HashMap<&str, Vec<&BotConversation>> = HashMap::new();
         for room in self.bot_store.conversations.iter().rev() {
-            if room.direct_bot_id.is_none() || room.archived {
+            if room.direct_bot_id.is_none() || room.archived || matches_room_id(room, query) {
                 rooms_by_project
                     .entry(&room.project_id)
                     .or_default()
@@ -117,8 +125,9 @@ impl Workbench {
         let mut rooms: Vec<_> = rooms
             .into_iter()
             .filter(|room| {
-                room.archived == archived
-                    && (project_matches || room.title.to_lowercase().contains(query))
+                matches_room_id(room, query)
+                    || room.archived == archived
+                        && (project_matches || room.title.to_lowercase().contains(query))
             })
             .collect();
         if !project_matches && rooms.is_empty() {

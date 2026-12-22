@@ -177,11 +177,15 @@ impl Workbench {
         w: &mut Window,
         c: &mut Context<Self>,
     ) {
-        use std::fmt::Write;
         let Some(r) = self.bot_store.conversations.iter().find(|r| r.id == id) else {
             return;
         };
-        let streaming = self.settings.bot_stream_replies;
+        let md = Self::bot_room_markdown(r, self.settings.bot_stream_replies);
+        self.export_text(md, "capterm-bot.md", "协作会话", w, c);
+    }
+
+    pub(super) fn bot_room_markdown(r: &BotConversation, streaming: bool) -> String {
+        use std::fmt::Write;
         let mut md = format!("# {}\n", r.title);
         for run in r.runs.iter().filter(|run| run.turn_id.is_none()) {
             let _ = writeln!(
@@ -260,7 +264,7 @@ impl Workbench {
                 let _ = writeln!(md, "\n### 主助手\n\n{}", t.reply);
             }
         }
-        self.export_text(md, "capterm-bot.md", "协作会话", w, c);
+        md
     }
     pub(in crate::workbench) fn jump_bot_task(
         &mut self,
