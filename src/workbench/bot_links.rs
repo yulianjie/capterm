@@ -7,6 +7,7 @@ use crate::{
     bot::{BotConversation, BotRun, DEFAULT_PROJECT_ID, LOCAL_PROFILE},
     local::LocalShell,
 };
+use gpui_kit::component::input::Position;
 use gpui_kit::{Context, Window};
 use percent_encoding::percent_decode_str;
 use reqwest::Url;
@@ -14,8 +15,8 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub(super) struct LinkOrigin {
-    profile: String,
-    directory: String,
+    pub profile: String,
+    pub directory: String,
 }
 
 impl Workbench {
@@ -85,11 +86,21 @@ impl Workbench {
             self.bot_link_error("无法识别文件链接，或缺少文件所在目录。", cx);
             return;
         };
+        self.preview_bot_file(origin.profile, file, window, cx);
+    }
+
+    pub(super) fn open_bot_file_in_terminal(
+        &mut self,
+        profile: String,
+        file: FileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
         let generation = self.bot_link_generation;
         self.pending_local_link = None;
-        if crate::bot::on_device(&origin.profile) {
-            let distro = crate::bot::wsl::distribution(&origin.profile);
+        if crate::bot::on_device(&profile) {
+            let distro = crate::bot::wsl::distribution(&profile);
             let existing = self
                 .tabs
                 .iter()
@@ -118,7 +129,6 @@ impl Workbench {
             let id = self.start_local_tab_for(shell, distro.map(str::to_owned), window, cx);
             self.pending_local_link = Some((id, file));
         } else {
-            let profile = origin.profile;
             let target = self.target_for_lookup(&profile, window, cx);
             let target = self.runtime.spawn(async move {
                 match tokio::time::timeout(Duration::from_secs(90), target).await {
@@ -181,18 +191,20 @@ impl Workbench {
         self.select_tab(id, window, cx);
         self.focus_mode = false;
         self.left_visible = true;
-        self.open_link_file(id, file.directory, file.name, cx);
+        self.open_link_file(id, file, cx);
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FileLink {
     pub directory: String,
     pub name: String,
+    /// Zero-based editor position. Link destinations use one-based coordinates.
+    pub position: Option<Position>,
 }
 
 pub(super) fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileLink> {
-    let destination = destination.split('#').next()?;
+    let (destination, fragment) = destination.split_once('#').unwrap_or((destination, ""));
     if destination.is_empty()
         || destination.starts_with("//")
         || destination.chars().any(char::is_control)
@@ -200,7 +212,8 @@ pub(super) fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileL
         return None;
     }
     // Strip locations before decoding so a literal %3A12 remains part of a filename.
-    let destination = strip_line_suffix(destination);
+    let (destination, suffix) = line_suffix(destination);
+    let position = fragment_position(fragment).or(suffix);
     let url;
     let file_url = destination
         .get(..7)
@@ -283,7 +296,11 @@ pub(super) fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileL
         if directory.is_empty() {
             directory.push('/');
         }
-        Some(FileLink { directory, name })
+        Some(FileLink {
+            directory,
+            name,
+            position,
+        })
     } else {
         let expand = |s: &str| {
             if s == "~" || s.starts_with("~/") || (cfg!(windows) && s.starts_with("~\\")) {
@@ -309,27 +326,64 @@ pub(super) fn resolve(destination: &str, root: &str, unix: bool) -> Option<FileL
         Some(FileLink {
             directory: path.parent()?.to_str()?.to_owned(),
             name: path.file_name()?.to_str()?.to_owned(),
+            position,
         })
     }
 }
 
-fn strip_line_suffix(mut path: &str) -> &str {
-    for _ in 0..2 {
-        let Some((prefix, tail)) = path.rsplit_once(':') else {
-            break;
-        };
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && prefix.len() > 1 {
-            path = prefix;
-        } else {
-            break;
-        }
+fn position(line: &str, column: Option<&str>) -> Option<Position> {
+    let index = |s: &str| s.parse::<u32>().ok()?.checked_sub(1);
+    Some(Position::new(index(line)?, index(column.unwrap_or("1"))?))
+}
+
+fn line_suffix(path: &str) -> (&str, Option<Position>) {
+    fn split(s: &str) -> Option<(&str, &str)> {
+        let (prefix, tail) = s.rsplit_once(':')?;
+        (!prefix.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+            .then_some((prefix, tail))
     }
-    path
+    let Some((prefix, last)) = split(path) else {
+        return (path, None);
+    };
+    if let Some((path, line)) = split(prefix) {
+        (path, position(line, Some(last)))
+    } else {
+        (prefix, position(last, None))
+    }
+}
+
+fn fragment_position(fragment: &str) -> Option<Position> {
+    // GitHub ranges point to the first line. Also accept #L12C4.
+    let start = fragment.strip_prefix('L')?.split('-').next()?;
+    let (line, column) = start
+        .split_once('C')
+        .map_or((start, None), |(l, c)| (l, Some(c)));
+    position(line, column)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carries_one_based_locations_into_the_editor_without_decoding_literal_colons() {
+        for (link, expected) in [
+            ("a:12:4", Some(Position::new(11, 3))),
+            ("src/main.rs:9", Some(Position::new(8, 0))),
+            ("file:///repo/x#L23-L30", Some(Position::new(22, 0))),
+            ("a.md#L3C2", Some(Position::new(2, 1))),
+            ("a.md#section", None),
+            ("a%3A42", None),
+            ("a.rs:0", None),
+            ("a.rs:999999999999", None),
+        ] {
+            assert_eq!(
+                resolve(link, "/repo", true).unwrap().position,
+                expected,
+                "{link}"
+            );
+        }
+    }
 
     #[test]
     fn resolves_unix_files_against_origin_and_rejects_other_schemes() {

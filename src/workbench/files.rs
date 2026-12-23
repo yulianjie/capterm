@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{InputState, Rope};
+use gpui_kit::component::input::{InputState, Position, Rope};
 use gpui_kit::*;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-pub(super) use editor::FileEditor;
+pub(super) use editor::{FileEditor, link};
 
-use super::{Event, Phase, Session, Tab, Workbench};
+use super::{Event, Phase, Session, Tab, Workbench, bot_links::FileLink};
 use crate::config::TransferConflictPreference;
 use crate::file_text::{FileText, SaveTextResult, TextEncoding};
 use crate::local::{LocalShell, WslPaths};
@@ -124,7 +124,8 @@ pub(super) struct FilePane {
     error: Option<String>,
     listing: u64,
     navigation: Option<String>,
-    link_to_open: Option<(u64, String)>,
+    link_to_open: Option<(u64, FileLink)>,
+    scroll: UniformListScrollHandle,
     ignore_initial_prompt: bool,
     pending_editors: HashMap<String, PendingEditor>,
     follow_disabled: bool,
@@ -189,7 +190,16 @@ impl FilePane {
 enum OpenMode {
     Select,
     Explicit,
-    ReplyLink,
+    ReplyLink(Option<Position>),
+}
+
+impl OpenMode {
+    fn position(self) -> Option<Position> {
+        match self {
+            Self::ReplyLink(position) => position,
+            _ => None,
+        }
+    }
 }
 
 struct PendingEditor {
@@ -348,37 +358,56 @@ fn report_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+fn wsl_link_directory(paths: &WslPaths, directory: &str) -> Option<String> {
+    if directory == "~" || directory.starts_with("~/") {
+        paths.windows_directory(&format!("{}{}", paths.home(), &directory[1..]))
+    } else {
+        paths.windows_directory(directory)
+    }
+}
+
+fn ssh_link_directory(directory: &str) -> String {
+    // SFTP resolves relative paths against the login directory.
+    if directory == "~" || directory.starts_with("~/") {
+        format!(".{}", &directory[1..])
+    } else {
+        directory.to_owned()
+    }
+}
+
 impl Workbench {
-    pub(super) fn open_link_file(
-        &mut self,
-        id: u64,
-        directory: String,
-        name: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_link_file(&mut self, id: u64, file: FileLink, cx: &mut Context<Self>) {
         let Some(tab) = self.tab(id) else { return };
         let directory = if matches!(tab.session, Session::Local(LocalShell::Wsl)) {
-            let Some(mapped) = tab.files.wsl.as_ref().and_then(|w| {
-                if directory == "~" || directory.starts_with("~/") {
-                    w.windows_directory(&format!("{}{}", w.home(), &directory[1..]))
-                } else {
-                    w.windows_directory(&directory)
-                }
-            }) else {
+            let Some(mapped) = tab
+                .files
+                .wsl
+                .as_ref()
+                .and_then(|w| wsl_link_directory(w, &file.directory))
+            else {
                 self.announce("无法转换 WSL 文件路径。", cx);
                 return;
             };
             mapped
-        } else if !tab.is_local() && (directory == "~" || directory.starts_with("~/")) {
-            // SFTP resolves relative paths against the login directory.
-            format!(".{}", &directory[1..])
+        } else if !tab.is_local() {
+            ssh_link_directory(&file.directory)
         } else {
-            directory
+            file.directory.clone()
         };
+        self.list_link_file(id, directory, file, cx);
+    }
+
+    fn list_link_file(
+        &mut self,
+        id: u64,
+        directory: String,
+        file: FileLink,
+        cx: &mut Context<Self>,
+    ) {
         self.list(id, directory, cx);
         let generation = self.bot_link_generation;
         if let Some(tab) = self.tab_mut(id) {
-            tab.files.link_to_open = Some((generation, name));
+            tab.files.link_to_open = Some((generation, file));
             tab.files.ignore_initial_prompt =
                 !tab.files.osc_directory && tab.files.terminal_directory.is_none();
         }
@@ -637,7 +666,7 @@ impl Workbench {
         if let Some(tab) = self.tab_mut(id) {
             tab.files.selected = Some(entry.clone());
         }
-        if self.activate_open_editor(id, &entry.path, window, cx) {
+        if self.activate_open_editor(id, &entry.path, mode.position(), window, cx) {
             return;
         }
         let Some(tab) = self.tab_mut(id) else { return };
@@ -1405,7 +1434,8 @@ impl Workbench {
                         tab.files.entries = entries;
                         *tab.files.visible_rows.get_mut() = None;
                         tab.files.error = None;
-                        if let Some((_, name)) = linked {
+                        if let Some((_, file)) = linked {
+                            let name = file.name;
                             let insensitive =
                                 cfg!(windows) && tab.is_local() && tab.files.wsl.is_none();
                             let entry =
@@ -1424,10 +1454,11 @@ impl Workbench {
                                 if entry.hidden {
                                     tab.files.hide_hidden = false;
                                 }
+                                tab.files.reveal_link(&entry.path, cx);
                                 self.open_entry(
                                     id,
                                     entry,
-                                    OpenMode::ReplyLink,
+                                    OpenMode::ReplyLink(file.position),
                                     TextEncoding::Utf8,
                                     window,
                                     cx,
@@ -1491,20 +1522,21 @@ impl Workbench {
                 if pending.get().id != request {
                     return;
                 }
-                let mode = pending.remove().mode;
+                let pending = pending.remove();
+                let mode = pending.mode;
                 let open_external = mode == OpenMode::Explicit;
                 let local = tab.is_local();
                 let activate =
                     self.active == Some(id) && self.file_editor_to_activate == Some(request);
                 match result {
                     Ok(Some(text)) => {
-                        self.install_file_editor(id, request, entry, text, window, cx)
+                        self.install_file_editor(id, &pending, entry, text, window, cx);
                     }
                     Ok(None) if activate && open_external && local => {
                         self.open_system_entry(&entry, cx);
                     }
                     Ok(None) if activate && open_external => self.download_and_open(id, entry, cx),
-                    Ok(None) if activate && mode == OpenMode::ReplyLink => {
+                    Ok(None) if activate && matches!(mode, OpenMode::ReplyLink(_)) => {
                         self.announce(
                             format!("已选中 {}，此文件无法在文本编辑器中预览。", entry.name),
                             cx,

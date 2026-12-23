@@ -343,7 +343,10 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['27', '项目文件夹 · 浅色', '文件夹行提供工作目录映射、新建会话和归档入口。多个项目可同时展开。', '27-bot-project-folders-light', 'scene=done&theme=light&projects=expanded', [1280, 820]],
     ['28', 'Bot 图片附件 · 浅色', '粘贴的图片预览位于输入文字上方，可以移除或放大。发送后在消息里查看。', '28-bot-image-attachments-light', 'scene=done&theme=light&project=capterm&attachment=1', [1280, 820]],
     ['29', '命令预览', '按执行顺序查看最近三条命令。点击整行标题可查看详情。', '29-bot-command-preview', 'scene=group&commands=preview&strip=closed', [1024, 720]],
-    ['30', '命令详情', '查看完整命令和执行时间，读到最后一条可以就地收起。', '30-bot-command-details', 'scene=group&commands=open&strip=closed', [1024, 720]]
+    ['30', '命令详情', '查看完整命令和执行时间，读到最后一条可以就地收起。', '30-bot-command-details', 'scene=group&commands=open&strip=closed', [1024, 720]],
+    ['40', '文件预览 · 浅色', '点击汇总中的文件链接，在右栏查看报告、图片、数据和日志。可放大或在对应终端中打开。', '40-bot-file-preview-light', 'scene=done&theme=light&file=report', [1440, 900]],
+    ['41', '文件预览抽屉 · 深色', '窄窗中预览日志并定位到第 8 行。关闭抽屉回到会话。', '41-bot-file-drawer-dark', 'scene=done&theme=dark&file=log', [820, 700]],
+    ['42', '在终端中打开 · 浅色', '从预览切换到 staging，文件面板选中 smoke.log，编辑器定位到第 8 行。', '42-bot-file-terminal-light', 'scene=editor&theme=light&file=log', [1440, 900], 'index.html']
   ];
   const botTiers = [
     ['15', '本轮完成 · 1280×800', 'L 档。执行过程折叠成一行，只留请求和汇总；成员页展开数据库助手，多跳位置按跳换行。', '15-bot-done-standard-dark', 'scene=done&theme=dark&tab=members', [1280, 800]],
@@ -351,10 +354,10 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
     ['17', '窄窗口 · 820×640', 'S 档。左栏收成头像栏，右栏以浮层打开，可拖左边缘调宽，Esc 关闭。', '17-bot-narrow-dark', 'scene=group&theme=dark&right=overlay', [820, 640]],
     ['18', '极简 · 560×760', 'XS 档。左右栏都隐藏，会话头只留菜单和任务板；输入栏工具收进「+」。', '18-bot-minimal-light', 'scene=group&theme=light', [560, 760]]
   ];
-  const botCard = ([no, title, desc, file, q, size]) => `
+  const botCard = ([no, title, desc, file, q, size, page = 'bot.html']) => `
     <div class="board" id="bot-board-${no}"><figure>
       <a class="shot" href="exports/${file}.png" title="查看原图"${size ? ` style="aspect-ratio: ${size[0]} / ${size[1]}"` : ''}><img src="exports/${file}.png" alt="${no} ${title}" loading="lazy"></a>
-      <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/bot.html?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
+      <figcaption><span class="no">${no}</span><h3>${title}</h3><a class="open" href="prototype/${page}?${q}">${ic('square-terminal', 'sm')}打开原型</a><p>${desc}</p></figcaption>
     </figure></div>`;
   $('#bot-list').innerHTML = botBoards.map(botCard).join('');
   $('#bot-tiers').innerHTML = botTiers.map(botCard).join('');

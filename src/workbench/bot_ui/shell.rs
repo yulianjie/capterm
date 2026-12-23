@@ -72,6 +72,7 @@ impl Workbench {
             shell.tier,
             &self.settings.bot_layout,
             shell.drag,
+            self.bot_ui.file_preview.is_some(),
         )
     }
     fn nav_mode(&self) -> u8 {
@@ -87,11 +88,11 @@ impl Workbench {
     pub(super) fn bot_panel_buttons(&self) -> (bool, bool) {
         (
             self.nav_mode() != 0 || self.bot_ui.shell.nav_overlay,
-            self.docked() || self.bot_ui.shell.panel_overlay,
+            self.docked() || self.bot_panel_is_overlay(),
         )
     }
     pub(super) fn bot_panel_is_overlay(&self) -> bool {
-        self.bot_ui.shell.panel_overlay
+        self.bot_ui.shell.panel_overlay || (self.bot_ui.file_preview.is_some() && !self.docked())
     }
     pub(super) fn bot_panel_is_page(&self) -> bool {
         self.bot_panel_is_overlay() && self.bot_ui.shell.tier == 0
@@ -111,6 +112,7 @@ impl Workbench {
         if self.bot_ui.shell.nav_overlay {
             self.bot_ui.shell.nav_overlay = false;
         } else if t == 0 {
+            self.close_bot_file_preview(cx);
             self.bot_ui.shell.nav_overlay = true;
             self.bot_ui.shell.panel_overlay = false;
         } else {
@@ -128,6 +130,7 @@ impl Workbench {
     pub(super) fn expand_bot_nav(&mut self, cx: &mut Context<Self>) {
         let tier = self.bot_ui.shell.tier;
         if tier <= 1 {
+            self.close_bot_file_preview(cx);
             self.bot_ui.shell.panel_overlay = false;
             self.bot_ui.shell.nav_overlay = true;
             cx.notify();
@@ -137,6 +140,9 @@ impl Workbench {
         }
     }
     pub(in crate::workbench) fn toggle_bot_right(&mut self, cx: &mut Context<Self>) {
+        if self.close_bot_file_preview(cx) {
+            return;
+        }
         let t = self.bot_ui.shell.tier;
         if self.bot_ui.shell.panel_overlay {
             self.bot_ui.shell.panel_overlay = false;
@@ -150,6 +156,7 @@ impl Workbench {
         cx.notify();
     }
     pub(in crate::workbench) fn reveal_bot_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_bot_file_preview(cx);
         if !self.docked() && !self.bot_ui.shell.panel_overlay {
             self.toggle_bot_right(cx);
         }
@@ -157,6 +164,9 @@ impl Workbench {
     pub(in crate::workbench) fn dismiss_bot_overlay(&mut self, cx: &mut Context<Self>) -> bool {
         if self.dismiss_bot_panel_zoom() {
             cx.notify();
+            return true;
+        }
+        if self.close_bot_file_preview(cx) {
             return true;
         }
         let shell = &mut self.bot_ui.shell;
@@ -251,8 +261,9 @@ impl Workbench {
                         && (*key != "members" || !direct)
                 })
                 .map(|(key, label, glyph)| {
-                    let selected =
-                        self.bot_panel_is_overlay() && self.bot_panel_current_tab() == key;
+                    let selected = self.bot_ui.file_preview.is_none()
+                        && self.bot_panel_is_overlay()
+                        && self.bot_panel_current_tab() == key;
                     div()
                         .relative()
                         .child(
@@ -422,6 +433,9 @@ impl Workbench {
             return;
         };
         let tier = self.bot_ui.shell.tier;
+        if drag.side == Side::Right && drag.collapse && self.close_bot_file_preview(cx) {
+            return;
+        }
         match (drag.side, drag.collapse) {
             (Side::Left, true) => self.settings.bot_layout.left_mode[tier] = Some(1),
             (Side::Right, true) => self.settings.bot_layout.right_open[tier] = Some(false),
@@ -437,6 +451,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.active_bot_conversation().is_none() {
+            self.close_bot_file_preview(cx);
             self.bot_ui.active = self.latest_bot_project_thread();
         }
         self.sync_bot_flow_tick(cx);
@@ -475,7 +490,7 @@ impl Workbench {
         let rail = geometry.rail;
         let rail_width = if rail { 44. } else { 0. };
         let default_left = if tier == 4 { 256. } else { 232. };
-        let default_right = if tier == 4 { 360. } else { 320. };
+        let default_right = layout::default_panel_width(tier, self.bot_ui.file_preview.is_some());
         let default_drawer = if tier == 1 {
             380_f32.min(w - 56.)
         } else {
@@ -496,7 +511,7 @@ impl Workbench {
                 .clamp(280., (w - 56.).max(280.))
         };
         let nav_overlay = self.bot_ui.shell.nav_overlay;
-        let panel_overlay = self.bot_ui.shell.panel_overlay;
+        let panel_overlay = self.bot_panel_is_overlay();
         let render_panel = || {
             self.bot_right_panel(
                 self.active_bot_conversation(),

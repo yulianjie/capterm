@@ -51,7 +51,10 @@ export const boards = [
   { file: '36-bot-decision-paused-light', page: 'bot.html', query: 'scene=done&theme=light&review=decision', size: [960, 720] },
   { file: '37-bot-assistant-project-light', page: 'bot.html', query: 'scene=done&project=shop-api&dialog=edit-assistant&assistant=db', size: [1200, 800] },
   { file: '38-bot-assistant-menu-light', page: 'bot.html', query: 'scene=done&project=shop-api&menu=assistant', size: [1100, 800] },
-  { file: '39-bot-conversation-model-light', page: 'bot.html', query: 'scene=done&dialog=composer-model', size: [1100, 800] }
+  { file: '39-bot-conversation-model-light', page: 'bot.html', query: 'scene=done&dialog=composer-model', size: [1100, 800] },
+  { file: '40-bot-file-preview-light', page: 'bot.html', query: 'scene=done&theme=light&file=report' },
+  { file: '41-bot-file-drawer-dark', page: 'bot.html', query: 'scene=done&theme=dark&file=log', size: [820, 700] },
+  { file: '42-bot-file-terminal-light', query: 'scene=editor&theme=light&file=log' }
 ];
 
 const candidates = [

@@ -133,9 +133,15 @@ impl Workbench {
     }
 
     pub(super) fn bot_panel_zoomed(&self) -> bool {
-        self.bot_ui.panel.zoomed
+        self.bot_ui
+            .file_preview
+            .as_ref()
+            .map_or(self.bot_ui.panel.zoomed, |preview| preview.zoomed)
     }
     pub(super) fn dismiss_bot_panel_zoom(&mut self) -> bool {
+        if let Some(preview) = &mut self.bot_ui.file_preview {
+            return std::mem::take(&mut preview.zoomed);
+        }
         if self.bot_ui.panel.graph_expanded {
             self.bot_ui.panel.graph_expanded = false;
             return true;
@@ -217,7 +223,10 @@ impl Workbench {
         viewport: Size<Pixels>,
         p: Palette,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        if let Some(preview) = &self.bot_ui.file_preview {
+            return self.bot_file_preview_panel(preview, viewport, p, cx);
+        }
         let state = &self.bot_ui.panel;
         let direct = room.and_then(|room| room.direct_bot_id.as_deref());
         let members = room.map_or(0, |room| self.bot_store.members(room).count() + 1);
@@ -431,6 +440,7 @@ impl Workbench {
                     .p(px(12.))
                     .into_any_element(),
             })
+            .into_any_element()
     }
 
     pub(super) fn select_graph_turn(&mut self, turn: Option<String>, cx: &mut Context<Self>) {

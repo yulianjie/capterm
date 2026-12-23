@@ -319,6 +319,14 @@ flowchart TD
 
 顶部标签栏与会话头同高（48px，矮档 44px）：任务（数量）、成员（数量）、详情（选中任务或助手后出现）；右侧是「放大」和「收起」。以浮层打开时「收起」换成关闭，能停靠时多一个「固定」（见 7.1）；以全宽页面打开时左侧是返回。
 
+**回复中的文件链接**（[画板 40](exports/40-bot-file-preview-light.png)、[画板 41](exports/41-bot-file-drawer-dark.png)）
+
+- 点击会话、汇总或详情回复里的文件链接，在右栏临时显示只读预览。保留会话、草稿和原面板选择。点击其他文件替换当前预览，关闭或按 Esc 回到原视图。预览中的文件链接从当前文档目录解析。网页链接仍在默认浏览器打开。
+- 标题行高 48px，显示文件名、链接指定的行列、放大或还原、关闭。下方显示来源环境和完整路径，长路径省略，悬停可查看全文。右侧提供「在终端中打开」和「复制路径」。放大层按 Esc 先还原。
+- 宽屏和标准档临时停靠，默认宽度分别为 440px 和 400px。已有栏宽偏好优先，继续保留协作流最小宽度。紧凑档沿用已固定的右栏，否则打开 400px 抽屉。窄档使用 380px 抽屉，最小档覆盖会话。预览本身不改写右栏开关。
+- Markdown 显示排版后的文档，图片等比完整显示，源码、数据与日志显示行号。带行号的链接优先在源码中定位。读取失败时保留路径、重试和终端入口。切换文件或会话后丢弃旧读取结果。
+- 「在终端中打开」切到对应本机、WSL 发行版或 SSH 主机，在文件面板滚动并选中目标。文本使用内置编辑器并定位到链接指定的行列，其他文件只选中。不会在终端中输入命令。
+
 **任务**：
 
 - 工具行：范围「本轮 / 全部轮次」、筛选（负责人、状态）、视图「列表 / 树」。
@@ -507,7 +515,7 @@ flowchart TD
 | 聚焦输入栏 | Ctrl+Shift+I |
 | 跳到下一项「等待你」（新增） | Ctrl+Shift+J |
 | 发送 / 换行 | Enter / Shift+Enter |
-| 关闭浮层、放大层、展开的调用图 | Esc |
+| 还原放大层、关闭文件预览或浮层、收起展开的调用图 | Esc |
 
 ## 12. 数据与协议调整
 
@@ -612,6 +620,9 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@ascen
 | 37 | 项目可见 · 浅色 | 1200 × 800 | `scene=done&project=shop-api&dialog=edit-assistant&assistant=db` | 核对项目归属、启动目录和映射后的任务目录 |
 | 38 | 助手右键菜单 · 浅色 | 1100 × 800 | `scene=done&project=shop-api&menu=assistant` | 会话操作优先，SSH 状态与列表操作分组，删除置底 |
 | 39 | 会话模型选择 · 浅色 | 1100 × 800 | `scene=done&dialog=composer-model` | 从输入栏直接打开模型列表，点中即时保存 |
+| 40 | 文件预览 · 浅色 | 1440 × 900 | `scene=done&theme=light&file=report` | 右栏查看 Markdown 报告、图表和关联文件 |
+| 41 | 文件预览抽屉 · 深色 | 820 × 700 | `scene=done&theme=dark&file=log` | 日志定位到第 8 行，可在对应终端中打开 |
+| 42 | 在终端中打开 · 浅色 | 1440 × 900 | `index.html?scene=editor&theme=light&file=log` | staging 的文件面板选中 smoke.log，编辑器定位到第 8 行 |
 
 ![12 协作会话](exports/12-bot-group-light.png)
 ![13 任务详情](exports/13-bot-task-dark.png)
@@ -638,6 +649,9 @@ CAPTERM_ACTION {"type":"delegate","task_id":"YOUR_TASK_UUID","assistant":"@ascen
 ![37 项目可见](exports/37-bot-assistant-project-light.png)
 ![38 助手右键菜单](exports/38-bot-assistant-menu-light.png)
 ![39 会话模型选择](exports/39-bot-conversation-model-light.png)
+![40 文件预览](exports/40-bot-file-preview-light.png)
+![41 文件预览抽屉](exports/41-bot-file-drawer-dark.png)
+![42 在终端中打开](exports/42-bot-file-terminal-light.png)
 
 ## 15. 待确认
 

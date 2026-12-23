@@ -9,7 +9,7 @@ use crate::workbench::ui::{Palette, col, ui_text};
 use super::{EditorState, Rope};
 use std::{collections::HashMap, sync::Arc};
 mod images;
-pub(super) use images::load_images;
+pub(super) use images::{load_images, load_link_image};
 
 pub(super) struct MarkdownPreview {
     state: Entity<TextViewState>,
@@ -33,11 +33,17 @@ impl Drop for MarkdownPreview {
 impl MarkdownPreview {
     pub(super) fn new(source: &Entity<EditorState>, cx: &mut App) -> Self {
         let (text, truncated) = source_prefix(source.read(cx).text());
+        let mut preview = Self::from_text(&text, truncated, cx);
+        preview.image_paths = image_paths(&text);
+        preview
+    }
+
+    pub(super) fn from_text(text: &str, truncated: bool, cx: &mut App) -> Self {
         Self {
-            state: cx.new(|cx| TextViewState::markdown(&text, cx)),
+            state: cx.new(|cx| TextViewState::markdown(text, cx)),
             truncated,
-            headings: std::sync::Arc::new(headings(&text)),
-            image_paths: image_paths(&text),
+            headings: std::sync::Arc::new(headings(text)),
+            image_paths: Vec::new(),
             image_generation: 0,
             image_loading: None,
             image_identity: Arc::new(()),
@@ -80,7 +86,7 @@ impl MarkdownPreview {
         id: u64,
         filename: &str,
         palette: Palette,
-        owner: gpui_kit::WeakEntity<crate::workbench::Workbench>,
+        open_file: impl Fn(&str, &mut Window, &mut App) + Send + Sync + 'static,
     ) -> impl IntoElement {
         let state = self.state.clone();
         let link_state = self.state.clone();
@@ -135,7 +141,7 @@ impl MarkdownPreview {
                                 ))
                             }
                         })
-                        .on_link_click(move |destination, event, _, cx| {
+                        .on_link_click(move |destination, event, window, cx| {
                             if !markdown::activate_link(event) {
                                 return;
                             }
@@ -158,9 +164,7 @@ impl MarkdownPreview {
                             if let Some(url) = markdown::web_link(destination) {
                                 cx.open_url(url.as_str());
                             } else {
-                                let _ = owner.update(cx, |view, cx| {
-                                    view.open_editor_markdown_link(id, destination, cx);
-                                });
+                                open_file(destination, window, cx);
                             }
                         }),
                 ),
@@ -168,7 +172,7 @@ impl MarkdownPreview {
     }
 }
 
-fn image_paths(source: &str) -> Vec<String> {
+pub(super) fn image_paths(source: &str) -> Vec<String> {
     fn collect(
         node: &::markdown::mdast::Node,
         definitions: &mut HashMap<String, String>,

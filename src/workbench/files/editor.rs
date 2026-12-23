@@ -1,3 +1,4 @@
+pub(in crate::workbench) mod link;
 mod log;
 mod preview;
 
@@ -5,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent,
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, RopeExt,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::tooltip::Tooltip;
@@ -147,6 +148,7 @@ impl Workbench {
         &mut self,
         terminal: u64,
         path: &str,
+        position: Option<Position>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -159,7 +161,42 @@ impl Workbench {
         };
         let id = editor.id;
         self.activate_file_editor(id, window, cx);
+        if let Some(position) = position {
+            self.reveal_file_position(id, position, window, cx);
+        }
         true
+    }
+
+    fn reveal_file_position(
+        &mut self,
+        id: u64,
+        position: Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bot_mode || self.active_file_editor != Some(id) {
+            return;
+        }
+        let Some(editor) = self.file_editors.iter_mut().find(|editor| editor.id == id) else {
+            return;
+        };
+        if position.line as usize >= editor.state.read(cx).text().lines_len() {
+            self.announce(
+                format!("文件当前内容中没有第 {} 行。", position.line + 1),
+                cx,
+            );
+            return;
+        }
+        // Keep the editor's current buffer, including any unsaved edits.
+        editor.follow = None;
+        editor.diff = None;
+        editor.markdown_preview = None;
+        editor.markdown_split = false;
+        editor.state.update(cx, |state, cx| {
+            state.unfold_at(position, cx);
+            state.set_cursor_position(position, window, cx);
+        });
+        cx.notify();
     }
 
     pub(in crate::workbench) fn activate_file_editor(
@@ -185,12 +222,14 @@ impl Workbench {
     pub(super) fn install_file_editor(
         &mut self,
         terminal: u64,
-        id: u64,
+        pending: &PendingEditor,
         entry: RemoteEntry,
         mut original: FileText,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = pending.id;
+        let position = pending.mode.position();
         let local = self.tab(terminal).is_some_and(Tab::is_local);
         let hostname = if local {
             "本地".into()
@@ -262,6 +301,7 @@ impl Workbench {
             }
         });
         let markdown_preview = (language.1 == MARKDOWN_LANGUAGE
+            && position.is_none()
             && self.settings.markdown_auto_preview)
             .then(|| MarkdownPreview::new(&state, cx));
         let editor = FileEditor {
@@ -295,6 +335,9 @@ impl Workbench {
         self.refresh_markdown_images(id, cx);
         if self.active == Some(terminal) && self.file_editor_to_activate == Some(id) {
             self.activate_file_editor(id, window, cx);
+            if let Some(position) = position {
+                self.reveal_file_position(id, position, window, cx);
+            }
         }
     }
 
@@ -385,14 +428,8 @@ impl Workbench {
             return;
         };
         self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
-        let generation = self.bot_link_generation;
         // Editor paths for WSL are already mapped to Windows paths by the file browser.
-        self.list(terminal, file.directory, cx);
-        if let Some(tab) = self.tab_mut(terminal) {
-            tab.files.link_to_open = Some((generation, file.name));
-            tab.files.ignore_initial_prompt =
-                !tab.files.osc_directory && tab.files.terminal_directory.is_none();
-        }
+        self.list_link_file(terminal, file.directory.clone(), file, cx);
     }
 
     pub(in crate::workbench) fn close_file_editor(
@@ -1405,7 +1442,17 @@ impl Workbench {
                 .size_full()
                 .into_any_element()
         } else if let Some(preview) = &editor.markdown_preview {
-            let rendered = preview.render(id, &editor.entry.name, palette, cx.weak_entity());
+            let owner = cx.weak_entity();
+            let rendered = preview.render(
+                id,
+                &editor.entry.name,
+                palette,
+                move |destination, _, cx| {
+                    let _ = owner.update(cx, |view, cx| {
+                        view.open_editor_markdown_link(id, destination, cx);
+                    });
+                },
+            );
             if editor.markdown_split {
                 row()
                     .size_full()

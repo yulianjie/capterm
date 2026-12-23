@@ -625,6 +625,7 @@ impl Workbench {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&files.scroll)
         .with_sizing_behavior(ListSizingBehavior::Auto)
         .flex_1()
         .w_full()
@@ -1917,6 +1918,21 @@ impl Render for FileDragPreview {
 }
 
 impl FilePane {
+    pub(super) fn reveal_link(&self, path: &str, cx: &App) {
+        self.visible_row_count(cx);
+        let visible = self.visible_rows.borrow();
+        let index = match &*visible {
+            Some(rows) => (0..rows.entries.len()).find(|&index| {
+                rows.entry(self, index)
+                    .is_some_and(|row| row.entry.path == path)
+            }),
+            None => self.entries.iter().position(|entry| entry.path == path),
+        };
+        if let Some(index) = index {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
     fn visible_row_count(&self, cx: &App) -> usize {
         let query = self
             .filter

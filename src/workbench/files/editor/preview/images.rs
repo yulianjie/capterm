@@ -159,31 +159,41 @@ pub(in crate::workbench::files::editor) async fn load_images(
             continue;
         };
         total += bytes.len();
-        let Ok(format) = image::guess_format(&bytes) else {
-            continue;
-        };
-        let display = match format {
-            image::ImageFormat::Png => gpui_kit::ImageFormat::Png,
-            image::ImageFormat::Jpeg => gpui_kit::ImageFormat::Jpeg,
-            image::ImageFormat::WebP => gpui_kit::ImageFormat::Webp,
-            _ => continue,
-        };
-        let Ok((width, height)) =
-            image::ImageReader::with_format(std::io::Cursor::new(&bytes), format).into_dimensions()
-        else {
-            continue;
-        };
-        if width == 0
-            || height == 0
-            || width > 8192
-            || height > 8192
-            || u64::from(width) * u64::from(height) > 16_777_216
-        {
-            continue;
+        if let Some(image) = preview_image(bytes) {
+            images.insert(url, image);
         }
-        images.insert(url, Arc::new(gpui_kit::Image::from_bytes(display, bytes)));
     }
     images
+}
+
+pub(in crate::workbench::files::editor) async fn load_link_image(
+    source: &FileSource,
+    directory: &str,
+    name: &str,
+) -> Option<Arc<gpui_kit::Image>> {
+    preview_image(read_file(source, directory, name, MAX_IMAGE).await?)
+}
+
+fn preview_image(bytes: Vec<u8>) -> Option<Arc<gpui_kit::Image>> {
+    let format = image::guess_format(&bytes).ok()?;
+    let display = match format {
+        image::ImageFormat::Png => gpui_kit::ImageFormat::Png,
+        image::ImageFormat::Jpeg => gpui_kit::ImageFormat::Jpeg,
+        image::ImageFormat::WebP => gpui_kit::ImageFormat::Webp,
+        _ => return None,
+    };
+    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .into_dimensions()
+        .ok()?;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return None;
+    }
+    Some(Arc::new(gpui_kit::Image::from_bytes(display, bytes)))
 }
 
 #[cfg(test)]

@@ -163,14 +163,15 @@ impl Workbench {
         }
     }
 
-    fn lookup<T, F>(
+    pub(super) fn lookup<T, F>(
         &mut self,
         profile: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
         operation: impl FnOnce(Target) -> F + Send + 'static,
         completed: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) + 'static,
-    ) where
+    ) -> Option<tokio::task::AbortHandle>
+    where
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
@@ -181,7 +182,7 @@ impl Workbench {
                 window,
                 cx,
             );
-            return;
+            return None;
         };
         let target = self.target_for_lookup(profile, window, cx);
         let slots = self.bot_discovery.slots.clone();
@@ -197,6 +198,7 @@ impl Workbench {
                 .await
                 .context("查询超时")?
         });
+        let abort = work.abort_handle();
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await.context("查询中断").and_then(|r| r);
             let _ = view.update_in(cx, |view, window, cx| {
@@ -205,6 +207,7 @@ impl Workbench {
             });
         })
         .detach();
+        Some(abort)
     }
 
     pub(super) fn browse_bot_folders(

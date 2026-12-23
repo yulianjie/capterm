@@ -498,6 +498,40 @@
 .synth .card-h .muted { white-space: normal; }
 .synth-b { padding: 0 12px 6px; font-size: 13px; line-height: 21px; }
 .synth-b > p { margin: 0 0 3px; }
+.reply-files { display: flex; align-items: center; gap: 2px 7px; flex-wrap: wrap; margin: 7px 0; }
+.reply-files button { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.reply-files button:hover { color: var(--accent-hover); }
+.file-heading { display: flex; align-items: center; gap: 6px; flex: none; height: 48px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+.file-heading > .i { color: var(--accent); }
+.file-heading b { flex: 1; font-size: 13px; }
+.file-heading b, .file-info span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.file-info { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) auto auto; gap: 5px; padding: 9px 12px; border-bottom: 1px solid var(--line); color: var(--text-2); font-size: 12px; }
+.file-info .btn { grid-column: 2 / 4; color: var(--accent); height: 27px; }
+.file-info span[title] { grid-column: 1 / 3; color: var(--muted); font-size: 11.5px; }
+.file-content { flex: 1; min-height: 0; overflow: auto; background: var(--bg-term); user-select: text; }
+.file-report { padding: 15px; font-size: 14px; line-height: 1.65; }
+.file-report h2 { font-size: 23px; line-height: 1.35; margin: 0; }
+.file-report h3 { font-size: 17px; margin: 18px 0 10px; }
+.file-report p { margin: 8px 0; }
+.file-report .muted { font-size: 12px; }
+.file-source { padding: 8px 0; font: 13px/20px var(--font-mono); }
+.file-source div { display: flex; white-space: pre-wrap; overflow-wrap: anywhere; padding-right: 8px; }
+.file-source div.target { background: var(--bg-sel); }
+.file-source span { flex: none; width: 38px; text-align: right; padding-right: 11px; color: var(--muted); user-select: none; }
+.file-image { display: grid; min-height: 100%; align-items: center; padding: 12px; }
+.latency-chart { margin: 0; padding: 14px; font-size: 11.5px; font-variant-numeric: tabular-nums; border: 1px solid var(--line); border-radius: 6px; }
+.latency-chart figcaption, .latency-chart > div { display: flex; align-items: center; gap: 10px; }
+.latency-chart figcaption { margin-bottom: 14px; font-weight: 600; }
+.latency-chart figcaption span { display: flex; align-items: center; gap: 4px; color: var(--text-2); font-weight: 400; }
+.latency-chart figcaption span:first-child { margin-left: auto; }
+.latency-chart figcaption span::before { content: ''; display: block; width: 8px; height: 8px; border-radius: 2px; background: var(--faint); }
+.latency-chart > div { margin: 10px 26px 0 0; }
+.latency-chart > div > span { width: 48px; }
+.latency-chart > div > div { flex: 1; }
+.latency-chart i { display: block; position: relative; height: 8px; border-radius: 0 2px 2px 0; background: var(--faint); }
+.latency-chart i + i { margin-top: 4px; }
+.latency-chart i + i, .latency-chart figcaption span:last-child::before { background: var(--accent); }
+.latency-chart b { position: absolute; left: calc(100% + 5px); top: 50%; transform: translateY(-50%); font: 11px/1 var(--font-mono); color: var(--text-2); }
 .res-row { display: grid; grid-template-columns: 13px max-content minmax(0, 1fr); column-gap: 6px; align-items: start; padding: 3px 0; font-size: 12.5px; line-height: 19px; }
 .res-row .st { margin-top: 2px; }
 .res-row .id { font: 11.5px/19px var(--font-mono); color: var(--muted); }

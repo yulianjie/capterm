@@ -30,13 +30,29 @@ fn right_space(docked: bool, rail: bool, width: f32) -> f32 {
     }
 }
 
+pub(super) fn default_panel_width(tier: usize, preview: bool) -> f32 {
+    match (preview, tier) {
+        (true, 4) => 440.,
+        (true, _) => 400.,
+        (false, 4) => 360.,
+        (false, _) => 320.,
+    }
+}
+
 impl PaneGeometry {
-    pub fn resolve(width: f32, tier: usize, prefs: &BotLayout, drag: Option<PaneDrag>) -> Self {
+    pub fn resolve(
+        width: f32,
+        tier: usize,
+        prefs: &BotLayout,
+        drag: Option<PaneDrag>,
+        preview: bool,
+    ) -> Self {
         let center_min = [0., 0., 480., 520., 560.][tier];
         let mut left_mode = prefs.left_mode[tier]
             .unwrap_or(tier.min(2) as u8)
             .min(tier.min(2) as u8);
-        let mut docked = tier >= 2 && prefs.right_open[tier].unwrap_or(tier >= 3);
+        let mut docked =
+            (preview && tier >= 3) || (tier >= 2 && prefs.right_open[tier].unwrap_or(tier >= 3));
         let mut rail = tier == 2 && !docked;
         let mut nav_width = drag
             .filter(|d| d.side == Side::Left)
@@ -49,7 +65,7 @@ impl PaneGeometry {
             .filter(|d| d.side == Side::Right)
             .map(|d| d.preferred)
             .or(prefs.right_width)
-            .unwrap_or(if tier == 4 { 360. } else { 320. })
+            .unwrap_or(default_panel_width(tier, preview))
             .clamp(300., panel_bound);
         if docked {
             panel_width = panel_width
@@ -105,17 +121,29 @@ mod tests {
     #[test]
     fn artboard_panels_reserve_the_center_and_restore_saved_widths() {
         let mut prefs = BotLayout::default();
-        let wide = PaneGeometry::resolve(1440., 4, &prefs, None);
+        let wide = PaneGeometry::resolve(1440., 4, &prefs, None, false);
         assert_eq!((wide.left_space(), wide.right_space()), (257., 361.));
-        let compact = PaneGeometry::resolve(1024., 2, &prefs, None);
+        let compact = PaneGeometry::resolve(1024., 2, &prefs, None, false);
         assert!(compact.rail && compact.can_pin);
-        assert!(!PaneGeometry::resolve(1013., 2, &prefs, None).can_pin);
+        assert!(!PaneGeometry::resolve(1013., 2, &prefs, None, false).can_pin);
         prefs.right_open[2] = Some(true);
         prefs.left_width = Some(360.);
         prefs.right_width = Some(580.);
-        let tight = PaneGeometry::resolve(1024., 2, &prefs, None);
+        let tight = PaneGeometry::resolve(1024., 2, &prefs, None, false);
         assert!(1024. - tight.left_space() - tight.right_space() >= 480.);
-        let restored = PaneGeometry::resolve(1650., 4, &prefs, None);
+        let restored = PaneGeometry::resolve(1650., 4, &prefs, None, false);
         assert_eq!((restored.nav_width, restored.panel_width), (360., 580.));
+    }
+
+    #[test]
+    fn preview_temporarily_opens_wide_panes_and_uses_a_drawer_when_compact() {
+        let mut prefs = BotLayout::default();
+        prefs.right_open[4] = Some(false);
+        let wide = PaneGeometry::resolve(1440., 4, &prefs, None, true);
+        assert!(wide.docked);
+        assert_eq!(wide.panel_width, 440.);
+        assert!(!PaneGeometry::resolve(1440., 4, &prefs, None, false).docked);
+        assert!(!PaneGeometry::resolve(1024., 2, &prefs, None, true).docked);
+        assert!(!PaneGeometry::resolve(560., 0, &prefs, None, true).docked);
     }
 }

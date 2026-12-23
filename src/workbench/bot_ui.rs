@@ -1,6 +1,7 @@
 mod chrome;
 mod command_output;
 mod conversation_settings;
+mod file_preview;
 mod flow;
 mod form;
 mod inspector;
@@ -174,6 +175,7 @@ pub(super) struct BotWorkspaceUi {
     flow: flow::FlowUi,
     expanded_commands: HashMap<String, ScrollHandle>,
     panel: inspector::PanelUi,
+    file_preview: Option<file_preview::FilePreview>,
     shell: shell::BotShell,
     search: Entity<InputState>,
     _search_events: Subscription,
@@ -231,6 +233,7 @@ impl BotWorkspaceUi {
             flow: Default::default(),
             expanded_commands: Default::default(),
             panel: Default::default(),
+            file_preview: None,
             shell: Default::default(),
             search,
             _search_events: search_events,
@@ -411,6 +414,7 @@ impl Workbench {
             self.bot_link_generation = self.bot_link_generation.wrapping_add(1);
             self.pending_local_link = None;
             let ui = &mut self.bot_ui;
+            ui.file_preview = None;
             let previous = std::mem::replace(&mut ui.active, id);
             let next_panel = ui
                 .active

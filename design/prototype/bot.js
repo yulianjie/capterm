@@ -5,6 +5,7 @@
   'use strict';
 
   const D = window.BOT_DATA;
+  const files = window.REPLY_FILES;
   const P = new URLSearchParams(location.search);
   const root = document.documentElement;
   const $ = (s, r = document) => r.querySelector(s);
@@ -195,6 +196,7 @@
     leftPref: {}, rightPref: {},        // 每个档位分别记住左右栏形态
     navW: null, panelW: null, graphH: null, cmpH: null, cmpBig: false, // 拖动得到的偏好尺寸（全局）
     navOverlay: false, panelOverlay: false,
+    file: SCENE === 'done' && Object.hasOwn(files.items, P.get('file')) ? P.get('file') : null,
     tab: P.get('tab') || (SCENE === 'task' || SCENE === 'dm' ? 'detail' : 'tasks'),
     sel: SCENE === 'task' || (interrupted && P.get('tab') === 'detail') ? { kind: 'task', id: 26 } : SCENE === 'dm' ? { kind: 'bot', id: 'opsdev' } : null,
     dtab: 'activity',
@@ -249,12 +251,14 @@
   function resolve() {
     const W = innerWidth, t = S.tier, d = DEF[t];
     let left = S.leftPref[t], right = S.rightPref[t];
+    if (S.file && (t === 'xl' || t === 'l')) right = 'docked';
     if (t === 's' && left === 'open') left = 'rail';
     if (t === 'xs' && left !== 'hidden') left = 'hidden';
     if ((t === 's' || t === 'xs') && right !== 'closed') right = 'closed';
     let navW = clamp(S.navW == null ? d.navW : S.navW, 200, 360);
     const pmax = Math.max(300, Math.min(600, Math.floor(W * 0.45)));
-    let panelW = clamp(S.panelW == null ? d.panelW || 320 : S.panelW, 300, pmax);
+    const preferred = S.file ? (t === 'xl' ? 440 : 400) : d.panelW || 320;
+    let panelW = clamp(S.panelW ?? preferred, 300, pmax);
     const lw = () => (left === 'open' ? navW + 1 : left === 'rail' ? 57 : 0);
     const rw = () => (right === 'docked' ? panelW + 1 : right === 'rail' ? 44 : 0);
     const fits = () => W - lw() - rw() >= d.cmin;
@@ -269,7 +273,10 @@
     for (const s of steps) { if (fits()) break; s(); }
     return { left, right, navW, panelW, W, H: innerHeight };
   }
-  const panelMode = () => (S.panelOverlay ? (S.tier === 'xs' ? 'page' : 'overlay') : S.L.right === 'docked' ? 'docked' : null);
+  const panelMode = () => {
+    if (!S.panelOverlay && S.L.right === 'docked') return 'docked';
+    return S.panelOverlay || S.file ? (S.tier === 'xs' ? 'page' : 'overlay') : null;
+  };
   const canDock = () => S.tier === 'm' && innerWidth - (S.L.left === 'open' ? S.L.navW + 1 : S.L.left === 'rail' ? 57 : 0) - 301 >= DEF.m.cmin;
 
   function applyLayout() {
@@ -295,7 +302,7 @@
     spn.toggleAttribute('data-off', !panelCol);
     sn.setAttribute('aria-valuenow', navCol);
     spn.setAttribute('aria-valuenow', panelCol);
-    $('#scrim').classList.toggle('on', S.navOverlay || S.panelOverlay);
+    $('#scrim').classList.toggle('on', S.navOverlay || ['overlay', 'page'].includes(panelMode()));
   }
 
   /* ============ 标题栏 ============ */
@@ -549,7 +556,7 @@
   function synthCard(o) {
     const readOnly = room().archived;
     return `<div class="card synth ${o.status || 'done'}"${o.id ? ` id="${o.id}"` : ''}><div class="card-h">${st(o.status || 'done', false)}<span class="ttl">${o.title}</span><span class="muted">${o.meta}</span></div>
-      <div class="synth-b"><p>${o.conclusion}</p>${o.rows.map(([id, tx]) => {
+      <div class="synth-b"><p>${o.conclusion}</p>${o.links || ''}${o.rows.map(([id, tx]) => {
         const task = T(id);
         const result = task.detail || tx;
         return `<div class="res-row ${task.status}">${st(task.status, false)}<button class="id" data-act="open-task" data-task="${id}" ${preview(task.title)}>#${id}</button><span class="res-text" tabindex="0" ${preview(result)}>${esc(result)}</span></div>`;
@@ -699,6 +706,7 @@ ALTER TABLE orders ADD COLUMN region_code text NOT NULL DEFAULT 'cn';</pre></div
       time: '09:29:08',
       cards: synthCard({
         id: 'synth', title: '第 3 轮汇总', status: interrupted ? 'failed' : 'done',
+        links: !interrupted && !decisionReview ? fileLinks(Object.keys(files.items)) : '',
         meta: `${interrupted ? '5 项任务完成' : '6 项任务全部完成'} · 用时 14 分 08 秒`,
         conclusion: interrupted ? 'staging 已更新，24 项冒烟测试通过。镜像扫描因连接中断，需要确认远端状态后继续。' : 'v0.2.2 已部署到 staging，冒烟测试 24 项通过，可以安排上线。',
         rows: [
@@ -980,6 +988,41 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
 
   /* ============ 右栏：协作面板（6.7） ============ */
+  function fileLinks(keys) {
+    return '<div class="reply-files">' + keys.map((key) => {
+      const f = files.items[key];
+      return `<button data-act="preview-file" data-file="${key}" title="${files.root}/${f.name}">${f.title}</button>`;
+    }).join('<span>·</span>') + '</div>';
+  }
+  function latencyChart() {
+    return `<figure class="latency-chart" role="img" aria-label="各接口 P95 耗时对照图，单位为毫秒">
+      <figcaption>P95 耗时（ms）<span>v0.2.1</span><span>v0.2.2</span></figcaption>
+      ${files.timings.map(([name, , prev, curr]) => `<div><span>${name}</span>
+        <div><i style="width:${prev / 2.5}%"><b>${prev}</b></i><i style="width:${curr / 2.5}%"><b>${curr}</b></i></div></div>`).join('')}</figure>`;
+  }
+  function filePanel(zoomed = false) {
+    const f = files.items[S.file], path = files.root + '/' + f.name;
+    let body;
+    if (S.file === 'report') {
+      const l = f.lines;
+      body = `<article class="file-report"><h2>${l[0].slice(2)}</h2><p class="muted">${l[2]}</p>
+        <p>${l[4].replace(/\*\*(.+?)\*\*/, '<strong>$1</strong>')}</p>
+        <h3>${l[6].slice(3)}</h3>${latencyChart()}
+        <h3>${l[10].slice(3)}</h3><p>${l[12]}</p><p>${l[14]}</p>${fileLinks(['data', 'log'])}</article>`;
+    } else if (S.file === 'chart') {
+      body = '<div class="file-image">' + latencyChart() + '</div>';
+    } else {
+      body = '<div class="file-source">' + f.lines.map((line, i) =>
+        `<div class="${f.line === i + 1 ? 'target' : ''}"><span>${i + 1}</span>${esc(line)}</div>`).join('') + '</div>';
+    }
+    return `<div class="file-heading">${ic('file-text')}<b title="${path}">${f.name}${f.line ? ':' + f.line + ':1' : ''}</b>
+      <button class="icon-btn" data-act="${zoomed ? 'pzoom-close' : 'pzoom'}" title="${zoomed ? '还原' : '放大'}">${ic(zoomed ? 'minimize-2' : 'maximize-2')}</button>
+      <button class="icon-btn" data-act="panel-close" title="关闭预览 (Esc)">${ic('x')}</button></div>
+      <div class="file-info"><span>SSH · staging</span>
+        <button class="btn xs" data-act="file-terminal" title="切换到对应的终端并定位文件">${ic('terminal', 'sm')}在终端中打开</button>
+        <span title="${path}">${path}</span><button class="icon-btn sm" data-act="file-copy" title="复制路径">${ic('copy','sm')}</button></div>
+      <div class="file-content" tabindex="0">${body}</div>`;
+  }
   function renderPanel() {
     const el = $('#panel');
     const mode = panelMode();
@@ -987,6 +1030,10 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     if (!mode) { el.innerHTML = ''; el.className = 'panel'; return; }
     el.className = 'panel' + (mode === 'overlay' ? ' overlay' : mode === 'page' ? ' page' : '');
     el.dataset.mode = mode;
+    if (S.file) {
+      el.innerHTML = filePanel() + (mode === 'overlay' ? '<div class="overlay-edge" data-split="drawer" title="拖动调整宽度，双击恢复默认"></div>' : '');
+      return;
+    }
     const body = S.tab === 'members' && SCENE !== 'dm' ? membersTab() : S.tab === 'detail' ? detailTab() : tasksTab();
     el.innerHTML = ptabs(mode) + body + (mode === 'overlay' ? '<div class="overlay-edge" data-split="drawer" title="拖动调整宽度，双击恢复默认"></div>' : '');
     $$('.gbody', el).forEach(drawGraph);
@@ -1532,6 +1579,8 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
   }
 
   function selectRoom(id, projectId = S.project) {
+    S.file = null;
+    S.pzoom = false;
     const draft = $('#cmp-input');
     if (draft && SCENE !== 'dm') S.drafts.set(S.room, draft.value);
     if (SCENE === 'dm') SCENE = 'done';
@@ -1605,6 +1654,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     }
   }
   function zoomDialog() {
+    if (S.file) return `<div class="dialog pzoom" style="width:${Math.min(1120, innerWidth - 48)}px;height:${innerHeight - 96}px">${filePanel(true)}</div>`;
     const title = S.tab === 'members' ? '成员' : S.tab === 'detail' ? '详情' : '任务板 · 第 3 轮';
     const body = S.tab === 'members' && SCENE !== 'dm' ? membersTab() : S.tab === 'detail' ? detailTab() : tasksTab(true);
     return `<div class="dialog pzoom" style="width:${Math.min(1120, innerWidth - 48)}px;height:${innerHeight - 96}px"><div class="dlg-head"><div class="tt"><div class="dlg-title">${title}</div></div><button class="icon-btn" data-act="pzoom-close" title="关闭 (Esc)">${ic('x')}</button></div><div class="pzoom-body">${body}</div></div>`;
@@ -1786,6 +1836,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     renderAll();
   }
   function openPanel(tab) {
+    if (S.file) { S.file = null; applyLayout(); }
     if (tab) S.tab = tab;
     if (panelMode()) { renderAll(); return; }
     if (S.tier === 'xl' || S.tier === 'l') S.rightPref[S.tier] = 'docked';
@@ -1793,6 +1844,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     renderAll();
   }
   function closePanel() {
+    if (S.file) { S.file = null; S.pzoom = false; renderAll(); return; }
     if (S.panelOverlay) S.panelOverlay = false;
     else if (panelMode() === 'docked') S.rightPref[S.tier] = S.tier === 'm' ? 'rail' : 'closed';
     renderAll();
@@ -1809,6 +1861,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     else if (S.dlg === 'composer-model') closeComposerModel();
     else if (S.dlg) closeForm();
     else if (S.pzoom) { S.pzoom = false; renderLayer(); }
+    else if (S.file) closePanel();
     else if (S.gfull) { S.gfull = false; renderGfull(); }
     else if (S.navOverlay || S.panelOverlay) { S.navOverlay = false; S.panelOverlay = false; renderAll(); }
   }
@@ -1822,7 +1875,14 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     'nav-expand': () => { if (S.tier === 's' || S.tier === 'xs') S.navOverlay = true; else S.leftPref[S.tier] = 'open'; renderAll(); },
     'nav-open': () => { S.navOverlay = true; renderAll(); },
     'nav-close': () => { S.navOverlay = false; renderAll(); },
-    scrim: () => { S.navOverlay = false; S.panelOverlay = false; renderAll(); },
+    scrim: () => { if (S.file) return closePanel(); S.navOverlay = false; S.panelOverlay = false; renderAll(); },
+    'preview-file': (a) => { S.file = a.dataset.file; S.navOverlay = false; renderAll(); },
+    'file-terminal': () => { location.href = `index.html?scene=editor&theme=${S.theme}&file=${S.file}`; },
+    'file-copy': async () => {
+      const path = files.root + '/' + files.items[S.file].name;
+      try { await navigator.clipboard.writeText(path); toast('已复制路径'); }
+      catch { toast(path); }
+    },
     sec: (a) => { S.nsec[a.dataset.key] = !S.nsec[a.dataset.key]; renderNav(); },
     conv: (a) => {
       S.navOverlay = false;
@@ -1906,7 +1966,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
     view: (a) => { S.view = a.dataset.v; renderPanel(); },
     'panel-close': closePanel,
     'panel-pin': () => { S.rightPref[S.tier] = 'docked'; S.panelOverlay = false; renderAll(); },
-    prail: (a) => { const k = a.dataset.tab; if (S.panelOverlay && S.tab === k) S.panelOverlay = false; else { S.tab = k; S.panelOverlay = true; } renderAll(); },
+    prail: (a) => { const k = a.dataset.tab; if (!S.file && S.panelOverlay && S.tab === k) S.panelOverlay = false; else { S.file = null; S.tab = k; S.panelOverlay = true; } renderAll(); },
     pzoom: () => { S.pzoom = true; renderLayer(); },
     'pzoom-close': () => { S.pzoom = false; renderLayer(); },
     'cmp-big': () => { S.cmpBig = !S.cmpBig; renderComposer(); },
@@ -2251,7 +2311,7 @@ skill not found: ops-registry-invoke-workflow (searched ~/.codex/skills, ./.code
       return {
         label: '右栏', v0: L.panelW, min: 300, max: Math.max(300, Math.min(600, Math.floor(W * 0.45), W - d.cmin - lw - 1)), def: d.panelW, collapse: 240, collapseText: '松手收起右栏', axis: 'x', sign: -1,
         apply: (v) => $('#ws').style.setProperty('--panel-col', (v < 240 ? 0 : v) + 'px'),
-        commit: (v) => { if (v < 240) S.rightPref[S.tier] = S.tier === 'm' ? 'rail' : 'closed'; else S.panelW = v; renderAll(); },
+        commit: (v) => { if (v < 240) return closePanel(); S.panelW = v; renderAll(); },
         toggle: closePanel
       };
     }

@@ -10,6 +10,9 @@
 
   const D = window.CT_DATA;
   const params = new URLSearchParams(location.search);
+  const reply = window.REPLY_FILES;
+  const linkedFile = params.get('scene') === 'editor' && Object.hasOwn(reply.items, params.get('file'))
+    ? reply.items[params.get('file')] : null;
   const $ = (s, r) => (r || document).querySelector(s);
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -58,7 +61,8 @@
     }, extra || {});
   }
   function editorTab(file, extra) {
-    return Object.assign({ id: 'ed:' + file, kind: 'editor', session: 'prod-api-01', title: file, file, status: 'connected' }, extra || {});
+    const source = linkedFile && Object.values(reply.items).find((item) => item.name === file);
+    return Object.assign({ id: 'ed:' + file, kind: 'editor', session: source ? 'staging' : 'prod-api-01', title: file, file, source, status: 'connected' }, extra || {});
   }
   const activeTab = () => S.tabs.find((t) => t.id === S.active) || null;
   const activeSession = () => { const t = activeTab(); return t ? sessionById(t.session) : null; };
@@ -90,6 +94,17 @@
       S.transfers = [];
     },
     editor() {
+      if (linkedFile) {
+        D.files.staging = {
+          root: reply.root,
+          items: Object.values(reply.items).map((f) => ({ name: f.name, size: f.size, text: !!f.lines, mtime: '今天 09:27' }))
+        };
+        S.tabs = [termTab('staging', 'staging')];
+        if (linkedFile.lines) S.tabs.push(editorTab(linkedFile.name));
+        S.active = S.tabs.at(-1).id;
+        S.selFile = linkedFile.name;
+        return;
+      }
       S.tabs = [
         termTab('prod-api-01', 'prod-api-01'),
         editorTab('compose.yaml', { modified: true }),
@@ -286,21 +301,21 @@
   }
   function renderEditor(t) {
     const conflict = t.file === 'compose.yaml';
-    const lines = t.file === 'compose.yaml' ? D.composeYaml : ['# nginx.conf 预览标签：单击文件打开为预览（标题为斜体），', '# 修改内容或双击后转为固定标签。', '', 'server {', '    listen 80;', '    server_name api.example.org;', '}'];
+    const lines = t.source?.lines || (t.file === 'compose.yaml' ? D.composeYaml : ['# nginx.conf 预览标签：单击文件打开为预览（标题为斜体），', '# 修改内容或双击后转为固定标签。', '', 'server {', '    listen 80;', '    server_name api.example.org;', '}']);
     const body = lines.map((ln, i) => {
       const no = i + 1;
-      const cls = conflict && no === 21 ? ' modified active' : '';
+      const cls = t.source?.line === no ? ' active' : conflict && no === 21 ? ' modified active' : '';
       const caret = conflict && no === 21 ? '<span class="ed-caret"></span>' : '';
       return `<div class="el${cls}"><span class="ln">${no}</span><span class="mk"></span><span class="code">${t.file === 'compose.yaml' ? hlYaml(ln) : `<span class="${ln.startsWith('#') ? 's-com' : ''}">${esc(ln)}</span>`}${caret}</span></div>`;
     }).join('');
     return `<div class="editor">
       <div class="ed-toolbar">
         ${ic('file-code', 'sm')}
-        <span class="ed-path">/srv/api/current/<b>${esc(t.file)}</b></span>
-        <span class="tag outline">${ic('server')}prod-api-01</span>
+        <span class="ed-path">${esc(D.files[t.session].root)}/<b>${esc(t.file)}</b></span>
+        <span class="tag outline">${ic('server')}${esc(t.session)}</span>
         <span class="grow"></span>
         <div class="ed-meta">
-          <button title="语言">${t.file === 'compose.yaml' ? 'YAML' : 'Nginx'}</button>
+          <button title="语言">${t.source?.language || (t.file === 'compose.yaml' ? 'YAML' : 'Nginx')}</button>
           <button title="编码">UTF-8</button>
           <button title="换行符">LF</button>
           <button title="缩进">空格：2</button>
@@ -329,7 +344,7 @@
       const agent = t.agent ? `<span title="检测到 ${esc(t.agent.name)}">${ic('bot', 'agent-ic')}</span>` : '';
       const badge = t.badge ? `<span class="tbadge">${ic('bell-ring')}${esc(t.badge)}</span>` : '';
       const tail = t.modified ? '<span class="mod-dot" title="有未保存的修改"></span>' : `<span class="close" data-close="${esc(t.id)}" title="关闭 (Ctrl+Shift+W)">${ic('x', 'xs')}</span>`;
-      const tip = t.kind === 'editor' ? `prod-api-01:/srv/api/current/${t.file}` : `${t.title}（${statusText(t.status)}）`;
+      const tip = t.kind === 'editor' ? `${t.session}:${D.files[t.session].root}/${t.file}` : `${t.title}（${statusText(t.status)}）`;
       return `<div class="tab${t.preview ? ' preview' : ''}" role="tab" aria-selected="${sel}" data-tab="${esc(t.id)}" title="${esc(tip)}">${lead}<span class="label">${esc(t.title)}</span>${agent}${badge}${tail}</div>`;
     }).join('');
     $('#tabbar').innerHTML = `<div class="tabs">${html}</div><button class="icon-btn tab-add" id="tab-add" title="新建连接 (Ctrl+Shift+T)">${ic('plus')}</button>
@@ -658,7 +673,8 @@
     if (t.status === 'connected') left += `<span class="sb" title="密钥交换 curve25519-sha256，主机密钥 ED25519">${ic('lock')}chacha20-poly1305</span><span class="sb">${ic('activity')}往返 ${total} ms</span>`;
     else if (t.status === 'connecting') left += `<span class="sb">${ic('route')}已建立 ${t.conn.reached} / ${s.hops.length + 1} 跳</span>`;
     let right;
-    if (t.kind === 'editor') right = `<span class="sb">行 21，列 47</span><span class="sb">YAML</span><span class="sb">UTF-8</span><span class="sb">LF</span><span class="sb caution-text">未保存</span>`;
+    if (t.source) right = `<span class="sb">行 ${t.source.line || 1}，列 1</span><span class="sb">${t.source.language}</span><span class="sb">UTF-8</span><span class="sb">LF</span>`;
+    else if (t.kind === 'editor') right = `<span class="sb">行 21，列 47</span><span class="sb">YAML</span><span class="sb">UTF-8</span><span class="sb">LF</span><span class="sb caution-text">未保存</span>`;
     else right = `<span class="sb">xterm-256color</span><span class="sb" id="sb-size">—</span><span class="sb">UTF-8</span>`;
     const tr = S.transfers.filter((x) => !x.done).length;
     if (tr) right += `<span class="sb click" id="sb-transfers">${ic('arrow-up-from-line')}${tr} 个传输</span>`;
