@@ -2,6 +2,20 @@ use super::*;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+#[test]
+fn window_resolution_fits_physical_pixels_within_frame_limits() {
+    assert_eq!(window_resolution(901.6, 643.4), Some((902, 643)));
+    assert_eq!(window_resolution(0., 720.), None);
+    assert_eq!(window_resolution(1920., f32::NAN), None);
+    assert_eq!(window_resolution(16384., 2048.), Some((8192, 1024)));
+    assert_eq!(window_resolution(8192., 8192.), Some((4096, 4096)));
+    for (w, h) in [(7680., 4320.), (5120., 2880.), (4320., 7680.)] {
+        let (width, height) = window_resolution(w, h).unwrap();
+        assert!(frame_pixels(width, height).is_ok());
+        assert!((f32::from(width) / f32::from(height) - w / h).abs() < 0.001);
+    }
+}
+
 async fn exchange(server: impl AsyncFnOnce(TcpStream), client: impl AsyncFnOnce(u16)) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();

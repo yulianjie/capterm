@@ -717,6 +717,9 @@ impl Workbench {
     }
 
     pub(super) fn toggle_left(&mut self, cx: &mut Context<Self>) {
+        if self.file_panel() == FilePanel::Unavailable {
+            return;
+        }
         if self.focus_mode {
             self.focus_mode = false;
         }

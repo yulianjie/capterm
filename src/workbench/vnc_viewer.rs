@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::ElementExt;
 use gpui_kit::component::Theme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -34,6 +35,9 @@ pub(super) struct VncViewer {
     desktop: Option<(u16, u16)>,
     original_size: Option<(u16, u16)>,
     layout: Layout,
+    auto_resize: bool,
+    resize_target: Option<(u16, u16)>,
+    resize_timer: Option<Task<()>>,
     share_clipboard: bool,
     notice: Option<&'static str>,
     notice_timer: Option<Task<()>>,
@@ -66,6 +70,9 @@ impl VncViewer {
             desktop: None,
             original_size: None,
             layout: Layout::Fixed,
+            auto_resize: true,
+            resize_target: None,
+            resize_timer: None,
             share_clipboard: true,
             notice: None,
             notice_timer: None,
@@ -157,7 +164,7 @@ impl VncViewer {
         self.set_phase(Phase::Disconnected, cx);
     }
 
-    pub(super) fn release_input(&mut self, cx: &mut Context<Self>) {
+    fn release_input(&mut self, cx: &mut Context<Self>) {
         self.release_controls(cx);
         self.send_control(
             Input::ResetClipboard {
@@ -165,6 +172,77 @@ impl VncViewer {
             },
             cx,
         );
+    }
+
+    pub(super) fn deactivate(&mut self, cx: &mut Context<Self>) {
+        if self.resize_timer.is_some() {
+            self.cancel_resize();
+        }
+        self.release_input(cx);
+    }
+
+    fn cancel_resize(&mut self) {
+        self.resize_timer = None;
+        self.resize_target = None;
+    }
+
+    fn select_resolution(&mut self, preset: Option<(u16, u16)>, cx: &mut Context<Self>) {
+        if !matches!(self.layout, Layout::Single(_)) {
+            return;
+        }
+        self.cancel_resize();
+        self.auto_resize = preset.is_none();
+        if let Some(size) = preset {
+            self.request_resize(size, cx);
+        }
+        cx.emit(ViewerEvent::Changed);
+        cx.notify();
+    }
+
+    fn request_resize(&mut self, (width, height): (u16, u16), cx: &mut Context<Self>) {
+        if let Layout::Single(screen) = self.layout {
+            self.send_control(
+                Input::Resize {
+                    width,
+                    height,
+                    screen,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn fit_window(&mut self, size: Size<Pixels>, scale: f32, cx: &mut Context<Self>) {
+        let target = vnc::window_resolution(
+            f32::from(size.width) * scale,
+            f32::from(size.height) * scale,
+        );
+        if self.resize_target == target {
+            return;
+        }
+        self.cancel_resize();
+        let Some(size) = target else {
+            return;
+        };
+        if self.desktop == target {
+            return;
+        }
+        // Remember the measured size even after the timer fires. A server that
+        // rounds or rejects it must not get a new request on every frame.
+        self.resize_target = target;
+        self.resize_timer = Some(cx.spawn(async move |viewer, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                if viewer.auto_resize && viewer.resize_target == target {
+                    viewer.resize_timer = None;
+                    if viewer.desktop != target {
+                        viewer.request_resize(size, cx);
+                    }
+                }
+            });
+        }));
     }
 
     fn handle_event(&mut self, event: vnc::Event, cx: &mut Context<Self>) {
@@ -177,7 +255,11 @@ impl VncViewer {
                 self.desktop = Some((width, height));
                 self.original_size.get_or_insert((width, height));
                 self.layout = layout;
+                if !matches!(layout, Layout::Single(_)) {
+                    self.cancel_resize();
+                }
                 cx.emit(ViewerEvent::Changed);
+                cx.notify();
             }
             vnc::Event::Notice(message) => self.show_notice(message, cx),
             vnc::Event::Clipboard(text) if self.share_clipboard => {
@@ -233,6 +315,7 @@ impl VncViewer {
     }
 
     fn stop_transport(&mut self) {
+        self.cancel_resize();
         self.input = None;
         self.desktop = None;
         self.original_size = None;
@@ -423,6 +506,16 @@ impl Render for VncViewer {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed));
+        if self.auto_resize && matches!(self.layout, Layout::Single(_)) {
+            // Measure the whole desktop area, including any letterboxing.
+            // A server can report its screen layout before the first frame.
+            let viewer = cx.entity();
+            viewport = viewport.on_prepaint(move |bounds, window, cx| {
+                viewer.update(cx, |viewer, cx| {
+                    viewer.fit_window(bounds.size, window.scale_factor(), cx);
+                });
+            });
+        }
         if let Some(frame) = self.image.as_ref() {
             viewport = viewport
                 .bg(rgb(0x0b0e12))

@@ -121,6 +121,38 @@ enum Drawer {
     Monitor,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilePanel {
+    Unavailable,
+    Closed,
+    Docked,
+    Drawer,
+}
+
+impl FilePanel {
+    // The session only masks the user's choice. SSH keeps its panel even
+    // while connecting or disconnected, before an SFTP handle exists.
+    fn resolve(
+        protocol: Option<Protocol>,
+        compact: bool,
+        docked: bool,
+        drawer: Option<Drawer>,
+    ) -> Self {
+        if matches!(
+            protocol,
+            Some(Protocol::Telnet | Protocol::Vnc | Protocol::Rdp)
+        ) {
+            Self::Unavailable
+        } else if compact && drawer == Some(Drawer::Files) {
+            Self::Drawer
+        } else if !compact && docked {
+            Self::Docked
+        } else {
+            Self::Closed
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 enum SendTarget {
     #[default]
@@ -579,6 +611,17 @@ impl Workbench {
         self.active.and_then(|id| self.tab(id))
     }
 
+    fn file_panel(&self) -> FilePanel {
+        FilePanel::resolve(
+            self.active_tab()
+                .and_then(Tab::profile)
+                .map(|profile| profile.protocol),
+            self.compact,
+            self.left_visible,
+            self.drawer,
+        )
+    }
+
     fn tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
@@ -775,6 +818,7 @@ impl Workbench {
 
     fn activate_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab(id) {
+            let files_were_open = self.active.is_some() && self.file_panel() == FilePanel::Drawer;
             if self.active != Some(id) {
                 self.release_active_vnc_input(cx);
             }
@@ -791,14 +835,21 @@ impl Workbench {
             for note in self.notifications.iter_mut().filter(|note| note.tab == id) {
                 note.read = true;
             }
-            self.drawer = None;
+            // Keep a compact file drawer across tabs that temporarily mask it.
+            // Ordinary switches between file-capable tabs still dismiss it.
+            if !self.compact
+                || self.drawer != Some(Drawer::Files)
+                || (files_were_open && self.file_panel() == FilePanel::Drawer)
+            {
+                self.drawer = None;
+            }
             cx.notify();
         }
     }
 
     fn release_active_vnc_input(&self, cx: &mut Context<Self>) {
         if let Some(viewer) = self.active_tab().and_then(Tab::vnc) {
-            viewer.update(cx, |viewer, cx| viewer.release_input(cx));
+            viewer.update(cx, |viewer, cx| viewer.deactivate(cx));
         }
     }
 
@@ -2241,7 +2292,29 @@ async fn send_shell_output(id: u64, bytes: Vec<u8>, events: &async_channel::Send
 
 #[cfg(test)]
 mod tab_tests {
-    use super::{Event, SHELL_OUTPUT_BUDGET_BYTES, ShellEvent, relay_shell_output, reorder_tabs};
+    use super::{
+        Drawer, Event, FilePanel, Protocol, SHELL_OUTPUT_BUDGET_BYTES, ShellEvent,
+        relay_shell_output, reorder_tabs,
+    };
+
+    #[test]
+    fn file_panel_restores_the_terminal_choice_after_sessions_without_files() {
+        for (compact, docked, drawer, expected) in [
+            (false, true, None, FilePanel::Docked),
+            (false, false, None, FilePanel::Closed),
+            (true, true, None, FilePanel::Closed),
+            (true, false, Some(Drawer::Files), FilePanel::Drawer),
+            (true, true, Some(Drawer::Sessions), FilePanel::Closed),
+        ] {
+            let panel = |protocol| FilePanel::resolve(protocol, compact, docked, drawer);
+            assert_eq!(panel(Some(Protocol::Ssh)), expected);
+            for protocol in [Protocol::Vnc, Protocol::Telnet, Protocol::Rdp] {
+                assert_eq!(panel(Some(protocol)), FilePanel::Unavailable);
+            }
+            assert_eq!(panel(None), expected); // local terminal
+            assert_eq!(panel(Some(Protocol::Ssh)), expected);
+        }
+    }
 
     #[test]
     fn reorders_workspace_tabs_in_either_direction() {

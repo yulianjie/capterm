@@ -201,15 +201,6 @@ impl Workbench {
         }
         let tab = self.active_tab();
         let local = tab.is_some_and(Tab::is_local);
-        let unsupported = tab
-            .and_then(Tab::profile)
-            .map(|profile| profile.protocol)
-            .filter(|protocol| {
-                matches!(
-                    protocol,
-                    crate::config::Protocol::Telnet | crate::config::Protocol::Vnc
-                )
-            });
         let active = tab.filter(|tab| tab.has_file_browser()).map(|tab| tab.id);
         let refresh = file_tool("file-refresh", IconName::RefreshCw, "刷新文件", palette)
             .disabled(active.is_none())
@@ -246,13 +237,11 @@ impl Workbench {
             .border_b_1()
             .border_color(palette.line)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("文件"))
-            .when(unsupported.is_none(), |row| {
-                row.child(badge(
-                    if local { "本地" } else { "SFTP" },
-                    palette,
-                    mono.clone(),
-                ))
-            })
+            .child(badge(
+                if local { "本地" } else { "SFTP" },
+                palette,
+                mono.clone(),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -262,18 +251,8 @@ impl Workbench {
                     .text_size(ui_text(12.))
                     .child(tab.map_or_else(String::new, |tab| tab.name().to_owned())),
             )
-            .when(unsupported.is_none(), |row| row.child(refresh).child(more))
-            .when(unsupported.is_some(), |row| {
-                row.child(
-                    file_tool(
-                        "collapse-session-files",
-                        IconName::PanelLeftClose,
-                        "收起文件面板",
-                        palette,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_left(cx))),
-                )
-            });
+            .child(refresh)
+            .child(more);
         let pane = col()
             .w(width)
             .h_full()
@@ -284,8 +263,7 @@ impl Workbench {
             .border_color(palette.line)
             .child(heading);
         let Some(tab) = tab.filter(|tab| tab.has_file_browser()) else {
-            let connecting =
-                tab.filter(|tab| unsupported.is_none() && tab.phase == Phase::Connecting);
+            let connecting = tab.filter(|tab| tab.phase == Phase::Connecting);
             return pane
                 .child(
                     col()
@@ -305,13 +283,7 @@ impl Workbench {
                         ))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(
                             connecting.map_or_else(
-                                || {
-                                    if let Some(protocol) = unsupported {
-                                        format!("{} 会话无文件浏览", protocol.label())
-                                    } else {
-                                        "还没有可浏览的文件".into()
-                                    }
-                                },
+                                || "还没有可浏览的文件".into(),
                                 |tab| format!("{} {}", tab.phase.label(tab.is_local()), tab.name()),
                             ),
                         ))

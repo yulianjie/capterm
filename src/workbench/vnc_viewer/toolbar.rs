@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use super::{Input, Layout, Phase, VncViewer};
 use crate::workbench::ui::{Palette, col, icon_tool, row, tool, ui_text};
-use crate::workbench::{Tab, Workbench};
+use crate::workbench::{Drawer, Tab, Workbench};
 
 pub(in crate::workbench) struct Fullscreen {
     tab: u64,
@@ -36,7 +36,9 @@ impl Workbench {
             return;
         };
         self.focus_tab(tab, window, cx);
-        self.drawer = None;
+        if self.drawer != Some(Drawer::Files) {
+            self.drawer = None;
+        }
         self.notifications_open = false;
         let active = window.is_fullscreen();
         self.vnc_fullscreen = Some(Fullscreen {
@@ -171,11 +173,24 @@ impl Workbench {
                     .disabled(!enabled)
                     .dropdown_menu(move |mut menu, _, cx| {
                         let state = resize.read(cx);
+                        let can_resize = matches!(state.layout, Layout::Single(_));
                         menu = menu.label(match state.layout {
                             Layout::Single(_) => "远程分辨率",
-                            Layout::Fixed => "服务端未提供分辨率切换",
-                            Layout::Multiple => "仅支持调整单屏桌面",
+                            Layout::Fixed => "服务端不支持调整，仅等比缩放",
+                            Layout::Multiple => "多屏桌面仅等比缩放",
                         });
+                        let viewer = resize.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("自适应窗口")
+                                .checked(state.auto_resize || !can_resize)
+                                .disabled(!can_resize || state.auto_resize)
+                                .on_click(move |_, window, cx| {
+                                    viewer.update(cx, |viewer, cx| {
+                                        viewer.focus(window, cx);
+                                        viewer.select_resolution(None, cx);
+                                    })
+                                }),
+                        );
                         let mut sizes = vec![
                             ("1080p", 1920, 1080),
                             ("2K", 2560, 1440),
@@ -187,27 +202,18 @@ impl Workbench {
                             sizes.insert(0, ("初始", w, h));
                         }
                         for (label, width, height) in sizes {
-                            let selected = state.desktop == Some((width, height));
+                            let selected = can_resize
+                                && !state.auto_resize
+                                && state.desktop == Some((width, height));
                             let viewer = resize.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("{label} · {width} × {height}"))
                                     .checked(selected)
-                                    .disabled(
-                                        selected || !matches!(state.layout, Layout::Single(_)),
-                                    )
+                                    .disabled(selected || !can_resize)
                                     .on_click(move |_, window, cx| {
                                         viewer.update(cx, |viewer, cx| {
                                             viewer.focus(window, cx);
-                                            if let Layout::Single(screen) = viewer.layout {
-                                                viewer.send_control(
-                                                    Input::Resize {
-                                                        width,
-                                                        height,
-                                                        screen,
-                                                    },
-                                                    cx,
-                                                );
-                                            }
+                                            viewer.select_resolution(Some((width, height)), cx);
                                         })
                                     }),
                             );

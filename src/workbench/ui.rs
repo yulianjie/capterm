@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use super::{Drawer, Phase, SendTarget, Session, Tab, Workbench};
+use super::{Drawer, FilePanel, Phase, SendTarget, Session, Tab, Workbench};
 use crate::config::{ConnectionProfile, DEFAULT_UI_FONT_SIZE, Protocol, SessionIcon, Settings};
 use crate::local::LocalShell;
 use crate::shortcuts::ShortcutAction;
@@ -437,7 +437,8 @@ impl Render for Workbench {
                     r.child(self.notification_center(p, cx))
                 });
         }
-        let full_left = !self.focus_mode && !compact && self.left_visible;
+        let files = self.file_panel();
+        let full_left = !self.focus_mode && files == FilePanel::Docked;
         let full_right = !self.focus_mode && !narrow_right && self.right_visible;
         let rail = !self.focus_mode && narrow_right && self.right_visible;
         let right_reserve = if full_right {
@@ -509,7 +510,7 @@ impl Render for Workbench {
             workspace = workspace.child(self.rail(p, cx));
         }
         let drawer = match self.drawer {
-            Some(Drawer::Files) if !self.focus_mode && compact => {
+            Some(Drawer::Files) if !self.focus_mode && files == FilePanel::Drawer => {
                 let width = px(272.).min(size.width - px(52.));
                 Some((true, self.render_files(width, p, mono.clone(), window, cx)))
             }
@@ -659,11 +660,9 @@ impl Workbench {
     }
 
     fn top(&self, p: Palette, mono: SharedString, width: Pixels, cx: &Context<Self>) -> TitleBar {
-        let files_open = if self.compact {
-            self.drawer == Some(Drawer::Files)
-        } else {
-            self.left_visible
-        };
+        let files = self.file_panel();
+        let can_toggle_files = !self.bot_mode && files != FilePanel::Unavailable;
+        let files_open = matches!(files, FilePanel::Docked | FilePanel::Drawer);
         TitleBar::new()
             .h(px(40.))
             .bg(p.app)
@@ -742,7 +741,7 @@ impl Workbench {
                                     )),
                                 )
                             })
-                            .when(!self.bot_mode, |actions| {
+                            .when(can_toggle_files, |actions| {
                                 actions.child(
                                     chrome_icon_tool(
                                         "toggle-files",

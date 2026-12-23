@@ -315,6 +315,20 @@ async fn discard_bytes(stream: &mut (impl AsyncRead + Unpin), mut remaining: usi
     Ok(())
 }
 
+/// Preserve the viewport's aspect ratio even when a HiDPI display exceeds
+/// the framebuffer limits. Invalid geometry must never reach the writer.
+pub fn window_resolution(width: f32, height: f32) -> Option<(u16, u16)> {
+    let (width, height) = (f64::from(width.round()), f64::from(height.round()));
+    if !width.is_finite() || !height.is_finite() || width < 1. || height < 1. {
+        return None;
+    }
+    let scale = 1_f64
+        .min(f64::from(MAX_FRAME_EDGE) / width.max(height))
+        .min((MAX_FRAME_PIXELS as f64 / (width * height)).sqrt());
+    let (width, height) = ((width * scale) as u16, (height * scale) as u16);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn frame_pixels(width: u16, height: u16) -> Result<usize> {
     let pixels = usize::from(width) * usize::from(height);
     ensure!(

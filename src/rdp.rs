@@ -43,8 +43,21 @@ pub async fn launch(host: &str, port: u16) -> Result<()> {
 #[cfg(windows)]
 async fn launch_client(endpoint: &str) -> Result<()> {
     let mut command = Command::new(crate::local::system_directory()?.join("mstsc.exe"));
-    command.arg(format!("/v:{endpoint}"));
-    spawn_client(command, "无法启动 Windows 远程桌面连接（mstsc.exe）")
+    let profile = client_profile(".rdp", &windows_profile(endpoint))?;
+    command.arg(&profile);
+    spawn_client(
+        command,
+        profile,
+        "无法启动 Windows 远程桌面连接（mstsc.exe）",
+    )
+}
+
+#[cfg(any(test, windows))]
+fn windows_profile(endpoint: &str) -> String {
+    // mstsc exposes smart sizing through a connection file.
+    format!(
+        "full address:s:{endpoint}\r\nscreen mode id:i:1\r\ndynamic resolution:i:1\r\nsmart sizing:i:1\r\n"
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -65,18 +78,47 @@ async fn launch_client(endpoint: &str) -> Result<()> {
 #[cfg(any(test, target_os = "macos"))]
 fn mac_url(endpoint: &str) -> String {
     let endpoint = endpoint.replace('[', "%5B").replace(']', "%5D");
-    format!("rdp://full%20address=s:{endpoint}")
+    format!("rdp://full%20address=s:{endpoint}&screen%20mode%20id=i:1&dynamic%20resolution=i:1")
 }
 
 #[cfg(target_os = "linux")]
 async fn launch_client(endpoint: &str) -> Result<()> {
     let mut command = Command::new("remmina");
-    command.args(["-c", &format!("rdp://{endpoint}")]);
-    spawn_client(command, "无法启动 Remmina，请安装 Remmina 和 RDP 插件")
+    let profile = client_profile(".remmina", &remmina_profile(endpoint))?;
+    command.arg("-c").arg(&profile);
+    spawn_client(
+        command,
+        profile,
+        "无法启动 Remmina，请安装 Remmina 和 RDP 插件",
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn remmina_profile(endpoint: &str) -> String {
+    format!(
+        "[remmina]\nname={endpoint}\nprotocol=RDP\nserver={endpoint}\nresolution_mode=2\nscale=2\n"
+    )
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+fn client_profile(suffix: &str, contents: &str) -> Result<tempfile::TempPath> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("CapTerm-")
+        .suffix(suffix)
+        .tempfile()
+        .context("无法创建 RDP 临时连接文件")?;
+    file.write_all(contents.as_bytes())
+        .context("无法写入 RDP 临时连接文件")?;
+    Ok(file.into_temp_path())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn spawn_client(mut command: Command, error_context: &str) -> Result<()> {
+fn spawn_client(
+    mut command: Command,
+    profile: tempfile::TempPath,
+    error_context: &str,
+) -> Result<()> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -85,6 +127,7 @@ fn spawn_client(mut command: Command, error_context: &str) -> Result<()> {
         .with_context(|| error_context.to_owned())?;
     tokio::spawn(async move {
         let _ = child.wait().await;
+        drop(profile);
     });
     Ok(())
 }
@@ -176,12 +219,37 @@ mod tests {
         }
         assert_eq!(
             mac_url("pc.example:3389"),
-            "rdp://full%20address=s:pc.example:3389"
+            "rdp://full%20address=s:pc.example:3389&screen%20mode%20id=i:1&dynamic%20resolution=i:1"
         );
         assert_eq!(
             mac_url("[::1]:3389"),
-            "rdp://full%20address=s:%5B::1%5D:3389"
+            "rdp://full%20address=s:%5B::1%5D:3389&screen%20mode%20id=i:1&dynamic%20resolution=i:1"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn external_clients_receive_temporary_windowed_profiles() -> Result<()> {
+        let endpoint = "[2001:db8::1]:3390";
+        for (suffix, contents, expected) in [
+            (
+                ".rdp",
+                windows_profile(endpoint),
+                "full address:s:[2001:db8::1]:3390\r\nscreen mode id:i:1\r\ndynamic resolution:i:1\r\nsmart sizing:i:1\r\n",
+            ),
+            (
+                ".remmina",
+                remmina_profile(endpoint),
+                "[remmina]\nname=[2001:db8::1]:3390\nprotocol=RDP\nserver=[2001:db8::1]:3390\nresolution_mode=2\nscale=2\n",
+            ),
+        ] {
+            let file = client_profile(suffix, &contents)?;
+            let path = file.to_path_buf();
+            assert!(path.to_string_lossy().ends_with(suffix));
+            assert_eq!(std::fs::read_to_string(&path)?, expected);
+            drop(file);
+            assert!(!path.try_exists()?);
+        }
         Ok(())
     }
 
