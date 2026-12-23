@@ -1,8 +1,13 @@
-use super::*;
+use super::ui::{Palette, app_logo, chrome_icon_tool, icon, row, ui_text};
+use super::{FilePanel, Workbench};
 use crate::shortcuts::ShortcutAction;
-use crate::workbench::ui::{app_logo, chrome_icon_tool};
+use gpui_kit::assets::IconName;
 #[cfg(not(target_os = "windows"))]
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 
 pub(super) fn wait_badge(count: usize, p: Palette) -> Div {
     let (bg, fg) = if p.base.l > 0.5 {
@@ -24,17 +29,12 @@ pub(super) fn wait_badge(count: usize, p: Palette) -> Div {
 }
 
 impl Workbench {
-    pub(in crate::workbench) fn titlebar_identity(
-        &self,
-        width: Pixels,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let compact = self.bot_width_tier(width) == 0;
+    fn titlebar_identity(&self, width: Pixels, p: Palette, cx: &Context<Self>) -> Div {
         row()
             .gap(px(9.))
             .child(app_logo())
-            .when(!compact, |brand| {
+            // Leave room for the mode labels and pending count at larger UI font sizes.
+            .when(width >= px(700.), |brand| {
                 brand.child(
                     div()
                         .flex_shrink_0()
@@ -44,12 +44,11 @@ impl Workbench {
                         .child("CapTerm"),
                 )
             })
-            .child(
-                div()
-                    .ml(px(6.))
-                    .flex_shrink_0()
-                    .child(self.mode_switch(compact, p, cx)),
-            )
+            .child(div().ml(px(6.)).flex_shrink_0().child(self.mode_switch(
+                width < px(640.),
+                p,
+                cx,
+            )))
     }
 
     fn mode_switch(&self, compact: bool, p: Palette, cx: &Context<Self>) -> impl IntoElement {
@@ -113,24 +112,30 @@ impl Workbench {
             )
     }
 
-    pub(in crate::workbench) fn bot_title_bar(
-        &self,
-        p: Palette,
-        width: Pixels,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let tier = self.bot_width_tier(width);
-        let (left_on, right_on) = self.bot_panel_buttons();
-        let search = row()
-            .id("bot-search-palette")
+    fn open_titlebar_palette(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bot_mode {
+            self.bot_palette(window, cx);
+        } else {
+            self.command_palette(window, cx);
+        }
+    }
+
+    fn titlebar_search(&self, width: Pixels, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let label = if self.bot_mode {
+            "搜索会话、助手、任务和消息"
+        } else {
+            "搜索会话、命令，或输入 user@host / telnet://host"
+        };
+        let icon_only = width < px(900.);
+        row()
+            .id("command-palette-trigger")
             .occlude()
             .h(px(28.))
-            .min_w_0()
-            .items_center()
             .gap(px(8.))
-            .pl(px(if tier == 1 { 6. } else { 10. }))
-            .pr(px(4.))
+            .when(icon_only, |r| r.w(px(28.)).flex_shrink_0().justify_center())
+            .when(!icon_only, |r| {
+                r.w(px(460.)).flex_shrink(1.).pl(px(10.)).pr(px(4.))
+            })
             .border_1()
             .border_color(p.line)
             .rounded(px(6.))
@@ -138,13 +143,11 @@ impl Workbench {
             .hover(|s| s.border_color(p.line_strong))
             .tab_index(0)
             .role(Role::Button)
-            .aria_label("搜索会话、助手、任务和消息")
+            .aria_label(label)
             .cursor_pointer()
-            .tooltip(|w, c| Tooltip::new("搜索会话、助手、任务和消息").build(w, c))
-            .when(tier != 1, |r| r.w(px(420.)).flex_shrink(1.).min_w(px(200.)))
-            .when(tier == 1, |r| r.w(px(28.)).flex_shrink_0())
+            .tooltip(move |w, c| Tooltip::new(label).build(w, c))
             .child(icon(IconName::Search, 14., p.dim))
-            .when(tier >= 2, |r| {
+            .when(!icon_only, |r| {
                 r.child(
                     div()
                         .flex_1()
@@ -152,10 +155,10 @@ impl Workbench {
                         .truncate()
                         .text_size(ui_text(12.5))
                         .text_color(p.dim)
-                        .child("搜索会话、助手、任务和消息"),
+                        .child(label),
                 )
             })
-            .when(tier >= 3, |r| {
+            .when(width >= px(1200.), |r| {
                 r.child(
                     row().gap(px(3.)).children(
                         self.settings
@@ -182,16 +185,31 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, c| {
                 if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                    v.bot_palette(w, c);
+                    v.open_titlebar_palette(w, c);
                     w.prevent_default();
                     c.stop_propagation();
                 }
             }))
-            .on_click(cx.listener(|v, _, w, c| v.bot_palette(w, c)));
+            .on_click(cx.listener(|v, _, w, c| v.open_titlebar_palette(w, c)))
+    }
+
+    fn titlebar_actions(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let (left_on, right_on) = if self.bot_mode {
+            let (left, right) = self.bot_panel_buttons();
+            (Some(left), right)
+        } else {
+            let left = match self.file_panel() {
+                FilePanel::Unavailable => None,
+                FilePanel::Closed => Some(false),
+                FilePanel::Docked | FilePanel::Drawer => Some(true),
+            };
+            (left, self.right_visible)
+        };
+        let shortcuts = &self.settings.shortcuts;
         let notice = div()
             .relative()
             .child(
-                chrome_icon_tool("bot-notifications", IconName::Bell, "通知", p).on_click(
+                chrome_icon_tool("open-notifications", IconName::Bell, "通知", p).on_click(
                     cx.listener(|v, _, _, c| {
                         v.notifications_open = !v.notifications_open;
                         c.notify();
@@ -203,70 +221,97 @@ impl Workbench {
                     div()
                         .absolute()
                         .right(px(5.))
-                        .top(px(4.))
+                        .top(px(5.))
                         .size(px(6.))
                         .rounded_full()
                         .bg(p.accent),
                 )
             });
-        let controls = row()
-            .id("bot-title-actions")
+        row()
+            .id("titlebar-actions")
             .occlude()
             .gap(px(2.))
-            .pr(px(10.))
+            .pr(px(12.))
             .flex_shrink_0()
-            .child(
-                chrome_icon_tool(
-                    "bot-left",
-                    IconName::PanelLeft,
-                    self.settings
-                        .shortcuts
-                        .with_label(ShortcutAction::ToggleFiles, "左栏"),
-                    p,
+            .when_some(left_on, |actions, open| {
+                let label = if self.bot_mode {
+                    "导航栏"
+                } else {
+                    "文件面板"
+                };
+                let action = if open { "收起" } else { "展开" };
+                actions.child(
+                    chrome_icon_tool(
+                        "titlebar-left",
+                        IconName::PanelLeft,
+                        shortcuts
+                            .with_label(ShortcutAction::ToggleFiles, &format!("{action}{label}")),
+                        p,
+                    )
+                    .when(open, |b| b.text_color(p.accent))
+                    .on_click(cx.listener(|v, _, _, c| {
+                        if v.bot_mode {
+                            v.toggle_bot_left(c)
+                        } else {
+                            v.toggle_left(c)
+                        }
+                    })),
                 )
-                .when(left_on, |b| b.text_color(p.accent))
-                .on_click(cx.listener(|v, _, _, c| v.toggle_bot_left(c))),
-            )
+            })
             .child(
                 chrome_icon_tool(
-                    "bot-right",
+                    "titlebar-right",
                     IconName::PanelRight,
-                    self.settings
-                        .shortcuts
-                        .with_label(ShortcutAction::ToggleSessions, "右栏"),
+                    shortcuts.with_label(
+                        ShortcutAction::ToggleSessions,
+                        if self.bot_mode {
+                            "右栏"
+                        } else {
+                            "会话与监控"
+                        },
+                    ),
                     p,
                 )
                 .when(right_on, |b| b.text_color(p.accent))
-                .on_click(cx.listener(|v, _, _, c| v.toggle_bot_right(c))),
+                .on_click(cx.listener(|v, _, _, c| {
+                    if v.bot_mode {
+                        v.toggle_bot_right(c)
+                    } else {
+                        v.toggle_right(c)
+                    }
+                })),
             )
             .child(div().mx(px(4.)).w(px(1.)).h(px(16.)).bg(p.line_strong))
-            .child(notice)
             .child(
                 chrome_icon_tool(
-                    "bot-theme",
+                    "theme-toggle",
                     if self.settings.light {
                         IconName::Moon
                     } else {
                         IconName::Sun
                     },
-                    self.settings
-                        .shortcuts
-                        .with_label(ShortcutAction::ToggleTheme, "切换主题"),
+                    shortcuts.with_label(ShortcutAction::ToggleTheme, "切换主题"),
                     p,
                 )
                 .on_click(cx.listener(|v, _, w, c| v.toggle_theme(w, c))),
             )
+            .child(notice)
             .child(
                 chrome_icon_tool(
-                    "bot-settings",
+                    "open-settings",
                     IconName::Settings,
-                    self.settings
-                        .shortcuts
-                        .with_label(ShortcutAction::OpenSettings, "设置"),
+                    shortcuts.with_label(ShortcutAction::OpenSettings, "设置"),
                     p,
                 )
                 .on_click(cx.listener(|v, _, w, c| v.settings_dialog(w, c))),
-            );
+            )
+    }
+
+    pub(super) fn title_bar(&self, p: Palette, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let width = window.viewport_size().width;
+        let controls = self.titlebar_actions(p, cx);
+        #[cfg(target_os = "windows")]
+        let caption_width = px(if width < px(640.) { 40. } else { 46. });
         #[cfg(target_os = "windows")]
         let controls = row().h_full().flex_shrink_0().child(controls).children(
             [
@@ -290,11 +335,11 @@ impl Workbench {
             .map(|(area, glyph, label)| {
                 let close = matches!(area, WindowControlArea::Close);
                 row()
-                    .id(format!("bot-window-{label}"))
+                    .id(format!("window-{label}"))
                     .occlude()
                     .window_control_area(area)
                     .h_full()
-                    .w(px(if tier == 0 { 40. } else { 46. }))
+                    .w(caption_width)
                     .flex_shrink_0()
                     .justify_center()
                     .aria_label(label)
@@ -309,8 +354,6 @@ impl Workbench {
                     .child(gpui_kit::component::Icon::new(glyph).size(px(14.)))
             }),
         );
-        #[cfg(not(target_os = "windows"))]
-        let _ = window;
 
         let content = row()
             .h_full()
@@ -319,21 +362,21 @@ impl Workbench {
             .child(
                 self.titlebar_identity(width, p, cx)
                     .flex_1()
-                    .when(tier < 3, |r| r.flex_basis(auto()).flex_shrink_0()),
+                    .when(width < px(1200.), |r| r.flex_basis(auto()).flex_shrink_0()),
             )
-            .when(tier > 0, |r| r.child(search))
+            .child(self.titlebar_search(width, p, cx))
             .child(
                 row()
                     .h_full()
                     .flex_1()
                     .min_w_0()
-                    .when(tier < 3, |r| r.flex_basis(auto()).flex_shrink_0())
+                    .when(width < px(1200.), |r| r.flex_basis(auto()).flex_shrink_0())
                     .justify_end()
                     .child(controls),
             );
         #[cfg(target_os = "windows")]
         return row()
-            .id("bot-title-bar")
+            .id("workbench-title-bar")
             .h(px(40.))
             .w_full()
             .pl(px(12.))
@@ -350,7 +393,7 @@ impl Workbench {
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .right(px(3. * if tier == 0 { 40. } else { 46. }))
+                    .right(caption_width * 3.)
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(content)

@@ -7,34 +7,14 @@
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="styles.css">
 <script src="icons.js"></script>
-<script src="workbench-identity.js" defer></script>
+<script src="workbench-titlebar.js" defer></script>
 <script src="data.js" defer></script>
 <script src="reply-files.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <div class="app" id="app">
-  <header class="titlebar">
-    <capterm-identity class="tb-left" mode="terminal"></capterm-identity>
-    <button class="quick" id="quick" title="命令面板 (Ctrl+Shift+P)">
-      <svg class="i sm"><use href="#i-search"/></svg>
-      <span class="quick-text">搜索会话、命令，或输入 user@host 快速连接</span>
-      <span class="kbds"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd></span>
-    </button>
-    <div class="tb-right">
-      <button class="icon-btn" data-toggle-pane="left" aria-pressed="true" title="文件面板 (Ctrl+Shift+E)"><svg class="i"><use href="#i-panel-left"/></svg></button>
-      <button class="icon-btn" data-toggle-pane="right" aria-pressed="true" title="会话与监控面板 (Ctrl+Shift+B)"><svg class="i"><use href="#i-panel-right"/></svg></button>
-      <span class="divider-v"></span>
-      <button class="icon-btn" id="theme-toggle" title="切换深色 / 浅色主题 (Ctrl+Shift+L)"><svg class="i"><use href="#i-sun"/></svg></button>
-      <button class="icon-btn" id="open-notify" title="通知"><svg class="i"><use href="#i-bell"/></svg></button>
-      <button class="icon-btn" id="open-settings" title="设置 (Ctrl+,)"><svg class="i"><use href="#i-settings"/></svg></button>
-      <div class="win-ctl" aria-hidden="true">
-        <span><svg class="i"><use href="#i-minus"/></svg></span>
-        <span><svg class="i"><use href="#i-square"/></svg></span>
-        <span class="close"><svg class="i"><use href="#i-x"/></svg></span>
-      </div>
-    </div>
-  </header>
+  <capterm-titlebar class="titlebar" id="titlebar" mode="terminal" role="banner"></capterm-titlebar>
 
   <div class="workspace" id="workspace">
     <aside class="pane pane-left" id="pane-left" aria-label="远程文件"></aside>

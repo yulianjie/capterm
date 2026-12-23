@@ -5,6 +5,7 @@ CapTerm 是一个用 Rust 和 [gpui-kit](https://github.com/longbridge/gpui-kit)
 | 想看什么 | 打开 |
 | --- | --- |
 | 全部画板与设计要点 | [`index.html`](index.html) |
+| 两种模式的标题栏 | [同宽对照，随页面切换深浅主题](index.html#titlebars) |
 | 可点击的交互原型 | [`prototype/index.html`](prototype/index.html) |
 | Bot 协作工作台 | [任务调度与工作目录](bot.md#421-运行中改计划与协作调度) · [交互原型](prototype/bot.html) · [Bot 画板](bot.md#14-画板) |
 | 首次启动模式选择 | [交互原型](prototype/startup.html) · [画板 24](exports/24-startup-mode-dark.png) |
@@ -29,7 +30,8 @@ design/
 ├── index.html             画板总览
 ├── prototype/             交互原型：index.html、tokens.css、styles.css、app.js、data.js、icons.js
 │                          Bot 原型：bot.html、bot.css、bot.js、bot-data.js、bot-icons.js
-├── exports/               PNG 画板（12–23、25–38 为 Bot，24 为首次启动）
+│                          共用标题栏：workbench-titlebar.js、styles.css
+├── exports/               PNG 画板（12–23、25–41 为 Bot，24 为首次启动，42 为从 Bot 打开的终端）
 ├── icon/                  应用图标（SVG、PNG、ICO）与备选方案
 ├── theme/                 capterm.theme.json、terminal-colors.json
 └── tools/                 export.mjs 导出画板，export-icon.mjs 导出舵轮图标，bot-icons.mjs 生成 Bot 补充图标
@@ -80,7 +82,7 @@ design/
 
 ```
 ┌ 标题栏 40 ──────────────────────────────────────────────────────────────────────┐
-│ ◉ CapTerm   [ 搜索会话、命令，或输入 user@host 快速连接   Ctrl Shift P ]   ▯ ▯ ☀ 🔔 ⚙ │
+│ ◉ CapTerm [终端｜Bot]   [ 搜索会话、命令…  Ctrl Shift P ]   ◧ ◨ │ ☀ 🔔 ⚙   ─ □ ✕ │
 ├ 文件 272 ────────┬ 标签栏 34 ─────────────────────────────────┬ 会话 296 ──────────┤
 │ 文件 SFTP  ↻ ⋯   │ ● prod-api-01 × │ ● staging │ compose.yaml ● │ +    │ 会话 11   + ⇩ ⋯   │
 │ ⌂ /srv/api/current│ 航线条 32：本机 ─12ms─ ● edge-bastion ─9ms─ ● core-gw ─17ms─ ◉ prod-api-01 │
@@ -118,9 +120,13 @@ design/
 
 ### 4.1 标题栏
 
-- 左：Logo（一条两站的小航线）、产品名、当前工作区。
-- 中：命令面板入口（Ctrl+Shift+P）。可以搜索会话和命令；输入 `user@host[:port]` 时第一项变成「连接到 …」，回车直接连接，不需要先保存会话。
-- 右：左栏 / 右栏显示开关、主题切换（深色时显示太阳，浅色时显示月亮）、通知、设置、窗口按钮。
+终端和 Bot 共用 40px 高的标题栏。[在同一主题下对照两个模式](index.html#titlebars)。
+
+- 左侧显示应用图标、CapTerm 和「终端｜Bot」切换器。当前模式用凸起底色标出。
+- 中间搜索框高 28px，最宽 460px。Ctrl+Shift+P 打开当前模式的搜索面板。终端可搜索会话和命令，也能输入 `user@host[:port]` 快速连接。Bot 的搜索范围见 [Bot 标题栏](bot.md#61-标题栏)。
+- 右侧从左到右依次是左栏、右栏、分隔线、主题、通知、全局设置和窗口按钮。面板打开时图标用强调色。终端的左栏控制文件面板，Telnet、VNC 和 RDP 会话隐藏该按钮，其他按钮保持靠右对齐。
+- 工具按钮为 28 × 28px，图标 16px，间距 2px。分隔线为 1 × 16px，两边各加 4px。深色主题显示太阳，浅色主题显示月亮。未读通知在铃铛右上角显示 6px 圆点。设置与 Windows 窗口按钮之间留 12px，每个窗口按钮宽 46px。
+- 窗口宽度小于 1200px 时隐藏快捷键提示，小于 900px 时搜索框收成图标，小于 700px 时隐藏产品名。小于 640px 时模式切换只留图标，Windows 窗口按钮各缩至 40px。最小窗口仍可点击搜索。
 
 ### 4.2 文件管理（SFTP）
 

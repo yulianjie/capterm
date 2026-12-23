@@ -1,4 +1,3 @@
-mod chrome;
 mod command_output;
 mod conversation_settings;
 mod file_preview;

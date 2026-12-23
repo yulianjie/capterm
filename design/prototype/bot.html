@@ -15,7 +15,7 @@
   }
 </script>
 <script src="icons.js"></script>
-<script src="workbench-identity.js" defer></script>
+<script src="workbench-titlebar.js" defer></script>
 <script src="bot-icons.js"></script>
 <script src="bot-data.js" defer></script>
 <script src="reply-files.js" defer></script>
@@ -35,7 +35,7 @@
   &review=interrupted|approval|decision（中断汇总、长审批选项或主助手决策暂停）  &hover=result（导出汇总结果的悬停提示）
 -->
 <div class="bapp" id="app">
-  <header class="titlebar" id="titlebar"></header>
+  <capterm-titlebar class="titlebar" id="titlebar" mode="bot" role="banner"></capterm-titlebar>
   <div class="bws" id="ws">
     <aside class="nav" id="nav" aria-label="协作会话与助手"></aside>
     <div class="splitter" data-split="nav" role="separator" aria-orientation="vertical" aria-label="调整左栏宽度" tabindex="0"></div>

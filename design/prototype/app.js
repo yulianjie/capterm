@@ -930,10 +930,22 @@
   /* ------------------------------------------------------------------ 渲染入口 */
   function renderTheme() {
     document.documentElement.dataset.theme = S.theme;
-    const use = $('#theme-toggle use');
-    if (use) use.setAttribute('href', S.theme === 'dark' ? '#i-sun' : '#i-moon');
-    $('#theme-toggle').title = S.theme === 'dark' ? '切换到浅色主题 (Ctrl+Shift+L)' : '切换到深色主题 (Ctrl+Shift+L)';
+    renderTitlebar();
   }
+  const compactFiles = matchMedia('(width < 900px)');
+  function renderTitlebar() {
+    const app = $('#app');
+    $('#titlebar').update({
+      theme: S.theme,
+      left: compactFiles.matches ? app.classList.contains('files-open') : app.dataset.left !== 'off',
+      right: app.dataset.right !== 'off',
+      unread: S.toasts.length > 0
+    });
+  }
+  compactFiles.addEventListener('change', () => {
+    $('#app').classList.remove('files-open');
+    renderTitlebar();
+  });
   function renderAll() {
     renderTheme(); renderTabs(); renderRoute(); renderComposer(); renderViewport();
     renderFiles(); renderSessions(); renderMonitor(); renderStatus(); renderLayer(); renderToasts();
@@ -1040,10 +1052,16 @@
     });
   }
   function toggleTheme() { S.theme = S.theme === 'dark' ? 'light' : 'dark'; renderTheme(); renderMonitor(); if (S.dialog === 'settings') renderLayer(); }
-  function setPane(which, on) {
-    S[which === 'left' ? 'leftOff' : 'rightOff'] = !on;
-    $('#app').dataset[which] = on ? 'on' : 'off';
-    $(`[data-toggle-pane="${which}"]`).setAttribute('aria-pressed', on);
+  function togglePane(which) {
+    const app = $('#app');
+    if (which === 'left' && compactFiles.matches) {
+      app.classList.remove('rail-open');
+      app.classList.toggle('files-open');
+    } else {
+      app.dataset[which] = app.dataset[which] === 'off' ? 'on' : 'off';
+      if (which === 'right') app.classList.remove('rail-open');
+    }
+    renderTitlebar();
     setTimeout(renderMonitor, 0);
   }
 
@@ -1060,8 +1078,15 @@
     if (el.id === 'quick' || el.id === 'tab-add') { S.dialog = 'palette'; S.palQ = ''; renderLayer(); return; }
     if (el.id === 'new-session' || el.matches('[data-edit-session]')) { S.dialog = 'session'; renderLayer(); return; }
     if (el.id === 'import-config' || el.dataset.rail === 'import') { S.dialog = 'import'; renderLayer(); return; }
-    if (el.dataset.rail) { $('#app').classList.toggle('rail-open'); setTimeout(renderMonitor, 0); return; }
-    if (el.dataset.togglePane) { const w = el.dataset.togglePane; setPane(w, $('#app').dataset[w] === 'off'); return; }
+    if (el.dataset.rail) {
+      $('#app').classList.remove('files-open');
+      $('#app').classList.toggle('rail-open');
+      renderTitlebar();
+      setTimeout(renderMonitor, 0);
+      return;
+    }
+    if (el.dataset.act === 'toggle-left') { togglePane('left'); return; }
+    if (el.dataset.act === 'toggle-right') { togglePane('right'); return; }
     if (el.dataset.set) { S.settingsSec = el.dataset.set; renderLayer(); return; }
     if (el.matches('.pal-item[data-connect]')) { S.dialog = null; renderLayer(); connect(el.dataset.connect); return; }
     if (el.matches('[data-connect]')) { connect(el.dataset.connect); return; }
@@ -1088,7 +1113,7 @@
     }
     if (el.matches('[data-group]')) { const g = el.dataset.group; if (S.collapsed.has(g)) S.collapsed.delete(g); else S.collapsed.add(g); renderSessions(); return; }
     if (el.matches('[data-session]')) { $$('.srow').forEach((r) => r.classList.toggle('active', r === el)); return; }
-    if (el.matches('[data-toast]')) { const t = S.toasts[Number(el.dataset.toast)]; S.toasts.splice(Number(el.dataset.toast), 1); renderToasts(); if (el.dataset.act === '0' && t) { S.active = 'staging'; const tab = activeTab(); if (tab) delete tab.badge; refreshContext(); } return; }
+    if (el.matches('[data-toast]')) { const t = S.toasts[Number(el.dataset.toast)]; S.toasts.splice(Number(el.dataset.toast), 1); renderToasts(); renderTitlebar(); if (el.dataset.act === '0' && t) { S.active = 'staging'; const tab = activeTab(); if (tab) delete tab.badge; refreshContext(); } return; }
     if (el.matches('.check') && el.getAttribute('aria-disabled') !== 'true') { el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'); return; }
     if (el.matches('.switch')) { el.setAttribute('aria-checked', el.getAttribute('aria-checked') !== 'true'); return; }
     if (el.matches('.opt-card, .theme-card')) {
@@ -1127,7 +1152,13 @@
 
   document.addEventListener('keydown', (e) => {
     const k = e.key.toLowerCase();
-    if (e.key === 'Escape') { if (S.dialog) { S.dialog = null; renderLayer(); } else if (S.find) { S.find = null; renderRoute(); renderViewport(); } closeMenu(); return; }
+    if (e.key === 'Escape') {
+      if (S.dialog) { S.dialog = null; renderLayer(); }
+      else if ($('#app').classList.contains('files-open')) togglePane('left');
+      else if (S.find) { S.find = null; renderRoute(); renderViewport(); }
+      closeMenu();
+      return;
+    }
     if (e.target.id === 'draft' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); return; }
     if (e.target.id === 'pal-input' && e.key === 'Enter') { const sel = $('.pal-item[aria-selected="true"][data-connect]'); if (sel) { S.dialog = null; renderLayer(); connect(sel.dataset.connect); } return; }
     if (e.ctrlKey && e.key === ',') { e.preventDefault(); S.dialog = 'settings'; renderLayer(); return; }
@@ -1137,8 +1168,8 @@
       p: () => { S.dialog = 'palette'; S.palQ = ''; renderLayer(); },
       f: () => { if (!S.find) S.find = { q: '', cur: 1 }; renderRoute(); renderViewport(); const fi = $('#find-input'); if (fi) fi.focus(); },
       g: () => { const on = !(S.gutter.num && S.gutter.time); S.gutter.num = on; S.gutter.time = on; renderRoute(); renderViewport(); updateSize(); },
-      e: () => setPane('left', $('#app').dataset.left === 'off'),
-      b: () => setPane('right', $('#app').dataset.right === 'off'),
+      e: () => togglePane('left'),
+      b: () => togglePane('right'),
       n: () => { S.dialog = 'session'; renderLayer(); },
       i: () => { const d = $('#draft'); if (d) d.focus(); }
     };

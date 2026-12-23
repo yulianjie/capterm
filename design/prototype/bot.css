@@ -57,7 +57,6 @@
 .ver { font: 11px/16px var(--font-mono); color: var(--muted); }
 .mode-switch .cnt { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--caution); color: #1D1400; font: 600 10.5px/16px var(--font-ui); text-align: center; }
 [data-theme="light"] .mode-switch .cnt { background: #C98500; color: #fff; }
-.titlebar .quick { flex: 0 1 420px; }
 .icon-btn .num-badge { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: var(--caution); color: #1D1400; font: 600 10px/15px var(--font-ui); box-shadow: 0 0 0 2px var(--bg-app); }
 [data-theme="light"] .icon-btn .num-badge { background: #C98500; color: #fff; }
 
@@ -854,11 +853,6 @@
 .bapp[data-htier="short"] .cmp-to .hint { display: none; }
 .bapp[data-htier="short"] { --h-head: 44px; }
 .bapp[data-tier="xs"] .work .card-h .loc { display: none; }
-.bapp[data-tier="xs"] .titlebar .quick, .bapp[data-tier="s"] .titlebar .quick-text { display: none; }
-.bapp[data-tier="s"] .titlebar .quick { flex: 0 0 auto; min-width: 0; }
-.bapp[data-tier="s"] .titlebar .quick .kbds { display: none; }
-.bapp[data-tier="xs"] .app-name { display: none; }
-.bapp[data-tier="xs"] .win-ctl span { width: 40px; }
 .bapp[data-tier="xs"] .flow-head { padding-left: 6px; gap: 6px; }
 .bapp[data-tier="xs"] .strip-h .counts .st span.lbl, .bapp[data-tier="s"] .strip-h .counts .st span.lbl { display: none; }
 
@@ -868,10 +862,6 @@
 .linkbtn { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
 .linkbtn .i { width: 12px; height: 12px; }
 .card-h .muted.ellipsis { min-width: 0; }
-
-/* 标题栏 */
-.bapp[data-tier="xs"] .mode-switch .ml { display: none; }
-.bapp[data-tier="xs"] .mode-switch button { padding: 0 8px; }
 
 /* 会话头 */
 .flow-head .coord-chip .sub { color: var(--muted); }
@@ -999,8 +989,3 @@ html[data-tier="xs"] .dialog.ng:not(.room-settings, .room-picker, .assistant-for
 /* 执行位置：在窄的详情区按跳换行，「线段 + 主机」不拆开 */
 .mroute .rleg { display: inline-flex; align-items: center; flex: none; }
 .mkv .mroute, .psec .mroute { flex-wrap: wrap; row-gap: 4px; }
-/* 标题栏：m 档及以下两侧按内容占位，由搜索框收缩（否则右侧按钮组向左溢出压住搜索框） */
-.bapp[data-tier="m"] .titlebar .tb-left, .bapp[data-tier="m"] .titlebar .tb-right,
-.bapp[data-tier="s"] .titlebar .tb-left, .bapp[data-tier="s"] .titlebar .tb-right,
-.bapp[data-tier="xs"] .titlebar .tb-left, .bapp[data-tier="xs"] .titlebar .tb-right { flex: 1 0 auto; }
-.bapp[data-tier="m"] .titlebar .quick .kbds { display: none; }

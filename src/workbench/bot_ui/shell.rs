@@ -1,4 +1,5 @@
 use super::*;
+use crate::workbench::titlebar::wait_badge;
 mod layout;
 use layout::PaneGeometry;
 use std::collections::HashSet;
@@ -81,11 +82,7 @@ impl Workbench {
     fn docked(&self) -> bool {
         self.pane_geometry().docked
     }
-    pub(super) fn bot_width_tier(&self, width: Pixels) -> usize {
-        let shell = &self.bot_ui.shell;
-        tier_for(f32::from(width), (shell.width > 0.).then_some(shell.tier))
-    }
-    pub(super) fn bot_panel_buttons(&self) -> (bool, bool) {
+    pub(in crate::workbench) fn bot_panel_buttons(&self) -> (bool, bool) {
         (
             self.nav_mode() != 0 || self.bot_ui.shell.nav_overlay,
             self.docked() || self.bot_panel_is_overlay(),
@@ -289,7 +286,7 @@ impl Workbench {
                                     .absolute()
                                     .top(px(2.))
                                     .right(px(1.))
-                                    .child(super::chrome::wait_badge(count, p)),
+                                    .child(wait_badge(count, p)),
                             )
                         })
                 }),

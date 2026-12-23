@@ -307,20 +307,11 @@
 
   /* ============ 标题栏 ============ */
   function renderTitlebar() {
-    const leftOn = S.L.left !== 'hidden' || S.navOverlay;
-    const rightOn = !!panelMode();
-    $('#titlebar').innerHTML = `
-      <capterm-identity class="tb-left" mode="bot"></capterm-identity>
-      <button class="quick" title="搜索 (Ctrl+Shift+P)">${ic('search', 'sm')}<span class="quick-text">搜索会话、助手、任务和消息</span><span class="kbds"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>P</kbd></span></button>
-      <div class="tb-right">
-        <button class="icon-btn" data-act="toggle-left" aria-pressed="${leftOn}" title="左栏 (Ctrl+Shift+E)">${ic('panel-left')}</button>
-        <button class="icon-btn" data-act="toggle-right" aria-pressed="${rightOn}" title="右栏 (Ctrl+Shift+B)">${ic('panel-right')}</button>
-        <span class="divider-v"></span>
-        <button class="icon-btn" title="通知">${ic('bell')}</button>
-        <button class="icon-btn" data-act="theme" title="切换深色 / 浅色主题 (Ctrl+Shift+L)">${ic(S.theme === 'dark' ? 'sun' : 'moon')}</button>
-        <button class="icon-btn" title="设置 (Ctrl+,)">${ic('settings')}</button>
-        <div class="win-ctl" aria-hidden="true"><span>${ic('minus')}</span><span>${ic('square')}</span><span class="close">${ic('x')}</span></div>
-      </div>`;
+    $('#titlebar').update({
+      theme: S.theme,
+      left: S.L.left !== 'hidden' || S.navOverlay,
+      right: !!panelMode()
+    });
   }
 
   /* ============ 左栏 ============ */

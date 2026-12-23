@@ -178,7 +178,7 @@ kbd {
 .mode-switch { margin-left: 6px; }
 .mode-switch button { position: relative; padding: 0 12px; }
 .quick {
-  flex: 0 1 460px; min-width: 200px;
+  flex: 0 1 460px; min-width: 0;
   height: 28px;
   display: flex; align-items: center; gap: 8px;
   padding: 0 4px 0 10px;
@@ -190,7 +190,7 @@ kbd {
 .quick:hover { border-color: var(--line-strong); color: var(--text-2); }
 .quick-text { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
 .tb-right { flex: 1 1 0; display: flex; align-items: center; justify-content: flex-end; gap: 2px; height: 100%; min-width: 0; }
-.win-ctl { display: flex; height: 100%; margin-left: 10px; }
+.win-ctl { display: flex; flex: none; height: 100%; margin-left: 10px; }
 .win-ctl span { width: 46px; display: grid; place-items: center; color: var(--text-2); }
 .win-ctl span:hover { background: var(--bg-hover); }
 .win-ctl .close:hover { background: #C42B1C; color: #fff; }
@@ -821,22 +821,37 @@ mark.hit.cur { background: var(--term-hit-cur); box-shadow: 0 0 0 1px var(--caut
 
 /* ============ 窄窗口：右栏折叠为图标栏 ============ */
 .rail { display: none; }
-@media (max-width: 1199px) {
+@media (width < 1200px) {
   .app .workspace { grid-template-columns: var(--w-left) 1px minmax(0, 1fr) 1px 44px; }
   .app[data-left="off"] .workspace { grid-template-columns: 0 0 minmax(0, 1fr) 1px 44px; }
   .pane-right { display: none; }
   .rail { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 0; background: var(--bg-panel); }
   .rail .sep { width: 20px; height: 1px; background: var(--line); margin: 4px 0; }
   .app.rail-open .pane-right { display: grid; position: fixed; top: var(--h-titlebar); bottom: var(--h-statusbar); right: 45px; width: var(--w-right); z-index: 30; box-shadow: var(--shadow-dialog); }
-  .quick { flex-basis: 320px; }
+  .app[data-right="off"] .rail { display: none; }
 }
-@media (max-width: 899px) {
+@media (width < 900px) {
   .app .workspace, .app[data-left="off"] .workspace { grid-template-columns: 0 0 minmax(0, 1fr) 1px 44px; }
   .pane-left { visibility: hidden; }
+  .app[data-right="off"] .workspace { grid-template-columns: 0 0 minmax(0, 1fr) 0 0; }
+  /* 保留左栏在网格里的位置，抽屉从零宽列向右覆盖终端。 */
+  .app.files-open .pane-left { visibility: visible; width: var(--w-left); z-index: 30; box-shadow: var(--shadow-dialog); }
+}
+
+/* 标题栏两侧优先保留操作区，搜索框随可用宽度收缩。 */
+@media (width < 1200px) {
+  .tb-left, .tb-right { flex: 1 0 auto; }
+  .quick .kbds { display: none; }
+}
+@media (width < 900px) {
   .quick-text { display: none; }
-  .quick { flex: 0 0 auto; min-width: 0; }
+  .quick { flex: 0 0 28px; padding: 0; justify-content: center; }
+}
+@media (width < 700px) {
+  .tb-left .app-name { display: none; }
 }
 @media (width < 640px) {
-  .app .tb-left .app-name, .app .mode-switch .ml { display: none; }
-  .app .mode-switch button { padding: 0 8px; }
+  .mode-switch .ml { display: none; }
+  .mode-switch button { padding: 0 8px; }
+  .win-ctl span { width: 40px; }
 }

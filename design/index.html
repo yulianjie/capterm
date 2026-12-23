@@ -46,6 +46,12 @@
   section.blk > .wrap > h2 { margin: 0 0 6px; font-size: 22px; line-height: 30px; font-weight: 600; }
   section.blk > .wrap > p.lead { margin: 0 0 24px; color: var(--text-2); font-size: 14px; line-height: 24px; max-width: 72ch; }
 
+  #titlebars { scroll-margin-top: 76px; }
+  .titlebar-pair { display: grid; gap: 8px; margin-bottom: 28px; overflow-x: auto; }
+  .titlebar-pair a { min-width: 960px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .titlebar-pair a:hover { border-color: var(--accent); }
+  .titlebar-pair img { display: block; width: 100%; aspect-ratio: 1440 / 40; object-fit: cover; object-position: top; }
+
   .boards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 24px; }
   .board figure { margin: 0; }
   .board .shot { display: block; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); box-shadow: var(--shadow-pop); background: var(--bg-app); aspect-ratio: 1440 / 900; }
@@ -184,7 +190,12 @@
 <section class="blk" id="boards">
   <div class="wrap">
     <h2>画板</h2>
-    <p class="lead">全部由同一个交互原型渲染导出（1440×900，2 倍图）。点击图片查看原图，点击「打开原型」进入对应场景并继续操作。</p>
+    <p class="lead">画板由交互原型按 2 倍分辨率导出。点击画板查看原图，点击「打开原型」进入对应场景并继续操作。</p>
+    <h3 class="sub-h" id="titlebars">终端与 Bot · 标题栏对照</h3>
+    <div class="titlebar-pair">
+      <a href="prototype/index.html?theme=light"><img alt="打开终端原型" src="exports/02-workbench-light-search.png" data-dark="exports/01-workbench-dark.png"></a>
+      <a href="prototype/bot.html?theme=light"><img alt="打开 Bot 原型" src="exports/12-bot-group-light.png" data-dark="exports/13-bot-task-dark.png"></a>
+    </div>
     <div class="boards" id="board-list"></div>
   </div>
 </section>
@@ -395,10 +406,16 @@ deploy@prod-api-01:/srv/api$ ls -la</div>
        <div class="ansi">${Array.from({ length: 16 }, (_, i) => `<i style="background:var(--ansi-${i})" title="ANSI ${i}"></i>`).join('')}</div></div>`;
   });
 
+  const titlebars = document.querySelectorAll('.titlebar-pair img');
+  titlebars.forEach(img => { img.dataset.light = img.src; });
   $('#bd-theme').addEventListener('click', () => {
     const html = document.documentElement;
     html.dataset.theme = html.dataset.theme === 'light' ? 'dark' : 'light';
     $('#bd-theme use').setAttribute('href', html.dataset.theme === 'light' ? '#i-moon' : '#i-sun');
+    titlebars.forEach(img => {
+      img.src = img.dataset[html.dataset.theme];
+      img.parentElement.search = `?theme=${html.dataset.theme}`;
+    });
   });
 })();
 </script>

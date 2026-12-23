@@ -13,6 +13,7 @@ mod monitor;
 mod sender;
 mod sessions;
 mod startup;
+mod titlebar;
 mod trim;
 mod ui;
 mod vnc_viewer;
