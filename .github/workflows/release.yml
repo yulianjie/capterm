@@ -42,8 +42,8 @@ jobs:
           REUSE_MACOS: ${{ inputs.reuse_macos }}
           UNIX_MATRIX: >-
             [
-              {"runner":"macos-15","platform":"macos","arch":"arm64"},
-              {"runner":"macos-15","platform":"macos","arch":"x86_64","target":"x86_64-apple-darwin"},
+              {"runner":"macos-14","platform":"macos","arch":"arm64"},
+              {"runner":"macos-14","platform":"macos","arch":"x86_64","target":"x86_64-apple-darwin"},
               {"runner":"ubuntu-24.04","platform":"linux","arch":"amd64"},
               {"runner":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}
             ]
