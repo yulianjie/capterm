@@ -156,6 +156,8 @@ flowchart LR
 
 主助手负责初始分工、例外和最终汇总。下一位负责人明确时，执行助手用 `delegate` 提交交接，由 CapTerm 等来源任务完成后启动。冲突发生时，平台保留双方提案，暂停相关依赖链并请主助手裁决。没有依赖关系的工作可用 `assign` 并行开展。
 
+计划任务可以声明 `lane` 和 `resource`。`offline` 任务用于设计、静态检查和其他不占设备的候选探索，可以并行执行。`hardware` 任务使用资源键，例如 `npu:0`，同一资源键同时只允许一个运行中的任务。未声明时使用普通调度，不改变已有 RSI 证据门禁。
+
 同一有效交接重复提交时复用已有记录。若下一项工作已排进计划，交接可以通过 `target_task_id` 指向原任务，直接补充证据和待办。目标必须依赖来源任务。主助手裁决冲突时，可保留原接手安排，也可采纳已核验的候选提案，使原接手任务改派给新的负责人。改派保留依赖和有效证据，并更新责任版本。规则或来源执行已失效的提案需重新提交。最终汇总优先使用有效执行的结论、证据和待办，旧执行保留在历史中。
 
 来源任务失败、等待回答或正在补查时，下游继续等待。回复失败任务、手动重试或自动重试后，尚未启动的串行接手需要以当前有效执行重新确认。若重试成功后未确认，调度器撤下失效的交接并请主助手检查下一步。批准任务额度只增加额度，任务仍需满足原先的完成条件。已完成的前序任务收到追加回复时，主助手会复核已经使用旧结果的下游任务，避免直接重复执行。
@@ -166,6 +168,8 @@ flowchart LR
 
 ```text
 CAPTERM_ACTION {"type":"progress","task_id":"YOUR_TASK_UUID","status":"working","message":"已核对配置，等待复查"}
+CAPTERM_ACTION {"type":"wait_resource","task_id":"YOUR_TASK_UUID","resource":"npu:0","message":"等待独占设备","resume_prompt":"设备就绪后继续原步骤","replacement_bot_id":null,"event_path":"/project/.rsi/.../npu0-queue-state.json"}
+CAPTERM_ACTION {"type":"resource_event","task_id":"YOUR_TASK_UUID","target_task_id":"TARGET_TASK_UUID","event_id":"reservation-42","resource":"npu:0","state":"reserved","message":"资源已预约","lease_until":1770000000,"replacement_bot_id":null}
 CAPTERM_ACTION {"type":"assign","task_id":"YOUR_TASK_UUID","assistant":"@文档助手","request":"并行核对文档示例","model":null}
 CAPTERM_ACTION {"type":"inspect","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID"}
 CAPTERM_ACTION {"type":"interrupt","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID","target_run_id":"PEER_RUN_UUID","reason":"两项工作正在修改同一段内容，保留已有的修改"}
@@ -180,7 +184,7 @@ CapTerm 从原生 CLI 的助手回复事件读取独占一行的 `CAPTERM_ACTION
 
 | 操作 | 执行条件 |
 | --- | --- |
-| `assign` | 一旦收到有效助手消息，立即进入并发队列，适合互不覆盖的独立工作。 |
+| `assign` | 一旦收到有效助手消息，立即进入并发队列，适合互不覆盖的独立工作。计划中可用 `lane=offline` 标记离线候选，用 `lane=hardware` 和 `resource` 标记设备验证。 |
 | `delegate` | 提交一个串行接手者。来源任务完成、交接有效且前置依赖均成功后，接手者进入调度。 |
 | `read_board` | 查询有大小上限的任务板和同轮索引，随后继续原任务。 |
 | `inspect` | 按任务 ID 查询同轮另一项任务，再继续原任务。 |

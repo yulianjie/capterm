@@ -230,6 +230,17 @@ impl BotConversation {
                 task.detail = None;
                 return;
             }
+            if task.resource_wait.is_some() {
+                task.status = TaskStatus::Queued;
+                task.run_id = None;
+                task.finished_at = None;
+                task.detail = task
+                    .resource_wait
+                    .as_ref()
+                    .and_then(|wait| wait.reason.clone())
+                    .or_else(|| Some("等待资源事件后自动接续".into()));
+                return;
+            }
             if task
                 .pending_continuation
                 .as_ref()

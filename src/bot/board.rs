@@ -14,6 +14,8 @@ use super::{BotConversation, BotDefinition, BotRunStatus, BotStore, excerpt_head
 #[cfg(test)]
 mod handoff_tests;
 mod handoffs;
+#[cfg(test)]
+mod resource_tests;
 use handoffs::{HandoffIdentity, HandoffProposal, WorkerContinuation};
 
 pub(crate) const ACTION_PREFIX: &str = "CAPTERM_ACTION ";
@@ -55,6 +57,124 @@ pub(crate) enum TaskStatus {
     Failed,
     Cancelled,
     Interrupted,
+}
+
+/// Selects the scheduling lane for a task. Offline work may run concurrently,
+/// while hardware work sharing a resource key is admitted one task at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskLane {
+    #[default]
+    Default,
+    Offline,
+    Hardware,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResourceEventState {
+    Heartbeat,
+    Reserved,
+    Released,
+    Expired,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ResourceWait {
+    pub(crate) resource: String,
+    pub(crate) state: ResourceEventState,
+    pub(crate) last_event_id: Option<String>,
+    pub(crate) last_heartbeat: Option<u64>,
+    pub(crate) next_check_at: Option<u64>,
+    pub(crate) lease_until: Option<u64>,
+    pub(crate) reason: Option<String>,
+    pub(crate) resume_prompt: Option<String>,
+    pub(crate) replacement_bot_id: Option<String>,
+    pub(crate) event_path: Option<String>,
+    pub(crate) attempts: u32,
+}
+
+impl Default for ResourceWait {
+    fn default() -> Self {
+        Self {
+            resource: String::new(),
+            state: ResourceEventState::Heartbeat,
+            last_event_id: None,
+            last_heartbeat: None,
+            next_check_at: None,
+            lease_until: None,
+            reason: None,
+            resume_prompt: None,
+            replacement_bot_id: None,
+            event_path: None,
+            attempts: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResourceBridgeEvent {
+    pub(crate) room_id: String,
+    pub(crate) task_id: String,
+    pub(crate) event_id: String,
+    pub(crate) resource: String,
+    pub(crate) state: ResourceEventState,
+    pub(crate) message: Option<String>,
+    pub(crate) lease_until: Option<u64>,
+    pub(crate) replacement_bot_id: Option<String>,
+}
+
+/// Parses the compact JSON state emitted by a remote resource monitor.
+/// Unknown states are ignored so a monitor can add informational states without
+/// causing a task to be resumed accidentally.
+pub(crate) fn parse_resource_bridge_state(
+    room_id: &str,
+    task_id: &str,
+    resource: &str,
+    bytes: &[u8],
+) -> Result<Option<ResourceBridgeEvent>> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).context("资源桥接状态不是 JSON")?;
+    let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let state = match status {
+        "QUEUED" | "WAITING" | "HEARTBEAT" => ResourceEventState::Heartbeat,
+        "RESERVED" | "RESERVED_AWAITING_HANDOFF" | "READY" => ResourceEventState::Reserved,
+        "ALERT_RELEASED" | "RELEASED" => ResourceEventState::Released,
+        "EXPIRED" | "LEASE_EXPIRED" => ResourceEventState::Expired,
+        "FAILED" | "ERROR" => ResourceEventState::Failed,
+        _ => return Ok(None),
+    };
+    let updated = value
+        .get("updated_utc")
+        .or_else(|| value.get("released_utc"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(status);
+    let lease_until = value
+        .get("lease_until")
+        .and_then(|v| v.as_u64())
+        .or_else(|| value.get("exec_lease_until").and_then(|v| v.as_u64()));
+    let event_id = format!("{status}:{updated}:{}", lease_until.unwrap_or_default());
+    let message = value
+        .get("message")
+        .or_else(|| value.get("note"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let replacement_bot_id = value
+        .get("replacement_bot_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Ok(Some(ResourceBridgeEvent {
+        room_id: room_id.to_owned(),
+        task_id: task_id.to_owned(),
+        event_id,
+        resource: resource.to_owned(),
+        state,
+        message,
+        lease_until,
+        replacement_bot_id,
+    }))
 }
 
 impl TaskStatus {
@@ -223,6 +343,14 @@ pub(crate) struct BoardTask {
     pub(crate) interrupted_by: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) parallel: bool,
+    #[serde(default, skip_serializing_if = "is_default_task_lane")]
+    pub(crate) lane: TaskLane,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource_wait: Option<ResourceWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) resource_event_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) withdrawn: Option<String>,
     // Only a never-launched queue entry may retain this fingerprint across restart.
@@ -236,6 +364,10 @@ pub(crate) struct BoardTask {
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_default_task_lane(value: &TaskLane) -> bool {
+    *value == TaskLane::Default
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -444,6 +576,31 @@ pub(crate) enum WorkerAction {
         status: ReportedStatus,
         message: String,
     },
+    WaitResource {
+        task_id: String,
+        resource: String,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        resume_prompt: Option<String>,
+        #[serde(default)]
+        replacement_bot_id: Option<String>,
+        #[serde(default)]
+        event_path: Option<String>,
+    },
+    ResourceEvent {
+        task_id: String,
+        target_task_id: String,
+        event_id: String,
+        resource: String,
+        state: ResourceEventState,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        lease_until: Option<u64>,
+        #[serde(default)]
+        replacement_bot_id: Option<String>,
+    },
     Assign {
         task_id: String,
         assistant: String,
@@ -531,6 +688,8 @@ impl WorkerAction {
     fn task_id(&self) -> &str {
         match self {
             Self::Progress { task_id, .. }
+            | Self::WaitResource { task_id, .. }
+            | Self::ResourceEvent { task_id, .. }
             | Self::Assign { task_id, .. }
             | Self::Inspect { task_id, .. }
             | Self::Interrupt { task_id, .. }
@@ -551,6 +710,7 @@ pub(crate) enum WorkerActionEffect {
     Conflict,
     Delegated(String),
     Refresh(String),
+    Resumed(String),
     NeedsApproval,
     Withdrawn,
 }
@@ -653,6 +813,8 @@ impl BotConversation {
     pub(crate) fn ready_to_start(&self, task: &BoardTask) -> bool {
         task.status == TaskStatus::Queued
             && task.withdrawn.is_none()
+            && task.resource_wait.is_none()
+            && self.hardware_lane_available(task)
             && !task.handoff_needs_confirmation
             && !self.task_waits_for_handoff_review(task)
             && self.dependencies_ready(task)
@@ -673,6 +835,112 @@ impl BotConversation {
                             })
                     })
                 }))
+    }
+
+    fn hardware_lane_available(&self, task: &BoardTask) -> bool {
+        if task.lane != TaskLane::Hardware {
+            return true;
+        }
+        let resource = task.resource.as_deref().unwrap_or("hardware");
+        !self.tasks.iter().any(|other| {
+            other.id != task.id
+                && other.status == TaskStatus::Running
+                && other.lane == TaskLane::Hardware
+                && other.resource.as_deref().unwrap_or("hardware") == resource
+        })
+    }
+
+    fn remember_resource_event(task: &mut BoardTask, event_id: &str) -> bool {
+        if task.resource_event_ids.iter().any(|id| id == event_id) {
+            return false;
+        }
+        task.resource_event_ids.push(event_id.to_owned());
+        if task.resource_event_ids.len() > 32 {
+            let excess = task.resource_event_ids.len() - 32;
+            task.resource_event_ids.drain(..excess);
+        }
+        true
+    }
+
+    pub(super) fn reassign_stale_task_with_bots(
+        &mut self,
+        bots: &[BotDefinition],
+        id: &str,
+        new_bot_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let bot = bots
+            .iter()
+            .find(|bot| bot.id == new_bot_id)
+            .context("接收任务的助手已不存在")?;
+        ensure!(self.has_member(bot), "只能改派给当前会话成员");
+        let task = self.task(id).context("任务已不存在")?;
+        ensure!(task.withdrawn.is_none(), "已请求停止该任务");
+        ensure!(
+            matches!(
+                task.status,
+                TaskStatus::Queued
+                    | TaskStatus::WaitingUser
+                    | TaskStatus::Failed
+                    | TaskStatus::Interrupted
+            ),
+            "只能改派失效或待执行的任务"
+        );
+        if let Some(run_id) = task.run_id.as_deref() {
+            ensure!(
+                self.worker_run(run_id).is_none_or(|run| {
+                    matches!(
+                        run.status,
+                        BotRunStatus::Succeeded | BotRunStatus::Failed | BotRunStatus::Cancelled
+                    )
+                }),
+                "原任务仍有未确认的执行进程"
+            );
+        }
+        ensure!(task.bot_id != new_bot_id, "请选择其他助手");
+        let model = nonblank(Some(&bot.default_model)).map(str::to_owned);
+        if let Some(model) = model.as_deref() {
+            bot.cli.validate_model(model)?;
+        }
+        let bot_name = bot.name.clone();
+        let task = self.task_mut(id).context("任务已不存在")?;
+        task.supersede_coordinator_retry("superseded_by_resource_reassignment");
+        task.recovery.reset_for_manual();
+        task.recovery.route = None;
+        task.ownership_version = task
+            .ownership_version
+            .checked_add(1)
+            .context("任务责任版本已用尽")?;
+        if let Some(identity) = &mut task.handoff_identity {
+            identity.target_owner_revision = task.ownership_version;
+        }
+        for identity in task.dependency_handoff_identities.values_mut() {
+            identity.target_owner_revision = task.ownership_version;
+        }
+        task.queued_binding = None;
+        task.scope_reviewed = false;
+        task.bot_id = new_bot_id.to_owned();
+        task.bot_name = bot_name;
+        task.model = model;
+        task.model_settings = Some(bot.into());
+        task.run_id = None;
+        task.continuation = task
+            .resource_wait
+            .as_ref()
+            .and_then(|wait| wait.resume_prompt.clone())
+            .or_else(|| Some(format!("接续失效任务。{reason}")));
+        task.pending_continuation = None;
+        task.resource_wait = None;
+        task.fresh_retry = true;
+        task.manual_retry_pending = false;
+        task.clear_question();
+        task.reported_status = None;
+        task.progress = Some(format!("已自动改派给 {} · {}", task.bot_name, reason));
+        task.detail = None;
+        task.finished_at = None;
+        task.status = TaskStatus::Queued;
+        self.require_handoff_confirmation(id);
+        Ok(())
     }
 
     pub(crate) fn task(&self, id: &str) -> Option<&BoardTask> {
@@ -1312,6 +1580,10 @@ impl BotConversation {
             shared_reads_requested: 0,
             interrupted_by: Vec::new(),
             parallel: false,
+            lane: TaskLane::Default,
+            resource: None,
+            resource_wait: None,
+            resource_event_ids: Vec::new(),
             withdrawn: None,
             queued_binding: None,
             request_version: 0,
@@ -1851,6 +2123,9 @@ impl BotConversation {
             "run_id": starting_run.or(task.run_id.as_deref()),
             "board_refresh": task.board_refresh,
             "parallel": task.parallel,
+            "lane": task.lane,
+            "resource": task.resource,
+            "resource_wait": task.resource_wait,
             "withdrawn": task.withdrawn.as_deref().map(|reason| snapshot_head(reason, 240)),
             "status": starting_run.map_or(task.status, |_| TaskStatus::Running),
             "reported_status": task.reported_status,
@@ -1928,6 +2203,7 @@ impl BotStore {
         task.run_id = None;
         task.continuation = None;
         task.pending_continuation = None;
+        task.resource_wait = None;
         task.fresh_retry = true;
         task.manual_retry_pending = false;
         task.clear_question();
@@ -1941,6 +2217,185 @@ impl BotStore {
             .pending_delegations
             .retain(|pending| pending.task_id != id);
         Ok(())
+    }
+
+    /// Reassigns a task whose worker has become unavailable after its run was
+    /// confirmed to have stopped. This keeps the original handoff and resource
+    /// evidence while creating a fresh queued attempt for another member.
+    #[allow(dead_code)]
+    pub(crate) fn reassign_stale_task(
+        &mut self,
+        room: &str,
+        id: &str,
+        new_bot_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let bots = self.bots.clone();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        conversation.reassign_stale_task_with_bots(&bots, id, new_bot_id, reason)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wait_for_resource(
+        &mut self,
+        room: &str,
+        id: &str,
+        resource: &str,
+        message: Option<String>,
+        resume_prompt: Option<String>,
+        replacement_bot_id: Option<String>,
+    ) -> Result<()> {
+        let resource = resource.trim();
+        ensure!(
+            !resource.is_empty() && resource.len() <= 256,
+            "资源名称无效"
+        );
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task_mut(id).context("任务已不存在")?;
+        task.resource = Some(resource.to_owned());
+        task.resource_wait = Some(ResourceWait {
+            resource: resource.to_owned(),
+            state: ResourceEventState::Heartbeat,
+            last_event_id: None,
+            last_heartbeat: Some(crate::config::sync_time()),
+            next_check_at: None,
+            lease_until: None,
+            reason: message.clone(),
+            resume_prompt,
+            replacement_bot_id,
+            event_path: None,
+            attempts: task
+                .resource_wait
+                .as_ref()
+                .map_or(0, |wait| wait.attempts)
+                .saturating_add(1),
+        });
+        task.status = TaskStatus::Queued;
+        task.run_id = None;
+        task.reported_status = Some(ReportedStatus::Blocked);
+        task.progress = message.or_else(|| Some(format!("等待资源 {resource}")));
+        task.finished_at = None;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_resource_event(
+        &mut self,
+        room: &str,
+        target_task_id: &str,
+        event_id: &str,
+        resource: &str,
+        state: ResourceEventState,
+        message: Option<String>,
+        lease_until: Option<u64>,
+        replacement_bot_id: Option<String>,
+    ) -> Result<bool> {
+        ensure!(!event_id.trim().is_empty(), "资源事件缺少 event_id");
+        let bots = self.bots.clone();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation
+            .task_mut(target_task_id)
+            .context("资源事件目标任务已不存在")?;
+        if task.resource_event_ids.iter().any(|id| id == event_id) {
+            return Ok(false);
+        }
+        ensure!(
+            task.resource_wait
+                .as_ref()
+                .is_some_and(|wait| wait.resource == resource),
+            "资源事件与等待中的资源不匹配"
+        );
+        BotConversation::remember_resource_event(task, event_id);
+        let replacement = replacement_bot_id.or_else(|| {
+            task.resource_wait
+                .as_ref()
+                .and_then(|wait| wait.replacement_bot_id.clone())
+        });
+        if state == ResourceEventState::Reserved {
+            let prompt = task
+                .resource_wait
+                .as_ref()
+                .and_then(|wait| wait.resume_prompt.clone());
+            task.resource_wait = None;
+            task.status = TaskStatus::Queued;
+            task.run_id = None;
+            task.continuation = prompt;
+            task.reported_status = Some(ReportedStatus::Working);
+            task.progress = message.or_else(|| Some(format!("资源 {resource} 已就绪，自动接续")));
+            task.finished_at = None;
+            return Ok(true);
+        }
+        let replacement = {
+            let wait = task.resource_wait.as_mut().unwrap();
+            wait.state = state;
+            wait.last_event_id = Some(event_id.to_owned());
+            wait.last_heartbeat = Some(crate::config::sync_time());
+            wait.lease_until = lease_until;
+            if message.is_some() {
+                wait.reason = message.clone();
+            }
+            replacement
+        };
+        if let Some(replacement) = replacement {
+            let id = task.id.clone();
+            let _ = task;
+            conversation.reassign_stale_task_with_bots(
+                &bots,
+                &id,
+                &replacement,
+                message.as_deref().unwrap_or("资源等待失效"),
+            )?;
+        } else {
+            task.reported_status = Some(ReportedStatus::Blocked);
+            task.progress = message.or_else(|| Some(format!("资源 {resource} 等待失效")));
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn auto_reassign_failed_task(
+        &mut self,
+        room: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let bots = self.bots.clone();
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .context("会话已不存在")?;
+        let task = conversation.task(id).context("任务已不存在")?;
+        if !matches!(task.status, TaskStatus::Failed | TaskStatus::Interrupted) {
+            return Ok(false);
+        }
+        let old = bots.iter().find(|bot| bot.id == task.bot_id);
+        let unavailable = old.is_none_or(|bot| !conversation.has_member(bot));
+        ensure!(
+            unavailable || reason.contains("不可接收") || reason.contains("助手已不存在"),
+            "原助手仍可接收任务，保留失败供复核"
+        );
+        let replacement = conversation
+            .members
+            .iter()
+            .filter(|candidate| candidate.as_str() != task.bot_id)
+            .filter_map(|id| bots.iter().find(|bot| bot.id == *id))
+            .find(|candidate| old.is_none_or(|old| old.cli == candidate.cli))
+            .map(|candidate| candidate.id.clone())
+            .context("没有可自动接收失效任务的成员")?;
+        conversation.reassign_stale_task_with_bots(&bots, id, &replacement, reason)?;
+        Ok(true)
     }
 
     pub(crate) fn cancel_waiting_task(&mut self, room: &str, id: &str) -> Result<()> {
@@ -2517,6 +2972,14 @@ impl BotStore {
             .context("任务已不存在")?
             .work_paths
             .clone_from(&assignment.work_paths);
+        let task = self
+            .conversations
+            .iter_mut()
+            .find(|r| r.id == room)
+            .and_then(|r| r.task_mut(&id))
+            .context("任务已不存在")?;
+        task.lane = assignment.lane;
+        task.resource = assignment.resource.clone();
         Ok(id)
     }
 
@@ -2677,6 +3140,7 @@ impl BotStore {
         run_id: &str,
         action: &WorkerAction,
     ) -> Result<WorkerActionEffect> {
+        let bots = self.bots.clone();
         let room = self
             .conversations
             .iter_mut()
@@ -2705,7 +3169,10 @@ impl BotStore {
         ensure!(task.withdrawn.is_none(), "已请求停止该任务");
         if !matches!(
             action,
-            WorkerAction::Progress { .. } | WorkerAction::Ask { .. }
+            WorkerAction::Progress { .. }
+                | WorkerAction::Ask { .. }
+                | WorkerAction::WaitResource { .. }
+                | WorkerAction::ResourceEvent { .. }
         ) {
             ensure!(
                 !main_turn.user_revision_pending(),
@@ -2726,6 +3193,8 @@ impl BotStore {
                 | WorkerAction::ListDirectory { .. }
                 | WorkerAction::UpdateScope { .. }
                 | WorkerAction::Interrupt { .. }
+                | WorkerAction::WaitResource { .. }
+                | WorkerAction::ResourceEvent { .. }
         ) {
             ensure!(
                 task.request_version == main_turn.request_version(),
@@ -2740,6 +3209,138 @@ impl BotStore {
         };
 
         match action {
+            WorkerAction::WaitResource {
+                resource,
+                message,
+                resume_prompt,
+                replacement_bot_id,
+                event_path,
+                ..
+            } => {
+                let resource = resource.trim();
+                ensure!(
+                    !resource.is_empty() && resource.len() <= 256,
+                    "资源名称无效"
+                );
+                let id = task.id.clone();
+                if let Some(path) = event_path.as_deref() {
+                    ensure!(
+                        !path.trim().is_empty()
+                            && path.len() <= 1024
+                            && !path.chars().any(char::is_control),
+                        "资源事件路径无效"
+                    );
+                }
+                let task = room.task_mut(&id).context("任务已不存在")?;
+                task.resource = Some(resource.to_owned());
+                task.resource_wait = Some(ResourceWait {
+                    resource: resource.to_owned(),
+                    state: ResourceEventState::Heartbeat,
+                    last_event_id: None,
+                    last_heartbeat: Some(crate::config::sync_time()),
+                    next_check_at: None,
+                    lease_until: None,
+                    reason: message.clone(),
+                    resume_prompt: resume_prompt.clone(),
+                    replacement_bot_id: replacement_bot_id.clone(),
+                    event_path: event_path.clone(),
+                    attempts: task
+                        .resource_wait
+                        .as_ref()
+                        .map_or(0, |wait| wait.attempts)
+                        .saturating_add(1),
+                });
+                task.reported_status = Some(ReportedStatus::Blocked);
+                task.progress = message
+                    .clone()
+                    .or_else(|| Some(format!("等待资源 {resource}")));
+                Ok(WorkerActionEffect::Updated)
+            }
+            WorkerAction::ResourceEvent {
+                target_task_id,
+                event_id,
+                resource,
+                state,
+                message,
+                lease_until,
+                replacement_bot_id,
+                ..
+            } => {
+                let target = room
+                    .task(target_task_id)
+                    .filter(|target| target.turn_id == task.turn_id)
+                    .context("资源事件只能作用于同一轮任务")?;
+                if target.resource_event_ids.iter().any(|id| id == event_id) {
+                    return Ok(WorkerActionEffect::Ignored);
+                }
+                ensure!(
+                    target
+                        .resource_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.resource == *resource),
+                    "资源事件与等待中的资源不匹配"
+                );
+                let target_id = target.id.clone();
+                let target = room.task_mut(&target_id).unwrap();
+                BotConversation::remember_resource_event(target, event_id);
+                let wait = target.resource_wait.as_mut().unwrap();
+                wait.state = *state;
+                wait.last_event_id = Some(event_id.clone());
+                wait.last_heartbeat = Some(crate::config::sync_time());
+                wait.lease_until = *lease_until;
+                if message.is_some() {
+                    wait.reason = message.clone();
+                }
+                if replacement_bot_id.is_some() {
+                    wait.replacement_bot_id = replacement_bot_id.clone();
+                }
+                match state {
+                    ResourceEventState::Heartbeat => {
+                        target.progress = message
+                            .clone()
+                            .or_else(|| Some(format!("等待资源 {}", resource)));
+                        target.reported_status = Some(ReportedStatus::Blocked);
+                        Ok(WorkerActionEffect::Updated)
+                    }
+                    ResourceEventState::Reserved => {
+                        let prompt = wait.resume_prompt.clone();
+                        target.resource_wait = None;
+                        target.status = TaskStatus::Queued;
+                        target.run_id = None;
+                        target.continuation = prompt;
+                        target.finished_at = None;
+                        target.reported_status = Some(ReportedStatus::Working);
+                        target.progress = message
+                            .clone()
+                            .or_else(|| Some(format!("资源 {} 已就绪，自动接续", resource)));
+                        Ok(WorkerActionEffect::Resumed(target_id))
+                    }
+                    ResourceEventState::Released
+                    | ResourceEventState::Expired
+                    | ResourceEventState::Failed => {
+                        let replacement = replacement_bot_id
+                            .as_deref()
+                            .or_else(|| wait.replacement_bot_id.as_deref())
+                            .map(str::to_owned);
+                        if let Some(replacement) = replacement {
+                            let _ = target;
+                            room.reassign_stale_task_with_bots(
+                                &bots,
+                                &target_id,
+                                &replacement,
+                                message.as_deref().unwrap_or("资源等待失效"),
+                            )?;
+                            Ok(WorkerActionEffect::Resumed(target_id))
+                        } else {
+                            target.reported_status = Some(ReportedStatus::Blocked);
+                            target.progress = message
+                                .clone()
+                                .or_else(|| Some(format!("资源 {} 等待失效", resource)));
+                            Ok(WorkerActionEffect::Updated)
+                        }
+                    }
+                }
+            }
             WorkerAction::UpdateScope {
                 read_paths,
                 write_paths,
@@ -3404,6 +4005,9 @@ CAPTERM_ACTION {"type":"inspect","task_id":"YOUR_TASK_UUID","target_task_id":"PE
 Only when another assistant's work clearly conflicts with the user's request or duplicates work, request a stop with a concrete reason:
 CAPTERM_ACTION {"type":"interrupt","task_id":"YOUR_TASK_UUID","target_task_id":"PEER_TASK_UUID","target_run_id":"EXACT_CURRENT_RUN_UUID","reason":"Specific conflict"}
 Use null for a never-started queued target. Never interrupt an ancestor, a user decision, another turn, or a peer just for being slow. A stop request does not confirm exit.
+For a device or external resource wait, send one wait_resource action and end the response. A monitor may later send resource_event with the exact event_id. The resource event is idempotent. reserved resumes the queued target, while expired, released, or failed may reassign it when replacement_bot_id is supplied:
+CAPTERM_ACTION {"type":"wait_resource","task_id":"YOUR_TASK_UUID","resource":"npu:0","message":"等待独占设备","resume_prompt":"设备已释放，继续原 D1 步骤","replacement_bot_id":null,"event_path":"/project/.rsi/.../npu0-queue-state.json"}
+CAPTERM_ACTION {"type":"resource_event","task_id":"YOUR_TASK_UUID","target_task_id":"TARGET_TASK_UUID","event_id":"reservation-42","resource":"npu:0","state":"reserved","message":"资源已预约","lease_until":1770000000,"replacement_bot_id":null}
 To request a fresh copy of the shared task board, send this once and finish your response. CapTerm can resume you with the new snapshot:
 CAPTERM_ACTION {"type":"read_board","task_id":"YOUR_TASK_UUID"}
 Only for aliases explicitly listed in read_only_shares, request ONE scoped read, then finish this response. No shell or absolute paths. Wait for shared_read_result before continuing. Use "." to list a root. Do not assume a preview is complete if truncated.

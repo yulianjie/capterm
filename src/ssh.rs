@@ -2035,6 +2035,16 @@ mod tests {
         }
         let (commands, mut output) = connection.shell(80, 24).await?;
         assert_bot_channels(&connection).await?;
+        let state = connection.exec("cat /fixture/resource-state.json").await?;
+        let event = crate::bot::board::parse_resource_bridge_state(
+            "fixture-room",
+            "fixture-task",
+            "npu:0",
+            &state,
+        )?
+        .context("resource bridge state was not parsed")?;
+        assert_eq!(event.state, crate::bot::board::ResourceEventState::Reserved);
+        assert_eq!(event.resource, "npu:0");
         let error = connection
             .list(".")
             .await
@@ -3162,6 +3172,16 @@ mod tests {
             }
             if script.contains("/fixture/Selected Folder/BOTS.md") && script.contains("head -c") {
                 session.data(channel, b"Delegate SSH checks to the reviewer".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            if script.contains("/fixture/resource-state.json") {
+                session.data(
+                    channel,
+                    br#"{"status":"RESERVED","updated_utc":"2026-12-24T01:00:00Z","lease_until":1770000000}"#.to_vec(),
+                )?;
                 session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;

@@ -193,6 +193,7 @@ impl Workbench {
     }
 
     pub(super) fn sync_bot_flow_tick(&mut self, cx: &mut Context<Self>) {
+        self.sync_resource_bridge_tick(cx);
         let active = self.bot_mode
             && self.active_bot_conversation().is_some_and(|room| {
                 room.turns.iter().any(|turn| turn.status.is_running())

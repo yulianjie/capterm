@@ -1449,6 +1449,7 @@ impl BotStore {
 
     fn recover_dead_owners(&mut self, directory: &Path, recover_legacy: bool) -> Result<bool> {
         let mut changed = false;
+        let bots = self.bots.clone();
         for room in &mut self.conversations {
             let dead = match self.runtime_owners.get(&room.id) {
                 Some(owner) => !owner_alive(directory, owner)?,
@@ -1456,6 +1457,34 @@ impl BotStore {
             };
             if dead {
                 changed |= Self::recover_interrupted_room(room);
+                let reassignment: Vec<_> = room
+                    .tasks
+                    .iter()
+                    .filter_map(|task| {
+                        let replacement = task
+                            .resource_wait
+                            .as_ref()
+                            .and_then(|wait| wait.replacement_bot_id.clone())?;
+                        matches!(
+                            task.status,
+                            board::TaskStatus::Interrupted | board::TaskStatus::Failed
+                        )
+                        .then(|| (task.id.clone(), replacement))
+                    })
+                    .collect();
+                for (id, replacement) in reassignment {
+                    if room
+                        .reassign_stale_task_with_bots(
+                            &bots,
+                            &id,
+                            &replacement,
+                            "原 K 任务失效，恢复后自动重派",
+                        )
+                        .is_ok()
+                    {
+                        changed = true;
+                    }
+                }
                 changed |= self.runtime_owners.remove(&room.id).is_some();
             }
         }

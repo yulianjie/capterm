@@ -622,6 +622,18 @@ impl Workbench {
             .cloned()
             .or_else(|| self.workspace_wait_detail(room, task))
             .or_else(|| {
+                task.resource_wait.as_ref().map(|wait| {
+                    let state = match wait.state {
+                        crate::bot::board::ResourceEventState::Heartbeat => "等待资源",
+                        crate::bot::board::ResourceEventState::Reserved => "资源已预约",
+                        crate::bot::board::ResourceEventState::Released => "资源已释放",
+                        crate::bot::board::ResourceEventState::Expired => "资源租约已过期",
+                        crate::bot::board::ResourceEventState::Failed => "资源等待失败",
+                    };
+                    format!("{state}：{}", wait.resource)
+                })
+            })
+            .or_else(|| {
                 task.question
                     .as_ref()
                     .filter(|question| question.answer.is_none())

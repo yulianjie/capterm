@@ -1981,7 +1981,9 @@ fn startup_retry_preserves_completed_work_dependencies_and_policy() -> Result<()
                     task: "Build".into(),
                     model: None,
                     work_paths: Default::default(),
-                    depends_on: vec![]
+                    depends_on: vec![],
+                    lane: super::board::TaskLane::Default,
+                    resource: None,
                 }
             )
             .is_err()

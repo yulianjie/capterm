@@ -10,6 +10,7 @@ mod files;
 mod markdown;
 mod math;
 mod monitor;
+mod resource_bridge;
 mod sender;
 mod sessions;
 mod startup;
@@ -386,6 +387,7 @@ enum Event {
     ShellError(u64, String),
     Sample(u64, Metrics),
     File(u64, FileEvent),
+    ResourceBridge(Vec<crate::bot::board::ResourceBridgeEvent>),
     RdpLaunched(String),
     DragFinished(String),
 }
@@ -401,6 +403,7 @@ struct Workbench {
     bot_saving: Option<Task<()>>,
     bot_save_again: bool,
     bot_refresh: Option<Task<()>>,
+    resource_bridge_tick: Option<Task<()>>,
     bot_ui: bot_ui::BotWorkspaceUi,
     bot_problem: Option<String>,
     bot_runs: HashMap<String, bots::ActiveRun>,
@@ -521,6 +524,7 @@ impl Workbench {
             bot_saving: None,
             bot_save_again: false,
             bot_refresh: None,
+            resource_bridge_tick: None,
             bot_ui: bot_ui::BotWorkspaceUi::new(window, cx),
             bot_problem: None,
             bot_runs: HashMap::new(),
@@ -1965,6 +1969,7 @@ impl Workbench {
             Event::File(operation_id, event) => {
                 self.apply_file_event(operation_id, event, window, cx)
             }
+            Event::ResourceBridge(events) => self.apply_resource_bridge(events, window, cx),
             Event::DragFinished(notice) | Event::RdpLaunched(notice) => self.announce(notice, cx),
         }
     }

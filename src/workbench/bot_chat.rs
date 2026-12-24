@@ -213,6 +213,47 @@ fn revision_stamp(turn: &MainTurn) -> (usize, usize) {
 }
 
 impl Workbench {
+    pub(super) fn resume_resource_task(
+        &mut self,
+        room: &str,
+        task_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let thread = self
+            .bot_store
+            .conversations
+            .iter()
+            .find(|thread| thread.id == room)
+            .context("资源接续会话已不存在")?;
+        let task = thread.task(task_id).context("资源接续任务已不存在")?;
+        ensure!(
+            task.status == TaskStatus::Queued && task.resource_wait.is_none(),
+            "资源接续任务仍未就绪"
+        );
+        let bot = self
+            .bot_store
+            .bots
+            .iter()
+            .find(|bot| bot.id == task.bot_id)
+            .context("资源接续助手已不存在")?;
+        let binding = self.assignment_binding(room, bot)?;
+        let key = TurnKey {
+            room: room.to_owned(),
+            turn: task.turn_id.clone(),
+        };
+        let live = self
+            .main_turns
+            .get_mut(&key)
+            .context("资源接续主轮次已结束")?;
+        live.rebind_pending(BoundTask {
+            id: task_id.to_owned(),
+            binding,
+        });
+        self.settle_bot_round(&key, window, cx);
+        Ok(())
+    }
+
     pub(super) fn has_live_bot_round(&self, room: &str) -> bool {
         self.main_turns.keys().any(|key| key.room == room)
     }
@@ -839,6 +880,8 @@ impl Workbench {
                             model,
                             work_paths,
                             depends_on: Vec::new(),
+                            lane: crate::bot::board::TaskLane::Default,
+                            resource: None,
                         };
                         if let Err(error) = binding
                             .context("字段「assign.bot_id」指定的助手缺少可用的执行配置")
@@ -1584,7 +1627,9 @@ impl Workbench {
                         | WorkerActionEffect::NeedsApproval
                         | WorkerActionEffect::Conflict => {}
                         WorkerActionEffect::Withdrawn => withdrawn = true,
-                        WorkerActionEffect::Delegated(id) | WorkerActionEffect::Refresh(id) => {
+                        WorkerActionEffect::Delegated(id)
+                        | WorkerActionEffect::Refresh(id)
+                        | WorkerActionEffect::Resumed(id) => {
                             let row = next
                                 .conversations
                                 .iter()
@@ -1636,6 +1681,8 @@ impl Workbench {
                         action,
                         WorkerAction::Delegate { .. }
                             | WorkerAction::Assign { .. }
+                            | WorkerAction::WaitResource { .. }
+                            | WorkerAction::ResourceEvent { .. }
                             | WorkerAction::Inspect { .. }
                             | WorkerAction::ReadBoard { .. }
                     ) {
@@ -2749,6 +2796,12 @@ fn record_dispatch_failure(
     if let Some((id, host)) = reconnect {
         store.connection_question(room, task, reason, id, host)?;
     }
+    if reason.contains("助手已不存在")
+        || reason.contains("助手不在当前会话")
+        || reason.contains("任务不可接收")
+    {
+        let _ = store.auto_reassign_failed_task(room, task, reason);
+    }
     Ok(())
 }
 
@@ -3253,6 +3306,8 @@ mod scheduling_tests {
                 task: "first".into(),
                 model: None,
                 depends_on: vec![],
+                lane: crate::bot::board::TaskLane::Default,
+                resource: None,
             },
             PlannedAssignment {
                 work_paths: Default::default(),
@@ -3260,6 +3315,8 @@ mod scheduling_tests {
                 task: "then".into(),
                 model: None,
                 depends_on: vec![0],
+                lane: crate::bot::board::TaskLane::Default,
+                resource: None,
             },
         ];
         let ids = enqueue_plan_tasks(&mut store, &key, &assignments)?;
@@ -3381,6 +3438,8 @@ mod scheduling_tests {
                 task: format!("Review item {index}"),
                 model: None,
                 depends_on: if index == 16 { vec![0, 15] } else { Vec::new() },
+                lane: crate::bot::board::TaskLane::Default,
+                resource: None,
             })
             .collect();
         let ids = enqueue_plan_tasks(&mut store, &key, &assignments)?;
