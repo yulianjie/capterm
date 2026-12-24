@@ -124,6 +124,9 @@ pub(crate) struct ResourceBridgeEvent {
     pub(crate) message: Option<String>,
     pub(crate) lease_until: Option<u64>,
     pub(crate) replacement_bot_id: Option<String>,
+    pub(crate) handoff_ack_path: Option<String>,
+    pub(crate) k_task: Option<String>,
+    pub(crate) acquired_utc: Option<String>,
 }
 
 /// Parses the compact JSON state emitted by a remote resource monitor.
@@ -165,6 +168,18 @@ pub(crate) fn parse_resource_bridge_state(
         .get("replacement_bot_id")
         .and_then(|v| v.as_str())
         .map(str::to_owned);
+    let handoff_ack_path = value
+        .get("handoff_ack")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let k_task = value
+        .get("k_task")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let acquired_utc = value
+        .get("acquired_utc")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
     Ok(Some(ResourceBridgeEvent {
         room_id: room_id.to_owned(),
         task_id: task_id.to_owned(),
@@ -174,6 +189,9 @@ pub(crate) fn parse_resource_bridge_state(
         message,
         lease_until,
         replacement_bot_id,
+        handoff_ack_path,
+        k_task,
+        acquired_utc,
     }))
 }
 

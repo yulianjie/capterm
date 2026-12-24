@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use gpui_kit::*;
 
 use crate::bot::board::{ResourceBridgeEvent, TaskStatus, parse_resource_bridge_state};
@@ -27,6 +29,45 @@ fn remote_path(target: &Target) -> String {
     }
 }
 
+async fn acknowledge_handoff(target: &Target, event: &ResourceBridgeEvent) {
+    if event.state != crate::bot::board::ResourceEventState::Reserved {
+        return;
+    }
+    let (Some(path), Some(k_task), Some(acquired_utc)) = (
+        event.handoff_ack_path.as_deref(),
+        event.k_task.as_deref(),
+        event.acquired_utc.as_deref(),
+    ) else {
+        return;
+    };
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("{}/{}", target.working_dir.trim_end_matches('/'), path)
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "ack_by": "capterm-resource-bridge",
+        "ack_utc": now.to_string(),
+        "acquired_utc": acquired_utc,
+        "k_task": k_task,
+        "platform_delegate_sent": true,
+        "event_id": event.event_id,
+    })
+    .to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    let quoted = crate::bot::shell_quote(&path);
+    let tmp = format!("{path}.capterm.tmp");
+    let quoted_tmp = crate::bot::shell_quote(&tmp);
+    let command = format!(
+        "mkdir -p $(dirname {quoted}) && printf %s {encoded} | base64 -d > {quoted_tmp} && mv -f {quoted_tmp} {quoted}"
+    );
+    let _ = target.connection.exec(&command).await;
+}
+
 pub(crate) async fn poll(targets: Vec<Target>) -> Vec<ResourceBridgeEvent> {
     let mut events = Vec::new();
     for target in targets {
@@ -41,6 +82,7 @@ pub(crate) async fn poll(targets: Vec<Target>) -> Vec<ResourceBridgeEvent> {
         else {
             continue;
         };
+        acknowledge_handoff(&target, &event).await;
         events.push(event);
     }
     events
