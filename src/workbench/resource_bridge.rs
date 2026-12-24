@@ -130,6 +130,7 @@ impl super::Workbench {
             return;
         }
         let events = self.events.clone();
+        let runtime = self.runtime.handle().clone();
         self.resource_bridge_tick = Some(cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
@@ -142,7 +143,9 @@ impl super::Workbench {
                     let _ = view.update(cx, |view, _| view.resource_bridge_tick = None);
                     break;
                 }
-                let found = poll(targets).await;
+                // Connection::exec uses Tokio timers and must run on the session runtime.
+                // GPUI's background executor does not install a Tokio reactor.
+                let found = runtime.spawn(poll(targets)).await.unwrap_or_default();
                 if !found.is_empty() {
                     let _ = events.send(super::Event::ResourceBridge(found)).await;
                 }
