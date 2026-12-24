@@ -258,8 +258,7 @@ impl WindowsPlatform {
             .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
 
-        let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
-            .is_ok_and(|value| value == "true" || value == "1");
+        let disable_direct_composition = direct_composition_disabled_from_env();
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
@@ -506,6 +505,22 @@ impl WindowsPlatform {
             })
             .unwrap();
     }
+}
+
+/// Choose the capture-safe Hwnd swap chain unless DirectComposition is
+/// explicitly enabled. The old disable flag remains a force-disable override.
+fn direct_composition_disabled_from_env() -> bool {
+    let disable = std::env::var(DISABLE_DIRECT_COMPOSITION).ok();
+    let enable = std::env::var(ENABLE_DIRECT_COMPOSITION).ok();
+    direct_composition_disabled(disable.as_deref(), enable.as_deref())
+}
+
+fn direct_composition_disabled(disable: Option<&str>, enable: Option<&str>) -> bool {
+    disable.is_some_and(env_flag_is_true) || !enable.is_some_and(env_flag_is_true)
+}
+
+fn env_flag_is_true(value: &str) -> bool {
+    matches!(value, "1" | "true")
 }
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
@@ -1953,7 +1968,19 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{WindowsPlatform, encode_restart_arguments, username_and_password};
+    use super::{
+        WindowsPlatform, direct_composition_disabled, encode_restart_arguments,
+        username_and_password,
+    };
+
+    #[test]
+    fn direct_composition_is_capture_safe_by_default() {
+        assert!(direct_composition_disabled(None, None));
+        assert!(direct_composition_disabled(Some("1"), Some("1")));
+        assert!(!direct_composition_disabled(None, Some("1")));
+        assert!(!direct_composition_disabled(None, Some("true")));
+        assert!(direct_composition_disabled(None, Some("0")));
+    }
 
     #[test]
     fn test_read_credential_with_username() {

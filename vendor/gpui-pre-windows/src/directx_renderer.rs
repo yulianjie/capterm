@@ -27,6 +27,12 @@ use crate::*;
 use gpui::*;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+/// DirectComposition is opt-in for CapTerm's Windows backend. Meeting and
+/// desktop-capture clients do not consistently capture `WS_EX_NOREDIRECTIONBITMAP`
+/// windows, and can show a transient blank frame while the swap chain is updated.
+/// Set this variable to restore the original presentation path when capture is
+/// not needed and the GPU/driver handles it correctly.
+pub(crate) const ENABLE_DIRECT_COMPOSITION: &str = "GPUI_ENABLE_DIRECT_COMPOSITION";
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
