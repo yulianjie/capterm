@@ -74,6 +74,12 @@ async fn run(
     let mut received = [0; 16 * 1024];
     let mut pending = VecDeque::new();
     let mut next_write = Instant::now();
+    let initial_negotiation = session.initial_negotiation();
+    if !initial_negotiation.is_empty() {
+        timeout(deadline, stream.write_all(&initial_negotiation))
+            .await
+            .context("Telnet 写入超时")??;
+    }
     loop {
         let (output, writes) = tokio::select! {
             read = stream.read(&mut received) => {
@@ -169,6 +175,8 @@ struct Telnet {
     state: State,
     local_options: [bool; 32],
     remote_options: [bool; 32],
+    local_pending: [bool; 32],
+    remote_pending: [bool; 32],
     subdata: Vec<u8>,
     subdata_overflow: bool,
     carriage_return: bool,
@@ -181,11 +189,22 @@ impl Telnet {
             state: State::Data,
             local_options: [false; 32],
             remote_options: [false; 32],
+            local_pending: [false; 32],
+            remote_pending: [false; 32],
             subdata: Vec::new(),
             subdata_overflow: false,
             carriage_return: false,
             size: (columns.max(1), rows.max(1)),
         }
+    }
+
+    fn initial_negotiation(&mut self) -> Vec<u8> {
+        let binary = BINARY as usize;
+        if self.local_options[binary] || self.local_pending[binary] {
+            return Vec::new();
+        }
+        self.local_pending[binary] = true;
+        vec![IAC, WILL, BINARY]
     }
 
     fn receive(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -255,35 +274,51 @@ impl Telnet {
     fn negotiate(&mut self, command: u8, option: u8, reply: &mut Vec<u8>) {
         let local = matches!(command, DO | DONT);
         let enable = matches!(command, DO | WILL);
-        let (options, supported, yes, no) = if local {
-            (
-                &mut self.local_options,
-                matches!(option, NAWS | TERMINAL_TYPE | BINARY | SUPPRESS_GO_AHEAD),
-                WILL,
-                WONT,
-            )
+        let supported = if local {
+            matches!(option, NAWS | TERMINAL_TYPE | BINARY | SUPPRESS_GO_AHEAD)
         } else {
-            (
-                &mut self.remote_options,
-                matches!(option, ECHO | BINARY | SUPPRESS_GO_AHEAD),
-                DO,
-                DONT,
-            )
+            matches!(option, ECHO | BINARY | SUPPRESS_GO_AHEAD)
         };
+        let (yes, no) = if local { (WILL, WONT) } else { (DO, DONT) };
         if enable && !supported {
             reply.extend([IAC, no, option]);
             return;
         }
-        let Some(active) = options.get_mut(usize::from(option)) else {
-            return;
-        };
-        if *active == enable {
+        let index = usize::from(option);
+        if index >= self.local_options.len() {
             return;
         }
-        *active = enable;
-        reply.extend([IAC, if enable { yes } else { no }, option]);
-        if local && enable && option == NAWS {
-            self.window_size(reply);
+
+        let (options, pending) = if local {
+            (&mut self.local_options, &mut self.local_pending)
+        } else {
+            (&mut self.remote_options, &mut self.remote_pending)
+        };
+
+        if enable {
+            if options[index] {
+                return;
+            }
+            if pending[index] {
+                pending[index] = false;
+                options[index] = true;
+            } else {
+                options[index] = true;
+                reply.extend([IAC, yes, option]);
+            }
+            if local && option == NAWS {
+                self.window_size(reply);
+            }
+        } else {
+            if pending[index] {
+                pending[index] = false;
+                return;
+            }
+            if !options[index] {
+                return;
+            }
+            options[index] = false;
+            reply.extend([IAC, no, option]);
         }
     }
 
@@ -387,6 +422,7 @@ mod tests {
         paste.extend(b"\r\nlast\xff");
         let (echo, mut expected) = Telnet::new(80, 24).input(&paste);
         expected.extend(b"\r\n");
+        expected.splice(0..0, [IAC, WILL, BINARY]);
         commands.send(ShellCommand::Input(paste)).unwrap();
         commands.send(ShellCommand::Input(vec![b'\r'])).unwrap();
         timeout(deadline, async {
@@ -424,6 +460,9 @@ mod tests {
             socket.write_all(&[IAC, DO]).await?;
             socket
                 .write_all(&[
+                    BINARY,
+                    IAC,
+                    DO,
                     TERMINAL_TYPE,
                     IAC,
                     DO,
@@ -443,6 +482,9 @@ mod tests {
                 .await?;
             socket.write_all(&[SE]).await?;
             let mut expected = vec![
+                IAC,
+                WILL,
+                BINARY,
                 IAC,
                 WILL,
                 TERMINAL_TYPE,
@@ -477,10 +519,8 @@ mod tests {
             assert_eq!(reply, expected);
             socket.write_all(b"login:\r").await?;
             socket.write_all(&[0, IAC, IAC]).await?;
-            let expected = [
-                IAC, SB, NAWS, 0, 80, 0, 40, IAC, SE, b'x', IAC, IAC, b'\r', b'\n',
-            ];
-            let mut reply = [0; 14];
+            let expected = [IAC, SB, NAWS, 0, 80, 0, 40, IAC, SE, b'x', IAC, IAC, b'\r'];
+            let mut reply = [0; 13];
             socket.read_exact(&mut reply).await?;
             assert_eq!(reply, expected);
             Ok::<_, anyhow::Error>(())
@@ -538,5 +578,24 @@ mod tests {
             (b"abc\r\n".to_vec(), b"abc\r\n".to_vec())
         );
         assert_eq!(session.input(b"\x1b[A"), (vec![], b"\x1b[A".to_vec()));
+    }
+
+    #[test]
+    fn keeps_nvt_fallback_when_binary_offer_is_rejected() {
+        let mut session = Telnet::new(80, 25);
+        assert_eq!(session.initial_negotiation(), vec![IAC, WILL, BINARY]);
+        assert_eq!(session.input(b"\r"), (b"\r\n".to_vec(), b"\r\n".to_vec()));
+        assert_eq!(session.receive(&[IAC, DONT, BINARY]), (vec![], vec![]));
+        assert_eq!(session.input(b"\r"), (b"\r\n".to_vec(), b"\r\n".to_vec()));
+    }
+
+    #[test]
+    fn confirmed_binary_sends_enter_as_a_single_carriage_return() {
+        let mut session = Telnet::new(80, 25);
+        assert_eq!(session.initial_negotiation(), vec![IAC, WILL, BINARY]);
+        assert!(session.initial_negotiation().is_empty());
+        assert_eq!(session.receive(&[IAC, DO, BINARY]), (vec![], vec![]));
+        assert_eq!(session.input(b"\r"), (b"\r\n".to_vec(), b"\r".to_vec()));
+        assert_eq!(session.receive(&[IAC, DO, BINARY]), (vec![], vec![]));
     }
 }
