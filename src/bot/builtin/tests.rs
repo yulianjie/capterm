@@ -55,10 +55,10 @@ async fn fresh_workbench_installs_skill_without_using_a_project_copy() -> Result
     let bot = &store.bots[0];
     assert_eq!(store.conversations[0].members, [bot.id.clone()]);
     let plan = workspace::plan_for_bot(&store, &store.conversations[0], bot)?;
-    assert!(plan.coordination_only);
-    assert!(plan.project_root.is_none());
-    assert_eq!(plan.task_dir, bot.working_dir);
-    assert_ne!(plan.task_dir, store.projects[0].working_dir);
+    assert!(!plan.coordination_only);
+    assert!(plan.project_root.is_some());
+    assert_eq!(plan.task_dir, store.projects[0].working_dir);
+    assert_ne!(plan.task_dir, bot.working_dir);
     Ok(())
 }
 
@@ -73,7 +73,7 @@ fn existing_builtin_migrates_once_without_changing_user_choices() -> Result<()> 
     previous.default_model = "custom-model".into();
     old.persist_definition(Some(&original), previous.clone(), None)?;
     let (mut updated, _lease) = open_workbench(dir.path())?;
-    previous.coordination_only = Some(true);
+    previous.coordination_only = Some(false);
     assert_eq!(updated.bots, [previous.clone()]);
     let mut explicit = previous.clone();
     explicit.coordination_only = Some(false);

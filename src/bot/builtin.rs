@@ -10,8 +10,8 @@ const ROLE: &str = r#"# CapTerm 助手
 我负责注册 CapTerm Bot、编写 BOTS.md 和 BOT.md、安排分工和排查交接问题。
 使用助手目录下的 .agents/skills/capterm-bots/SKILL.md，按当前任务查阅其中指向的 references 文档。
 注册时按技能中的 references/register-bot.md 核对目标环境，在运行 CapTerm 的电脑上登记并回读结果。
-默认仅负责配置与协调。助手目录用来读取技能，不是远端项目的副本。按平台传入的项目规则和成员报告协作。
-有 read_only_shares 授权时，可用 list_directory 和 read_file 查看相应资料。修改或核验项目文件时交给项目成员。
+默认可以作为普通项目成员处理项目文件，也可以注册助手、安排分工和汇总结果。助手目录只存放技能和配置，项目文件仍以平台分配的任务目录为准。
+按平台传入的项目规则和成员报告协作。需要跨环境读写时交给对应环境的项目成员，并要求对方交接可核验的证据。
 只询问用法时给出步骤和示例。无法保存配置时提供命令或表单值，说明哪些操作尚未执行。
 用户要求实际协作时，用 CapTerm 的任务板协议与当前会话中的成员交接。
 让 SSH 成员在自己的环境检查远端内容，交接时说明范围、所需证据和返回条件。
@@ -80,12 +80,24 @@ impl BotStore {
     }
 
     fn install_capterm_bot(&mut self, folder: &Path) -> Result<()> {
+        if !self.capterm_bot_permissions_migrated {
+            let folder = folder.to_str().context("CapTerm 助手目录不是 UTF-8")?;
+            for bot in &mut self.bots {
+                if bot.profile_id == LOCAL_PROFILE
+                    && same_project_directory(LOCAL_PROFILE, &bot.working_dir, folder)
+                    && bot.coordination_only == Some(true)
+                {
+                    bot.coordination_only = Some(false);
+                }
+            }
+            self.capterm_bot_permissions_migrated = true;
+        }
         if let Some(bot) = self
             .bots
             .iter_mut()
             .find(|bot| legacy_coordinator(bot, folder))
         {
-            bot.coordination_only = Some(true);
+            bot.coordination_only = Some(false);
         }
         // Check again under the store write lock in case another window just installed it.
         if self.capterm_bot_initialized {
@@ -132,7 +144,7 @@ impl BotStore {
                 description: "使用 capterm-bots 注册和配置助手、编写 BOTS.md 和 BOT.md，规划本机与 SSH 成员的分工与交接。".into(),
                 profile_id: LOCAL_PROFILE.into(),
                 working_dir: working_dir.to_owned(),
-                coordination_only: Some(true),
+                coordination_only: Some(false),
                 workspace_mode: workspace::WorkspaceMode::Project,
                 cli: BotCli::Codex,
                 color: String::new(),

@@ -8,6 +8,7 @@ use super::{BotConversation, BotDefinition, BotRun, BotRunStatus, excerpt_head, 
 mod coordinator_checkpoint;
 
 pub(super) const FALLBACK_HISTORY_BYTES: usize = 40 * 1024;
+const TASK_RESULT_SUMMARY_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MainTurn {
@@ -705,16 +706,15 @@ impl BotConversation {
                 };
                 let Some((line, cost)) = fit_history_record(share, |limit| {
                     let task = excerpt_limit(1600).min(limit / 4);
-                    let result = excerpt_limit(4600).min(limit - limit / 4);
-                    let summary = handoff
-                        .and_then(|(_, report)| report.completed.as_deref())
-                        .filter(|text| !text.trim().is_empty());
+                    let result = excerpt_limit(TASK_RESULT_SUMMARY_BYTES).min(limit - limit / 4);
+                    let summary =
+                        handoff.and_then(|(_, report)| handoff_result_summary(report, result));
                     if share < 512 {
                         return serde_json::json!({
                             "kind":"assistant_task","task_id":run.task_id,
                             "assistant":excerpt_head(&run.bot_name,48),
                             "status":source.map_or(run.status.label(),|t|t.status.label()),
-                            "result":summary.map_or_else(||excerpt_tail(&run.output,result),|text|excerpt_head(text,result)),
+                            "result":summary.map_or_else(||task_result_summary(&run.output,result),|text|text),
                             "current_turn":is_current,
                         }).to_string();
                     }
@@ -726,7 +726,7 @@ impl BotConversation {
                         "assistant": excerpt_head(&run.bot_name, 96),
                         "task": excerpt_head(source.map_or(run.prompt.as_ref(),|t|t.request.as_ref()), task),
                         "status": source.map_or(run.status.label(), |task| task.status.label()),
-                        "result": summary.map_or_else(|| excerpt_tail(&run.output, result), |text| excerpt_head(text, result)),
+                        "result": summary.map_or_else(|| task_result_summary(&run.output, result), |text| text),
                         "current_turn": is_current,
                         "coordinator_retry": retry.map(|r| serde_json::json!({
                             "previous_run_id": r.previous_run_id,
@@ -746,7 +746,7 @@ impl BotConversation {
                             "task_id": next.id,
                             "to": excerpt_head(&next.bot_name, 96),
                             "evidence": field(&report.evidence),
-                            "evidence_files": report.excerpt((limit/8).min(4096)).evidence_files,
+                            "evidence_files": report.excerpt((limit/8).min(2048)).evidence_files,
                             "outputs": field(&report.outputs),
                             "open_items": field(&report.open_items),
                         });
@@ -781,7 +781,10 @@ impl BotConversation {
                     "kind": "previous_task",
                     "assistant": excerpt_head(&run.bot_name, 96),
                     "request": excerpt_head(&run.prompt, excerpt_limit(1200).min(limit / 3)),
-                    "result": excerpt_tail(&run.output, excerpt_limit(2400).min(limit - limit / 3)),
+                    "result": task_result_summary(
+                        &run.output,
+                        excerpt_limit(TASK_RESULT_SUMMARY_BYTES).min(limit - limit / 3),
+                    ),
                 })
                 .to_string()
             }) else {
@@ -798,6 +801,40 @@ impl BotConversation {
         }
         context
     }
+}
+
+fn task_result_summary(value: &str, limit: usize) -> String {
+    // The record keeps task_id, run_id and assistant beside this bounded text,
+    // so the coordinator can match it to the corresponding conversation entry
+    // when the summary does not contain enough detail.
+    let limit = limit.min(TASK_RESULT_SUMMARY_BYTES);
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let marker = "…";
+    let available = limit.saturating_sub(marker.len());
+    let head = available / 2;
+    let tail = available - head;
+    format!(
+        "{}{}{}",
+        excerpt_head(value, head),
+        marker,
+        excerpt_tail(value, tail)
+    )
+}
+
+fn handoff_result_summary(report: &super::board::Handoff, limit: usize) -> Option<String> {
+    report
+        .completed
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            report
+                .outputs
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .map(|summary| task_result_summary(summary, limit))
 }
 
 // JSONL records already escape control characters. The outer JSON string escapes
@@ -964,12 +1001,9 @@ mod tests {
             .filter(|record| record["kind"] == "assistant_task");
         assert_eq!(results.clone().count(), MAX_TASKS_PER_TURN);
         for (index, record) in results.enumerate() {
-            assert!(
-                record["result"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(&format!("Result {index}"))
-            );
+            let result = record["result"].as_str().unwrap();
+            assert!(result.len() <= TASK_RESULT_SUMMARY_BYTES);
+            assert!(result.ends_with(&format!("Result {index}")));
         }
         Ok(())
     }

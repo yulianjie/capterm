@@ -861,6 +861,10 @@ pub(crate) struct BotStore {
     // Installing the starter assistant is a one-time migration, even if later deleted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     capterm_bot_initialized: bool,
+    // One-time upgrade for the original CapTerm assistant, which was too
+    // restricted to receive ordinary project assignments.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    capterm_bot_permissions_migrated: bool,
     pub(crate) conversations: Vec<BotConversation>,
     pub(crate) quick_hosts: Vec<ConnectionProfile>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -878,6 +882,7 @@ impl Default for BotStore {
             coordinator_avatar: None,
             bots: Vec::new(),
             capterm_bot_initialized: false,
+            capterm_bot_permissions_migrated: false,
             conversations: Vec::new(),
             quick_hosts: Vec::new(),
             runtime_owners: HashMap::new(),

@@ -57,7 +57,7 @@ For example, a reviewer can start Codex in `/home/dev/bots/reviewer` and work on
 
 On the same host, the task specifies the target path. Across environments, CapTerm includes the target machine and mapped path. The CLI's existing file permissions still apply.
 
-**Coordinate without a local copy.** The built-in `CapTerm助手` defaults to **Coordination only (仅协调)**. It can join an SSH folder project, receive the remote project rules, delegate work, and summarize text results without a local project mapping.
+**Execute project work and coordinate.** The built-in `CapTerm助手` defaults to the project root, so it can edit project files, receive remote project rules, delegate work, and summarize results. Switch it to **Coordination only (仅协调)** in the assistant editor when a text-only coordinator is desired.
 
 **Share selected folders.** Under **Conversation Settings → 跨助手只读授权**, specify which assistant can read which folder. Local and SSH assistants can use `list_directory` and `read_file` in either direction over the existing SSH connection. Each direction needs its own grant. See the [two-way setup example (Chinese)](docs/bots-md.md#跨助手只读授权).
 
