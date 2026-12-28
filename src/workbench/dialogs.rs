@@ -487,6 +487,25 @@ impl Workbench {
                 move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         let mut settings = this.settings.clone();
+                        let replacement = settings
+                            .profiles
+                            .iter()
+                            .filter(|item| item.id != profile.id)
+                            .find(|item| credentials::same_endpoint(item, &profile))
+                            .cloned();
+                        if let Some(replacement) = replacement.as_ref()
+                            && let Err(error) =
+                                this.replace_bot_profile(&profile.id, replacement, cx)
+                        {
+                            this.announce(
+                                format!(
+                                    "无法迁移助手到「{}」，已保留原 SSH 会话：{error:#}",
+                                    replacement.name
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
                         settings.profiles.retain(|item| item.id != profile.id);
                         if let Some(source) = settings
                             .linked_configs
@@ -505,6 +524,9 @@ impl Workbench {
                                 }
                             });
                             let mut notice = format!("已删除会话 · {}", profile.name);
+                            if let Some(replacement) = replacement {
+                                notice.push_str(&format!(" · Bot 已迁移到 {}", replacement.name));
+                            }
                             if profile.source.is_none()
                                 && let Err(error) = credentials::remove(&profile)
                             {

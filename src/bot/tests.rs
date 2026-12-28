@@ -1,5 +1,6 @@
 use super::board::{ReportedStatus, TaskCaller, TaskStatus, WorkerAction, WorkerActionEffect};
 use super::*;
+use crate::credentials;
 
 #[test]
 fn history_usage_tracks_the_bytes_included_in_the_request() -> Result<()> {
@@ -663,6 +664,72 @@ fn conversation_settings_round_trip_and_default_for_older_data() -> Result<()> {
     )?;
     assert!(store.conversations[0].working_dir.is_empty());
     Ok(())
+}
+
+#[test]
+fn replacing_a_removed_ssh_profile_updates_bots_and_project_mappings() -> Result<()> {
+    let old = "old-profile";
+    let replacement = ConnectionProfile {
+        id: "ssh-config:machine".into(),
+        name: "machine".into(),
+        ..profile()
+    };
+    let mut store = BotStore::default();
+    let project = store.create_project("Project", old, "/srv/project", Default::default())?;
+    store.projects[0]
+        .workspace_roots
+        .insert(old.into(), "/srv/project".into());
+    let mut bot = definition(BotCli::Codex);
+    bot.profile_id = old.into();
+    store.save_definition(bot)?;
+
+    assert!(store.replace_profile(old, &replacement));
+    assert_eq!(store.bots[0].profile_id, replacement.id);
+    assert_eq!(store.projects[0].profile_id, replacement.id);
+    assert!(store.projects[0].workspace_roots.is_empty());
+    assert!(!store.replace_profile(old, &replacement));
+    assert_eq!(project, store.projects[0].id);
+    Ok(())
+}
+
+#[test]
+fn opening_a_project_repairs_an_orphaned_profile_from_its_root_mapping() -> Result<()> {
+    let old = "old-profile";
+    let replacement = ConnectionProfile {
+        id: "ssh-config:machine".into(),
+        name: "machine".into(),
+        ..profile()
+    };
+    let mut store = BotStore::default();
+    let project = store.create_project(
+        "Project",
+        &replacement.id,
+        "/srv/project",
+        Default::default(),
+    )?;
+    store.projects[0]
+        .workspace_roots
+        .insert(old.into(), "/srv/project".into());
+    let mut bot = definition(BotCli::Codex);
+    bot.profile_id = old.into();
+    bot.visible_project_id = Some(project);
+    store.save_definition(bot)?;
+
+    let repaired = store.repair_orphaned_profiles(std::slice::from_ref(&replacement));
+    assert_eq!(repaired, [(old.into(), replacement.id.clone())]);
+    assert_eq!(store.bots[0].profile_id, replacement.id);
+    assert!(store.projects[0].workspace_roots.is_empty());
+    Ok(())
+}
+
+#[test]
+fn endpoint_matching_allows_a_new_profile_id_for_the_same_machine() {
+    let first = profile();
+    let mut second = first.clone();
+    second.id = "new-profile".into();
+    assert!(credentials::same_endpoint(&first, &second));
+    second.user = "another-user".into();
+    assert!(!credentials::same_endpoint(&first, &second));
 }
 
 fn profile() -> ConnectionProfile {

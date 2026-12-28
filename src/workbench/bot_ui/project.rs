@@ -26,11 +26,17 @@ impl WorkspaceRootForm {
         let result = owner.update(cx, |view, cx| {
             view.change_bot_store(
                 |store| {
-                    let current = store
-                        .project(&self.project)
-                        .context("项目已不存在。")?
-                        .workspace_roots
-                        .get(&profile);
+                    let project = store.project(&self.project).context("项目已不存在。")?;
+                    if project.profile_id == profile {
+                        anyhow::ensure!(
+                            !remove
+                                && path.trim_end_matches('/')
+                                    == project.working_dir.trim_end_matches('/'),
+                            "项目自身环境使用项目根目录，无需配置工作目录映射。"
+                        );
+                        return Ok(());
+                    }
+                    let current = project.workspace_roots.get(&profile);
                     anyhow::ensure!(
                         current == original.as_ref(),
                         "此工作目录映射已变更，请重新选择执行环境。"
@@ -214,7 +220,8 @@ impl Workbench {
         let Some(project) = self.bot_store.project(project_id) else {
             return;
         };
-        let mut profiles = vec![LOCAL_PROFILE.to_owned()];
+        let project_profile = project.profile_id.clone();
+        let mut profiles = vec![project_profile.clone(), LOCAL_PROFILE.to_owned()];
         profiles.extend(self.wsl_names.iter().map(|name| format!("wsl:{name}")));
         profiles.extend(self.bot_hosts().into_iter().map(|host| host.id));
         if let Some(target) = target
@@ -227,14 +234,23 @@ impl Workbench {
                 profiles.push(profile.clone());
             }
         }
-        profiles.retain(|id| *id != project.profile_id);
+        let mut unique = HashSet::new();
+        profiles.retain(|id| unique.insert(id.clone()));
         let choices: Vec<_> = profiles
             .into_iter()
-            .map(|id| (self.bot_project_location(&id), id))
+            .map(|id| {
+                let location = self.bot_project_location(&id);
+                if id == project_profile {
+                    (format!("{location}（当前项目环境）"), id)
+                } else {
+                    (location, id)
+                }
+            })
             .collect();
         let profile = choices
             .iter()
             .find(|(_, id)| Some(id.as_str()) == target)
+            .or_else(|| choices.iter().find(|(_, id)| *id == project_profile))
             .or_else(|| {
                 choices
                     .iter()
@@ -242,17 +258,21 @@ impl Workbench {
             })
             .or_else(|| choices.first())
             .map_or_else(String::new, |(_, id)| id.clone());
-        let path = project.workspace_roots.get(&profile).cloned();
+        let mapped_path = project.workspace_roots.get(&profile).cloned();
+        let path = mapped_path
+            .clone()
+            .or_else(|| (profile == project_profile).then(|| project.working_dir.clone()));
         let source = format!(
             "{} · {}",
             self.bot_project_location(&project.profile_id),
             display_path(&project.working_dir)
         );
         let project_name = project.name.clone();
+        let project_working_dir = project.working_dir.clone();
         let form = Rc::new(WorkspaceRootForm {
             project: project.id.clone(),
             profile: RefCell::new(profile),
-            original: RefCell::new(path.clone()),
+            original: RefCell::new(mapped_path),
             directory: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("目标环境中的绝对路径")
@@ -269,6 +289,7 @@ impl Workbench {
                 .find(|(_, id)| *id == selected)
                 .map_or("没有其他执行环境", |(label, _)| label.as_str());
             let mapped = form.original.borrow().is_some();
+            let current_environment = selected == project_profile;
             let menu = form.clone();
             let menu_owner = owner.clone();
             let menu_choices = choices.clone();
@@ -306,22 +327,38 @@ impl Workbench {
                                             PopupMenuItem::new(label.clone())
                                                 .checked(selected)
                                                 .on_click(move |_, window, cx| {
-                                                    let directory = owner
+                                                    let (mapping, directory) = owner
                                                         .read_with(cx, |view, _| {
                                                             view.bot_store
                                                                 .project(&form.project)
-                                                                .and_then(|project| {
-                                                                    project.workspace_roots.get(&id)
+                                                                .map(|project| {
+                                                                    let mapping = project
+                                                                        .workspace_roots
+                                                                        .get(&id)
+                                                                        .cloned();
+                                                                    let directory = mapping
+                                                                        .clone()
+                                                                        .or_else(|| {
+                                                                            (id == project
+                                                                                .profile_id)
+                                                                                .then(|| {
+                                                                                    project
+                                                                                        .working_dir
+                                                                                        .clone()
+                                                                                })
+                                                                        });
+                                                                    (mapping, directory)
                                                                 })
-                                                                .cloned()
                                                         })
+                                                        .ok()
+                                                        .flatten()
                                                         .unwrap_or_default();
                                                     form.profile.replace(id.clone());
                                                     let value = directory
                                                         .as_deref()
                                                         .map(display_path)
                                                         .unwrap_or_default();
-                                                    form.original.replace(directory);
+                                                    form.original.replace(mapping);
                                                     form.directory.update(cx, |state, cx| {
                                                         state.set_value(value, window, cx)
                                                     });
@@ -335,55 +372,73 @@ impl Workbench {
                         ))
                         .when(!selected.is_empty(), |fields| {
                             fields
-                                .child(form_field(
-                                    "目标项目根目录",
-                                    p,
-                                    row()
-                                        .gap(px(6.))
-                                        .child(
-                                            input(&form.directory, "目标项目根目录", p)
-                                                .flex_1()
-                                                .min_w_0(),
-                                        )
-                                        .child(
-                                            button("browse-bot-project-mapping", "浏览…", p)
-                                                .on_click(move |_, window, cx| {
-                                                    let form = browse.clone();
-                                                    let profile = form.profile.borrow().clone();
-                                                    let expected = profile.clone();
-                                                    let _ = browse_owner.update(cx, |view, cx| {
-                                                        let input = form.directory.read(cx).value();
-                                                        let initial = if input.trim().is_empty() {
-                                                            view.bot_directory(&profile, cx)
-                                                        } else {
-                                                            input.trim().to_owned()
-                                                        };
-                                                        view.open_bot_folder_picker(
-                                                            profile,
-                                                            initial,
-                                                            move |path, window, cx| {
-                                                                if *form.profile.borrow()
-                                                                    == expected
+                                .when(!current_environment, |fields| {
+                                    fields.child(form_field(
+                                        "目标项目根目录",
+                                        p,
+                                        row()
+                                            .gap(px(6.))
+                                            .child(
+                                                input(&form.directory, "目标项目根目录", p)
+                                                    .flex_1()
+                                                    .min_w_0(),
+                                            )
+                                            .child(
+                                                button("browse-bot-project-mapping", "浏览…", p)
+                                                    .on_click(move |_, window, cx| {
+                                                        let form = browse.clone();
+                                                        let profile = form.profile.borrow().clone();
+                                                        let expected = profile.clone();
+                                                        let _ =
+                                                            browse_owner.update(cx, |view, cx| {
+                                                                let input =
+                                                                    form.directory.read(cx).value();
+                                                                let initial = if input
+                                                                    .trim()
+                                                                    .is_empty()
                                                                 {
-                                                                    form.directory.update(
-                                                                        cx,
-                                                                        |state, cx| {
-                                                                            state.set_value(
-                                                                                path, window, cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                    form.error.replace(None);
-                                                                    window.refresh();
-                                                                }
-                                                            },
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
+                                                                    view.bot_directory(&profile, cx)
+                                                                } else {
+                                                                    input.trim().to_owned()
+                                                                };
+                                                                view.open_bot_folder_picker(
+                                                                    profile,
+                                                                    initial,
+                                                                    move |path, window, cx| {
+                                                                        if *form.profile.borrow()
+                                                                            == expected
+                                                                        {
+                                                                            form.directory.update(
+                                                                                cx,
+                                                                                |state, cx| {
+                                                                                    state.set_value(
+                                                                                        path,
+                                                                                        window, cx,
+                                                                                    )
+                                                                                },
+                                                                            );
+                                                                            form.error
+                                                                                .replace(None);
+                                                                            window.refresh();
+                                                                        }
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    }),
+                                            ),
+                                    ))
+                                })
+                                .when(current_environment, |fields| {
+                                    fields.child(muted(
+                                        format!(
+                                            "当前项目已经在此环境运行，直接使用项目根目录 · {}。",
+                                            display_path(&project_working_dir)
                                         ),
-                                ))
+                                        p,
+                                    ))
+                                })
                                 .child(muted(
                                     "助手从这里读取项目文件。请确认目标端已有所需项目和证据。",
                                     p,

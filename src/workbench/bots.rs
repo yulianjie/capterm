@@ -53,8 +53,21 @@ impl Workbench {
                             .ensure_capterm_bot()
                             .err()
                             .map(|error| format!("无法添加内置 CapTerm 助手：{error:#}"));
+                        let repaired = store.repair_orphaned_profiles(&self.settings.profiles);
+                        if !repaired.is_empty()
+                            && let Err(error) = store.save()
+                        {
+                            self.bot_problem =
+                                Some(format!("无法保存 SSH 执行环境修复：{error:#}"));
+                        }
                         self.bot_store = store;
                         self.bot_store_lock = Some(lock);
+                        if !repaired.is_empty() && self.bot_problem.is_none() {
+                            self.announce(
+                                format!("已恢复 {} 个助手的 SSH 执行环境。", repaired.len()),
+                                cx,
+                            );
+                        }
                         self.start_bot_refresh(window, cx);
                     }
                     Err(error) => {
@@ -204,6 +217,23 @@ impl Workbench {
             .chain(&self.recent_ssh)
             .chain(&self.bot_store.quick_hosts)
             .find(|p| p.id == id)
+    }
+
+    pub(super) fn replace_bot_profile(
+        &mut self,
+        old: &str,
+        replacement: &ConnectionProfile,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        let replacement = replacement.clone();
+        if self.bot_store_lock.is_some() {
+            return self.change_bot_store(|store| Ok(store.replace_profile(old, &replacement)), cx);
+        }
+
+        let (mut store, lock) = BotStore::open()?;
+        let changed = store.transaction(|store| Ok(store.replace_profile(old, &replacement)))?;
+        drop(lock);
+        Ok(changed)
     }
 
     pub(super) fn bot_hosts(&self) -> Vec<ConnectionProfile> {

@@ -41,6 +41,24 @@ pub fn same_target(first: &ConnectionProfile, second: &ConnectionProfile) -> boo
     first.protocol == second.protocol && target(first) == target(second)
 }
 
+/// Return whether two saved profiles describe the same connection endpoint.
+///
+/// Profile IDs are deliberately part of [`same_target`] because they identify
+/// distinct credential entries.  They must not be part of the endpoint check:
+/// importing an SSH alias or saving the same host again can legitimately give
+/// the same machine a new profile ID.  This helper is used when migrating Bot
+/// references after one of those duplicate profiles is removed.
+pub fn same_endpoint(first: &ConnectionProfile, second: &ConnectionProfile) -> bool {
+    first.protocol == second.protocol
+        && first.host == second.host
+        && first.user == second.user
+        && first.port == second.port
+        && first.auth == second.auth
+        && first.identity_files == second.identity_files
+        && first.jumps == second.jumps
+        && first.ssh == second.ssh
+}
+
 fn target(profile: &ConnectionProfile) -> ([&str; 3], u16) {
     ([&profile.id, &profile.host, &profile.user], profile.port)
 }

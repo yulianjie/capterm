@@ -1085,6 +1085,84 @@ impl BotStore {
         self.projects.iter().find(|project| project.id == id)
     }
 
+    /// Move saved Bot references to a replacement SSH profile.  Connection
+    /// profile IDs are persisted in assistants and projects, so deleting a
+    /// duplicate profile must update those references at the same time.
+    pub(crate) fn replace_profile(&mut self, old: &str, replacement: &ConnectionProfile) -> bool {
+        let new = replacement.id.as_str();
+        if old == new {
+            return false;
+        }
+        let mut changed = false;
+        for bot in &mut self.bots {
+            if bot.profile_id == old {
+                bot.profile_id = new.to_owned();
+                changed = true;
+            }
+        }
+        for project in &mut self.projects {
+            if project.profile_id == old {
+                project.profile_id = new.to_owned();
+                changed = true;
+            }
+            if let Some(path) = project.workspace_roots.remove(old) {
+                if project.profile_id != new {
+                    project
+                        .workspace_roots
+                        .entry(new.to_owned())
+                        .or_insert(path);
+                }
+                changed = true;
+            }
+        }
+        for host in &mut self.quick_hosts {
+            if host.id == old {
+                *host = replacement.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Recover references left by an older profile ID when a project already
+    /// has the replacement SSH profile.  The project root mapping is the
+    /// durable evidence that the orphaned profile was the same execution
+    /// environment; do not guess from a host name alone.
+    pub(crate) fn repair_orphaned_profiles(
+        &mut self,
+        profiles: &[ConnectionProfile],
+    ) -> Vec<(String, String)> {
+        let by_id: HashMap<_, _> = profiles
+            .iter()
+            .map(|profile| (&profile.id, profile))
+            .collect();
+        let mut replacements = HashMap::new();
+        for project in &self.projects {
+            let Some(current) = by_id.get(&project.profile_id) else {
+                continue;
+            };
+            if current.protocol != Protocol::Ssh {
+                continue;
+            }
+            for (old, path) in &project.workspace_roots {
+                if !by_id.contains_key(old) && path == &project.working_dir {
+                    replacements.insert(old.clone(), current.id.clone());
+                }
+            }
+        }
+
+        let mut repaired = Vec::new();
+        for (old, new) in replacements {
+            let Some(replacement) = by_id.get(&new) else {
+                continue;
+            };
+            if self.replace_profile(&old, replacement) {
+                repaired.push((old, new));
+            }
+        }
+        repaired
+    }
+
     pub(crate) fn create_project(
         &mut self,
         name: &str,
